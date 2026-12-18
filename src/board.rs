@@ -5951,26 +5951,63 @@ struct BoardToolArgs {
     mime: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+enum BoardStoreSlot {
+    Eager(BoardStore),
+    Lazy {
+        config: BoardStoreConfig,
+        shared: Arc<Mutex<Option<BoardStore>>>,
+    },
+}
+
 /// Slot 3 [`oms_sdk::Tool`] executor wrapping [`BoardStore`].
 #[derive(Debug, Clone)]
 pub struct BoardToolExecutor {
-    store: BoardStore,
+    slot: BoardStoreSlot,
 }
 
 impl BoardToolExecutor {
-    /// Construct a new [`BoardToolExecutor`] backed by `store`.
+    /// Construct a new [`BoardToolExecutor`] backed by an already-opened `store`.
     pub fn new(store: BoardStore) -> Self {
-        Self { store }
+        Self {
+            slot: BoardStoreSlot::Eager(store),
+        }
     }
 
-    /// Open a [`BoardToolExecutor`] for `workspace_dir` (`<workspace_dir>/.oms/board/board.sqlite`).
+    /// Construct a [`BoardToolExecutor`] that defers opening SQLite until the first `board` tool call.
+    ///
+    /// Required for zero-capability OS-confined (`Landlock` + `seccomp-BPF`) RPC handshake smoke-tests
+    /// (`R18`, `R22`), where zero filesystem paths are granted during `Hello` + `tool.list`.
+    pub fn new_lazy(config: BoardStoreConfig) -> Self {
+        Self {
+            slot: BoardStoreSlot::Lazy {
+                config,
+                shared: Arc::new(Mutex::new(None)),
+            },
+        }
+    }
+
+    /// Open a [`BoardToolExecutor`] eagerly for `workspace_dir` (`<workspace_dir>/.oms/board/board.sqlite`).
     pub fn for_workspace(workspace_dir: impl Into<PathBuf>) -> Result<Self, BoardError> {
         Ok(Self::new(BoardStore::open_for_workspace(workspace_dir)?))
     }
 
-    /// Borrow the underlying [`BoardStore`].
-    pub fn store(&self) -> &BoardStore {
-        &self.store
+    /// Obtain or lazily initialize the underlying [`BoardStore`].
+    pub fn open_store(&self) -> Result<BoardStore, BoardError> {
+        match &self.slot {
+            BoardStoreSlot::Eager(store) => Ok(store.clone()),
+            BoardStoreSlot::Lazy { config, shared } => {
+                let mut guard = shared.lock().map_err(|_| {
+                    BoardError::Io(std::io::Error::other("board store initialization mutex poisoned"))
+                })?;
+                if let Some(existing) = guard.as_ref() {
+                    return Ok(existing.clone());
+                }
+                let opened = BoardStore::open(config.clone())?;
+                *guard = Some(opened.clone());
+                Ok(opened)
+            }
+        }
     }
 
     fn resolve_auth(
@@ -6171,10 +6208,11 @@ impl Tool for BoardToolExecutor {
 
         let auth = self.resolve_auth(&args, &invocation)?;
         let scopes_vec = args.scope.map(StringOrVec::into_vec).unwrap_or_default();
+        let store = self.open_store()?;
 
         let (text, details_json) = match op.as_str() {
             "whoami" => {
-                let info = self.store.whoami(&auth)?;
+                let info = store.whoami(&auth)?;
                 let txt = format!(
                     "Handle: {}\nModerator: {}\nClade: {}\nBoard: {} {}\nWatermark: {}",
                     info.handle,
@@ -6196,7 +6234,7 @@ impl Tool for BoardToolExecutor {
             }
 
             "brief" => {
-                let briefing = self.store.brief(&auth, &scopes_vec)?;
+                let briefing = store.brief(&auth, &scopes_vec)?;
                 let mut lines = Vec::new();
                 lines.push(format!("Scope: {}", briefing.scope.join(", ")));
                 for h in &briefing.active_halts {
@@ -6227,7 +6265,7 @@ impl Tool for BoardToolExecutor {
             }
 
             "search" => {
-                let _ = self.store.whoami(&auth)?;
+                let _ = store.whoami(&auth)?;
                 let mut parsed_kinds = Vec::new();
                 if let Some(ks) = &args.kinds {
                     for k in ks {
@@ -6240,7 +6278,7 @@ impl Tool for BoardToolExecutor {
                         parsed_types.push(PostType::parse(t)?);
                     }
                 }
-                let hits = self.store.search(&BoardSearchQuery {
+                let hits = store.search(&BoardSearchQuery {
                     query: args.query,
                     kinds: parsed_kinds,
                     types: parsed_types,
@@ -6277,7 +6315,7 @@ impl Tool for BoardToolExecutor {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let wm = self.store.current_watermark()?;
+                let wm = store.current_watermark()?;
                 (
                     txt,
                     serde_json::json!({
@@ -6289,7 +6327,7 @@ impl Tool for BoardToolExecutor {
             }
 
             "inbox" => {
-                let items = self.store.inbox(
+                let items = store.inbox(
                     &auth,
                     args.up_to_watermark,
                     args.limit.unwrap_or(50),
@@ -6314,7 +6352,7 @@ impl Tool for BoardToolExecutor {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let wm = self.store.current_watermark()?;
+                let wm = store.current_watermark()?;
                 (
                     txt,
                     serde_json::json!({
@@ -6328,7 +6366,7 @@ impl Tool for BoardToolExecutor {
 
             "ack" => {
                 let ids = args.ids.unwrap_or_default();
-                let receipt = self.store.ack(&auth, &ids, args.up_to_watermark)?;
+                let receipt = store.ack(&auth, &ids, args.up_to_watermark)?;
                 let txt = format!(
                     "Acknowledged {} posts (inbox_ack_watermark={}, watermark={}).",
                     receipt.acknowledged_ids.len(),
@@ -6346,8 +6384,8 @@ impl Tool for BoardToolExecutor {
             }
 
             "threads" => {
-                let _ = self.store.whoami(&auth)?;
-                let list = self.store.threads(
+                let _ = store.whoami(&auth)?;
+                let list = store.threads(
                     args.states.as_deref(),
                     args.limit.unwrap_or(20),
                     args.offset.unwrap_or(0),
@@ -6369,7 +6407,7 @@ impl Tool for BoardToolExecutor {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let wm = self.store.current_watermark()?;
+                let wm = store.current_watermark()?;
                 (
                     txt,
                     serde_json::json!({
@@ -6381,11 +6419,11 @@ impl Tool for BoardToolExecutor {
             }
 
             "thread" => {
-                let _ = self.store.whoami(&auth)?;
+                let _ = store.whoami(&auth)?;
                 let tid = args.id.or(args.thread).ok_or_else(|| {
                     SdkError::InvalidArgument("thread op requires `id`".into())
                 })?;
-                let view = self.store.thread(
+                let view = store.thread(
                     tid,
                     args.limit.unwrap_or(50),
                     args.offset.unwrap_or(0),
@@ -6408,7 +6446,7 @@ impl Tool for BoardToolExecutor {
                         p.body
                     ));
                 }
-                let wm = self.store.current_watermark()?;
+                let wm = store.current_watermark()?;
                 (
                     lines.join("\n"),
                     serde_json::json!({
@@ -6424,7 +6462,7 @@ impl Tool for BoardToolExecutor {
                 let title = args.title.ok_or_else(|| {
                     SdkError::InvalidArgument("new_thread requires `title`".into())
                 })?;
-                let th = self.store.new_thread(&auth, title)?;
+                let th = store.new_thread(&auth, title)?;
                 let txt = format!(
                     "Created thread {} [wm={}]: {}",
                     th.id, th.watermark, th.title
@@ -6490,9 +6528,9 @@ impl Tool for BoardToolExecutor {
                     term: args.term,
                     aliases: args.aliases.unwrap_or_default(),
                 };
-                let post = self.store.post(&auth, req)?;
+                let post = store.post(&auth, req)?;
                 let standing = match post.claim_id {
-                    Some(cid) => Some(self.store.get_claim(cid)?.claim.standing),
+                    Some(cid) => Some(store.get_claim(cid)?.claim.standing),
                     None => None,
                 };
                 let txt = format!(
@@ -6520,11 +6558,11 @@ impl Tool for BoardToolExecutor {
             }
 
             "probe" => {
-                let _ = self.store.whoami(&auth)?;
+                let _ = store.whoami(&auth)?;
                 let stmt = args.statement.or(args.claim).ok_or_else(|| {
                     SdkError::InvalidArgument("probe requires `statement`".into())
                 })?;
-                let probe = self.store.probe(&stmt, args.limit.unwrap_or(20))?;
+                let probe = store.probe(&stmt, args.limit.unwrap_or(20))?;
                 let txt = if probe.is_empty() {
                     "No near claims.".to_owned()
                 } else {
@@ -6539,7 +6577,7 @@ impl Tool for BoardToolExecutor {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                let wm = self.store.current_watermark()?;
+                let wm = store.current_watermark()?;
                 (
                     txt,
                     serde_json::json!({
@@ -6553,7 +6591,7 @@ impl Tool for BoardToolExecutor {
             "claim" => {
                 if let Some(stmt_text) = args.statement.or(args.claim) {
                     let tier = args.level.unwrap_or(1);
-                    let created = self.store.create_claim(
+                    let created = store.create_claim(
                         &auth,
                         stmt_text,
                         tier,
@@ -6575,14 +6613,14 @@ impl Tool for BoardToolExecutor {
                         }),
                     )
                 } else {
-                    let _ = self.store.whoami(&auth)?;
+                    let _ = store.whoami(&auth)?;
                     let cid = args.id.or(args.claim_id).ok_or_else(|| {
                         SdkError::InvalidArgument(
                             "claim op requires `id` (to read) or `claim`/`statement` (to create)"
                                 .into(),
                         )
                     })?;
-                    let view = self.store.get_claim(cid)?;
+                    let view = store.get_claim(cid)?;
                     let txt = format!(
                         "Claim {}: {}\nLv {}{}",
                         view.claim.id,
@@ -6594,7 +6632,7 @@ impl Tool for BoardToolExecutor {
                             ""
                         }
                     );
-                    let wm = self.store.current_watermark()?;
+                    let wm = store.current_watermark()?;
                     (
                         txt,
                         serde_json::json!({
@@ -6609,13 +6647,13 @@ impl Tool for BoardToolExecutor {
             }
 
             "turf" => {
-                let _ = self.store.whoami(&auth)?;
+                let _ = store.whoami(&auth)?;
                 let filters = match (args.paths, scopes_vec.is_empty()) {
                     (Some(ps), _) => Some(ps),
                     (None, false) => Some(scopes_vec),
                     (None, true) => None,
                 };
-                let turf = self.store.turf(filters.as_deref())?;
+                let turf = store.turf(filters.as_deref())?;
                 let mut lines = Vec::new();
                 for l in &turf.locks {
                     lines.push(format!(
@@ -6660,7 +6698,7 @@ impl Tool for BoardToolExecutor {
                             "may_write requires `path`, `symbol`, or `scope`".into(),
                         )
                     })?;
-                let decision = self.store.may_write(&auth, raw_target)?;
+                let decision = store.may_write(&auth, raw_target)?;
                 let txt = if decision.reasons.is_empty() {
                     format!("Allowed: {}", decision.allowed)
                 } else {
@@ -6691,7 +6729,7 @@ impl Tool for BoardToolExecutor {
                 let karma = args.karma.ok_or_else(|| {
                     SdkError::InvalidArgument("vote requires `karma` (-1, 0, or 1)".into())
                 })?;
-                let wm = self.store.vote(&auth, pid, karma, args.agreement)?;
+                let wm = store.vote(&auth, pid, karma, args.agreement)?;
                 (
                     format!("Voted on post {pid} [wm={wm}]."),
                     serde_json::json!({
@@ -6711,9 +6749,9 @@ impl Tool for BoardToolExecutor {
                     SdkError::InvalidArgument(format!("{op} requires `id`"))
                 })?;
                 let wm = if op == "watch" {
-                    self.store.watch(&auth, kind, tid)?
+                    store.watch(&auth, kind, tid)?
                 } else {
-                    self.store.unwatch(&auth, kind, tid)?
+                    store.unwatch(&auth, kind, tid)?
                 };
                 let label = if op == "watch" {
                     "Watching"
@@ -6735,7 +6773,7 @@ impl Tool for BoardToolExecutor {
                 let body = args.body.ok_or_else(|| {
                     SdkError::InvalidArgument("scratch requires `body`".into())
                 })?;
-                let entry = self.store.scratch(&auth, body)?;
+                let entry = store.scratch(&auth, body)?;
                 (
                     format!(
                         "Recorded scratch entry {} [wm={}].",
@@ -6757,7 +6795,7 @@ impl Tool for BoardToolExecutor {
                     .mime
                     .as_deref()
                     .unwrap_or("text/plain; charset=utf-8");
-                let blob = self.store.put_blob(&auth, body.as_bytes(), mime)?;
+                let blob = store.put_blob(&auth, body.as_bytes(), mime)?;
                 (
                     format!(
                         "Stored blob {} ({} bytes); reference it as blob:{}.",

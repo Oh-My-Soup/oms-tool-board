@@ -92,11 +92,8 @@ where
         }
     }
 
-    let workspace_dir = match workspace_dir {
-        Some(dir) => dir,
-        None => env::current_dir()
-            .map_err(|e| format!("failed to determine current directory: {e}"))?,
-    };
+    let workspace_dir = workspace_dir
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     Ok(CliOptions {
         connection_epoch,
@@ -123,13 +120,9 @@ fn main() -> ExitCode {
         config = config.with_moderator_public_key(pk);
     }
 
-    let router = match GovernancePackRouter::new(config) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("oms-tool-board: failed to initialize GovernancePackRouter: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+    // Use lazy SQLite initialization so zero-capability Landlock + seccomp-BPF handshake
+    // smoke-tests (`Hello` + `tool.list`, RFC-0001 R18/R22) succeed without filesystem writes.
+    let router = GovernancePackRouter::new_lazy(config);
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

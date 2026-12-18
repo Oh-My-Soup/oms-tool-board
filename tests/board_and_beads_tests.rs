@@ -1462,3 +1462,58 @@ async fn test_10_confined_protobuf_stdio_rpc_server_roundtrip_board_and_beads() 
         .expect("wait confined child");
     assert!(status.success(), "expected clean exit 0, got {status}");
 }
+
+// ============================================================================
+// Test 11: Zero-Capability Landlock + seccomp-BPF Store Handshake (R18, R22)
+// ============================================================================
+
+#[tokio::test]
+async fn test_11_zero_capability_landlock_seccomp_handshake_succeeds() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-board"));
+
+    // Match `oms store install` zero-capability handshake smoke-test:
+    // ZERO CLI args, ZERO workspace read/write paths, allow_network = false, allow_subprocess = false.
+    let policy = ConfinementPolicy::new(&bin, "oms-tool-board:zero-cap-handshake")
+        .with_allow_network(false)
+        .with_allow_subprocess(false);
+
+    let mut confined_child =
+        spawn_confined(&policy, std::iter::empty::<&str>()).expect("spawn zero-cap confined child");
+
+    let stdout = confined_child.take_stdout().expect("piped stdout");
+    let stdin = confined_child.take_stdin().expect("piped stdin");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-store-handshake-verifier",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    let client = RpcToolClient::connect(
+        stdout,
+        stdin,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(NoopHostProxy),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("zero-capability Landlock + seccomp-BPF RPC handshake must succeed");
+
+    assert_eq!(client.peer_info().module_id, MODULE_ID);
+    let tools = client.list_tools().await.expect("zero-cap tool.list");
+    let tool_ids: Vec<&str> = tools.iter().map(|t| t.tool_id.as_str()).collect();
+    assert_eq!(tool_ids, vec![BEADS_TOOL_ID, BOARD_TOOL_ID]);
+
+    client.shutdown();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), confined_child.wait())
+        .await
+        .expect("zero-cap confined oms-tool-board exited promptly")
+        .expect("wait confined child");
+    assert!(status.success(), "expected clean exit 0, got {status}");
+}

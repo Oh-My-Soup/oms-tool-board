@@ -123,21 +123,39 @@ pub struct GovernancePackRouter {
 }
 
 impl GovernancePackRouter {
-    /// Initialize [`GovernancePackRouter`] from [`GovernancePackConfig`].
-    pub fn new(config: GovernancePackConfig) -> Result<Self, BoardError> {
-        let mut board_cfg = match config.board_db_path {
+    fn build_board_config(config: &GovernancePackConfig) -> BoardStoreConfig {
+        let mut board_cfg = match &config.board_db_path {
             Some(db_path) => {
                 BoardStoreConfig::new(db_path).with_workspace_root(&config.workspace_dir)
             }
             None => BoardStoreConfig::for_workspace(&config.workspace_dir),
         };
-        for pk in config.moderator_public_keys {
-            board_cfg = board_cfg.with_moderator_public_key(pk);
+        for pk in &config.moderator_public_keys {
+            board_cfg = board_cfg.with_moderator_public_key(pk.clone());
         }
+        board_cfg
+    }
+
+    /// Initialize [`GovernancePackRouter`] eagerly from [`GovernancePackConfig`].
+    pub fn new(config: GovernancePackConfig) -> Result<Self, BoardError> {
+        let board_cfg = Self::build_board_config(&config);
         let board_store = BoardStore::open(board_cfg)?;
         let board_exec = BoardToolExecutor::new(board_store);
         let beads_exec = BeadsToolExecutor::new(config.workspace_dir);
         Ok(Self::from_executors(board_exec, beads_exec))
+    }
+
+    /// Construct [`GovernancePackRouter`] with zero startup filesystem I/O, deferring SQLite
+    /// initialization until the first `board` or `beads` tool execution.
+    ///
+    /// Used by the confined stdio RPC binary (`oms-tool-board`) so zero-capability `Landlock` +
+    /// `seccomp-BPF` handshake smoke-tests (`Hello` + `tool.list`, RFC-0001 `R18`/`R22`) succeed
+    /// with zero granted filesystem paths.
+    pub fn new_lazy(config: GovernancePackConfig) -> Self {
+        let board_cfg = Self::build_board_config(&config);
+        let board_exec = BoardToolExecutor::new_lazy(board_cfg);
+        let beads_exec = BeadsToolExecutor::new(config.workspace_dir);
+        Self::from_executors(board_exec, beads_exec)
     }
 
     /// Construct a [`GovernancePackRouter`] from pre-built [`BoardToolExecutor`] and [`BeadsToolExecutor`].
