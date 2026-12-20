@@ -14,6 +14,17 @@
 
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use oms_board_kernel::clock::{
+    AgentId as KernelAgentId, BoardKernelError, FileHash as KernelFileHash,
+    RollupCitation as KernelRollupCitation, SymbolHash as KernelSymbolHash,
+    Watermark as KernelWatermark, WatermarkClock as KernelWatermarkClock,
+    validate_rollup_provenance as kernel_validate_rollup_provenance,
+};
+use oms_board_kernel::turf::{
+    BoardGovernanceState as KernelBoardGovernanceState, DibsLease as KernelDibsLease,
+    TurfScope as KernelTurfScope, WriteGateDecision as KernelWriteGateDecision,
+    scopes_overlap as kernel_scopes_overlap,
+};
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
@@ -135,9 +146,14 @@ impl From<BoardError> for SdkError {
     }
 }
 
-/// Checked advancement of the logical watermark clock (`u64`, bounded to SQLite `i64::MAX`).
+/// Checked advancement of the logical watermark clock (`u64`, bounded to SQLite `i64::MAX`),
+/// backed directly by Verus-verified `oms_board_kernel::clock::WatermarkClock`.
 pub fn checked_next_watermark(prev: u64) -> Result<u64, BoardError> {
-    let next = prev.checked_add(1).ok_or(BoardError::ClockOverflow)?;
+    let mut clock = KernelWatermarkClock::new(KernelWatermark::new(prev));
+    let next = clock
+        .advance()
+        .map_err(|_| BoardError::ClockOverflow)?
+        .as_u64();
     let _ = i64::try_from(next).map_err(|_| BoardError::ClockOverflow)?;
     Ok(next)
 }
@@ -871,11 +887,70 @@ fn is_lockable_scope(scope: &str) -> bool {
     scope.starts_with("path:") || scope.starts_with("sym:") || scope.starts_with("res:")
 }
 
-/// Check whether two normalized turf scopes overlap for single-writer `DIBS` / `CONCERN` / `HALT`.
-pub fn scopes_overlap(held: &str, target: &str) -> bool {
-    if held == target {
-        return true;
+fn sha256_u64(domain: &[u8], value: &str) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+fn parse_board_scope_id(scope: &str) -> Option<u64> {
+    scope
+        .strip_prefix("board:")
+        .and_then(|rest| rest.parse::<u64>().ok())
+        .filter(|&id| id >= 1)
+}
+
+/// Deterministically map a canonical scope string onto Verus-verified [`KernelTurfScope`]:
+/// - `board:<id>` -> `TurfScope::WholeBoard { board_id: id }`
+/// - `path:<p>` -> `TurfScope::FilePath { board_id, file_hash }`
+/// - `sym:<p>#<s>` -> `TurfScope::FileSymbol { board_id, file_hash, sym_hash }`
+/// - `res:<r>` / `term:<w>` -> domain-separated `TurfScope::FilePath`
+/// - `board:*` and `agent:<h>` return `None` (handled explicitly as global wildcard / agent freeze).
+fn scope_to_turf_scope(scope: &str, default_board_id: u64) -> Option<KernelTurfScope> {
+    if scope == "board:*" || scope.starts_with("agent:") {
+        return None;
     }
+    if let Some(board_id) = parse_board_scope_id(scope) {
+        return Some(KernelTurfScope::WholeBoard { board_id });
+    }
+    if let Some(path) = scope.strip_prefix("path:") {
+        return Some(KernelTurfScope::FilePath {
+            board_id: default_board_id,
+            file_hash: KernelFileHash::new(sha256_u64(b"oms-board-path-v1:", path)),
+        });
+    }
+    if let Some(sym_spec) = scope.strip_prefix("sym:") {
+        if let Some((file_part, sym_part)) = sym_spec.rsplit_once('#') {
+            return Some(KernelTurfScope::FileSymbol {
+                board_id: default_board_id,
+                file_hash: KernelFileHash::new(sha256_u64(b"oms-board-path-v1:", file_part)),
+                sym_hash: KernelSymbolHash::new(sha256_u64(b"oms-board-sym-v1:", sym_part)),
+            });
+        }
+    }
+    if let Some(res) = scope.strip_prefix("res:") {
+        return Some(KernelTurfScope::FilePath {
+            board_id: default_board_id,
+            file_hash: KernelFileHash::new(sha256_u64(b"oms-board-res-v1:", res)),
+        });
+    }
+    if let Some(term) = scope.strip_prefix("term:") {
+        return Some(KernelTurfScope::FilePath {
+            board_id: default_board_id,
+            file_hash: KernelFileHash::new(sha256_u64(b"oms-board-term-v1:", term)),
+        });
+    }
+    Some(KernelTurfScope::FilePath {
+        board_id: default_board_id,
+        file_hash: KernelFileHash::new(sha256_u64(b"oms-board-other-v1:", scope)),
+    })
+}
+
+fn dir_prefix_overlap(held: &str, target: &str) -> bool {
     let held_file = held
         .strip_prefix("path:")
         .map(|p| (p, true))
@@ -895,11 +970,6 @@ pub fn scopes_overlap(held: &str, target: &str) -> bool {
     if let (Some((hp, held_is_whole_path)), Some((tp, target_is_whole_path))) =
         (held_file, target_file)
     {
-        // Whole-file path:<P> overlaps sym:<P>#<S> and vice versa!
-        if hp == tp && (held_is_whole_path || target_is_whole_path) {
-            return true;
-        }
-        // Directory prefix lock path:<dir> overlaps path:<dir>/<child> and sym:<dir>/<child>#<s>
         if held_is_whole_path && tp.starts_with(hp) && tp.as_bytes().get(hp.len()) == Some(&b'/') {
             return true;
         }
@@ -909,6 +979,39 @@ pub fn scopes_overlap(held: &str, target: &str) -> bool {
         }
     }
     false
+}
+
+fn scopes_overlap_on_boards(
+    held: &str,
+    held_board_id: u64,
+    target: &str,
+    target_board_id: u64,
+) -> bool {
+    if held == "board:*" || target == "board:*" {
+        return true;
+    }
+    if held.starts_with("agent:") || target.starts_with("agent:") {
+        return held == target;
+    }
+    if let (Some(k_held), Some(k_target)) = (
+        scope_to_turf_scope(held, held_board_id),
+        scope_to_turf_scope(target, target_board_id),
+    ) {
+        if kernel_scopes_overlap(k_held, k_target) {
+            return true;
+        }
+        if k_held.board_id() == k_target.board_id() && dir_prefix_overlap(held, target) {
+            return true;
+        }
+        return false;
+    }
+    held == target
+}
+
+/// Check whether two normalized turf scopes overlap for single-writer `DIBS` / `CONCERN` / `HALT`,
+/// backed directly by Verus-verified `oms_board_kernel::turf::scopes_overlap`.
+pub fn scopes_overlap(held: &str, target: &str) -> bool {
+    scopes_overlap_on_boards(held, 1, target, 1)
 }
 
 /// Result of `whoami`.
@@ -2252,10 +2355,51 @@ impl BoardStore {
         })
     }
 
-    /// `new_thread`: Create a new discussion thread, advancing the monotonic `watermark: u64`.
+    /// `create_board`: Create a new governance sub-board (returning its `board_id`, e.g. `2`),
+    /// advancing the monotonic `watermark: u64`.
+    pub fn create_board(
+        &self,
+        auth: &AgentAuth,
+        key: impl AsRef<str>,
+        name: impl AsRef<str>,
+    ) -> Result<u64, BoardError> {
+        let key_trimmed = key.as_ref().trim().to_owned();
+        let name_trimmed = name.as_ref().trim().to_owned();
+        if key_trimmed.is_empty() || name_trimmed.is_empty() {
+            return Err(BoardError::InvalidArgument(
+                "board key and name must not be empty".into(),
+            ));
+        }
+
+        self.with_mutation_tx(auth, |tx, _agent, wm, _prev_wm, _now_ms| {
+            tx.execute(
+                "INSERT INTO boards (key, parent_id, name, kind, created_at_watermark)
+                 VALUES (?1, 1, ?2, 'sub', ?3)",
+                params![
+                    key_trimmed,
+                    name_trimmed,
+                    i64::try_from(wm).unwrap_or(i64::MAX),
+                ],
+            )?;
+            let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+            Ok(id)
+        })
+    }
+
+    /// `new_thread`: Create a new discussion thread on board `1`, advancing the monotonic `watermark: u64`.
     pub fn new_thread(
         &self,
         auth: &AgentAuth,
+        title: impl AsRef<str>,
+    ) -> Result<BoardThread, BoardError> {
+        self.new_thread_on_board(auth, 1, title)
+    }
+
+    /// `new_thread_on_board`: Create a new discussion thread on `board_id`, advancing the monotonic `watermark: u64`.
+    pub fn new_thread_on_board(
+        &self,
+        auth: &AgentAuth,
+        board_id: u64,
         title: impl AsRef<str>,
     ) -> Result<BoardThread, BoardError> {
         let title_trimmed = title.as_ref().trim().to_owned();
@@ -2269,12 +2413,30 @@ impl BoardStore {
                 "thread title exceeds 512 bytes".into(),
             ));
         }
+        if board_id == 0 {
+            return Err(BoardError::InvalidArgument(
+                "board_id must be >= 1".into(),
+            ));
+        }
 
         self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, now_ms| {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM boards WHERE id = ?1",
+                    params![i64::try_from(board_id).unwrap_or(0)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(BoardError::NotFound(format!(
+                    "board {board_id} does not exist"
+                )));
+            }
             tx.execute(
                 "INSERT INTO threads (board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark, created_at_ms)
-                 VALUES (1, ?1, ?2, 0, 0, NULL, ?3, ?4, ?3, ?4)",
+                 VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, ?5, ?4, ?5)",
                 params![
+                    i64::try_from(board_id).unwrap_or(1),
                     title_trimmed,
                     agent.handle,
                     i64::try_from(wm).unwrap_or(i64::MAX),
@@ -2551,7 +2713,11 @@ impl BoardStore {
 
         self.with_mutation_tx(auth, |tx, agent, wm, prev_wm, now_ms| {
             let head_thread_id = resolve_head_thread_id(tx, req.thread_id)?;
-            let board_id: u64 = 1;
+            let board_id: u64 = tx.query_row(
+                "SELECT board_id FROM threads WHERE id = ?1",
+                params![i64::try_from(head_thread_id).unwrap_or(0)],
+                |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(1)),
+            )?;
 
             let mut scopes = normalized_scopes;
             let mut tier_col: Option<i8> = None;
@@ -2663,18 +2829,25 @@ impl BoardStore {
                     let rollup = req.rollup.as_ref().ok_or_else(|| {
                         BoardError::InvalidArgument("ROLLUP requires `rollup` payload".into())
                     })?;
-                    // Strict ROLLUP watermark invariant: rollup.watermark <= current_watermark (prev_wm)!
-                    if rollup.watermark > prev_wm {
-                        return Err(BoardError::FutureRollupWatermark {
-                            rollup_watermark: rollup.watermark,
-                            current_watermark: prev_wm,
-                        });
-                    }
                     if rollup.statements.is_empty() {
-                        return Err(BoardError::PreconditionFailed(
-                            "ROLLUP requires at least one provenance-backed statement".into(),
+                        // Drive Verus-verified `validate_rollup_provenance` even on empty statements
+                        // so future watermarks vs empty citations match kernel precedence.
+                        return Err(map_rollup_kernel_error(
+                            kernel_validate_rollup_provenance(
+                                KernelWatermark::new(prev_wm),
+                                KernelWatermark::new(rollup.watermark),
+                                &[],
+                            )
+                            .unwrap_err(),
+                            rollup.watermark,
+                            prev_wm,
+                            &[],
                         ));
                     }
+
+                    let mut citations: Vec<KernelRollupCitation> = Vec::new();
+                    let mut citation_meta: Vec<(String, u64, Option<u64>)> = Vec::new();
+
                     for st in &rollup.statements {
                         if st.text.trim().is_empty() {
                             return Err(BoardError::PreconditionFailed(
@@ -2688,7 +2861,14 @@ impl BoardStore {
                             ));
                         }
                         for src in &st.src {
-                            validate_rollup_source_exists(tx, &src.kind, src.id, rollup.watermark)?;
+                            let kind = src.kind.trim().to_owned();
+                            let item_wm = lookup_rollup_source_watermark(tx, &kind, src.id)?;
+                            citations.push(KernelRollupCitation::new(
+                                src.id,
+                                KernelWatermark::new(item_wm.unwrap_or(0)),
+                                item_wm.is_some(),
+                            ));
+                            citation_meta.push((kind, src.id, item_wm));
                         }
                     }
                     for &omitted_post_id in rollup
@@ -2699,13 +2879,29 @@ impl BoardStore {
                         .chain(rollup.omissions.dup.iter())
                         .chain(rollup.omissions.tan.iter())
                     {
-                        validate_rollup_source_exists(
-                            tx,
-                            "post",
+                        let item_wm = lookup_rollup_source_watermark(tx, "post", omitted_post_id)?;
+                        citations.push(KernelRollupCitation::new(
                             omitted_post_id,
-                            rollup.watermark,
-                        )?;
+                            KernelWatermark::new(item_wm.unwrap_or(0)),
+                            item_wm.is_some(),
+                        ));
+                        citation_meta.push(("post".to_owned(), omitted_post_id, item_wm));
                     }
+
+                    // Verus-verified ROLLUP provenance & causal watermark check (`oms-board-kernel`).
+                    if let Err(kerr) = kernel_validate_rollup_provenance(
+                        KernelWatermark::new(prev_wm),
+                        KernelWatermark::new(rollup.watermark),
+                        &citations,
+                    ) {
+                        return Err(map_rollup_kernel_error(
+                            kerr,
+                            rollup.watermark,
+                            prev_wm,
+                            &citation_meta,
+                        ));
+                    }
+
                     for raw_sc in &rollup.scope {
                         let norm = self.normalize_scope_str(raw_sc)?;
                         if !scopes.contains(&norm) {
@@ -2921,29 +3117,93 @@ impl BoardStore {
                         )));
                     }
 
-                    // Check overlapping active locks held by OTHER agents!
-                    let active_locks = load_all_locks(tx, now_ms, prev_wm)?;
-                    for existing in &active_locks {
-                        if !existing.stale
-                            && existing.holder != agent.handle
-                            && scopes_overlap(&existing.scope, &lock_scope)
+                    // Enforce Verus-verified `oms-board-kernel` Theorem 1 (HALT) & Theorem 2 (DIBS exclusivity).
+                    let active_halts = load_active_halt_rows(tx)?;
+                    let matching_halts =
+                        matching_halts_for_target(&active_halts, &agent.handle, &lock_scope, board_id);
+                    let lock_rows = load_all_lock_rows(tx, now_ms, prev_wm)?;
+                    let lock_turf = scope_to_turf_scope(&lock_scope, board_id).ok_or_else(|| {
+                        BoardError::PreconditionFailed(format!(
+                            "scope `{lock_scope}` cannot be mapped to a lockable TurfScope"
+                        ))
+                    })?;
+                    let mut gov =
+                        build_kernel_governance_state(prev_wm, !matching_halts.is_empty(), &lock_rows);
+                    let kernel_ttl_wm = req.lease_watermarks.unwrap_or(1);
+                    if let Err(kerr) = gov.acquire_dibs(
+                        KernelAgentId::new(agent.id),
+                        agent.is_moderator,
+                        lock_turf,
+                        kernel_ttl_wm,
+                    ) {
+                        return Err(match kerr {
+                            BoardKernelError::BoardHalted => BoardError::PermissionDenied(format!(
+                                "cannot {} on `{lock_scope}`: board/scope is frozen by active HALT",
+                                req.post_type.as_str()
+                            )),
+                            BoardKernelError::InvalidDibsTtl => BoardError::InvalidArgument(
+                                "DIBS lease_watermarks must be >= 1".into(),
+                            ),
+                            BoardKernelError::DibsConflict { holder } => {
+                                let holder_handle = lock_rows
+                                    .iter()
+                                    .find(|l| !l.view.stale && l.holder_id == holder.as_u64())
+                                    .map(|l| l.view.holder.clone())
+                                    .unwrap_or_else(|| format!("agent#{}", holder.as_u64()));
+                                BoardError::LockConflict {
+                                    scope: lock_scope,
+                                    holder: holder_handle,
+                                }
+                            }
+                            BoardKernelError::ClockOverflow => BoardError::ClockOverflow,
+                            other => BoardError::PreconditionFailed(format!(
+                                "DIBS kernel validation failed: {other:?}"
+                            )),
+                        });
+                    }
+
+                    // Also check directory-prefix DIBS conflicts on the same board (extending exact-file TurfScope).
+                    for existing in &lock_rows {
+                        if !existing.view.stale
+                            && existing.view.holder != agent.handle
+                            && scopes_overlap_on_boards(
+                                &existing.view.scope,
+                                existing.board_id,
+                                &lock_scope,
+                                board_id,
+                            )
                         {
                             return Err(BoardError::LockConflict {
                                 scope: lock_scope,
-                                holder: existing.holder.clone(),
+                                holder: existing.view.holder.clone(),
                             });
                         }
                     }
 
+                    // Reject EXTEND-DIBS if not owned by caller OR if the existing lease is already stale!
                     if req.post_type == PostType::ExtendDibs {
-                        let owns_lock = active_locks
+                        match lock_rows
                             .iter()
-                            .any(|l| l.scope == lock_scope && l.holder == agent.handle);
-                        if !owns_lock {
-                            return Err(BoardError::PermissionDenied(format!(
-                                "agent `{}` does not hold DIBS on `{lock_scope}`",
-                                agent.handle
-                            )));
+                            .find(|l| l.view.scope == lock_scope && l.board_id == board_id)
+                        {
+                            None => {
+                                return Err(BoardError::PermissionDenied(format!(
+                                    "agent `{}` does not hold DIBS on `{lock_scope}`",
+                                    agent.handle
+                                )));
+                            }
+                            Some(l) if l.view.holder != agent.handle => {
+                                return Err(BoardError::PermissionDenied(format!(
+                                    "agent `{}` does not hold DIBS on `{lock_scope}` (held by `{}`)",
+                                    agent.handle, l.view.holder
+                                )));
+                            }
+                            Some(l) if l.view.stale => {
+                                return Err(BoardError::PreconditionFailed(format!(
+                                    "cannot EXTEND-DIBS on `{lock_scope}`: existing lease is stale/expired; acquire a fresh DIBS"
+                                )));
+                            }
+                            Some(_) => {}
                         }
                     }
 
@@ -2966,27 +3226,70 @@ impl BoardStore {
                             )
                         })?;
                     let lock_scope = self.normalize_scope_str(raw_sym)?;
-                    let holder: Option<String> = tx
-                        .query_row(
-                            "SELECT holder_handle FROM dibs_locks WHERE scope = ?1",
-                            params![lock_scope],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    match holder {
-                        None => {
-                            return Err(BoardError::PreconditionFailed(format!(
-                                "no DIBS lock exists on `{lock_scope}`"
+                    let lock_turf = scope_to_turf_scope(&lock_scope, board_id).ok_or_else(|| {
+                        BoardError::PreconditionFailed(format!(
+                            "scope `{lock_scope}` cannot be mapped to a lockable TurfScope"
+                        ))
+                    })?;
+
+                    // Enforce Verus-verified `oms-board-kernel::turf::BoardGovernanceState::drop_dibs`:
+                    // - Active HALT blocks non-moderators (Theorem 1).
+                    // - Moderators are permitted to drop stuck leases held by other agents.
+                    let active_halts = load_active_halt_rows(tx)?;
+                    let matching_halts =
+                        matching_halts_for_target(&active_halts, &agent.handle, &lock_scope, board_id);
+                    let lock_rows = load_all_lock_rows(tx, now_ms, prev_wm)?;
+                    let mut gov =
+                        build_kernel_governance_state(prev_wm, !matching_halts.is_empty(), &lock_rows);
+
+                    match gov.drop_dibs(KernelAgentId::new(agent.id), agent.is_moderator, lock_turf) {
+                        Ok(_) => {}
+                        Err(BoardKernelError::BoardHalted) => {
+                            return Err(BoardError::PermissionDenied(format!(
+                                "cannot DROP-DIBS on `{lock_scope}`: board/scope is frozen by active HALT"
                             )));
                         }
-                        Some(h) if h != agent.handle => {
+                        Err(BoardKernelError::DibsPermissionDenied { holder }) => {
+                            let holder_handle = lock_rows
+                                .iter()
+                                .find(|l| l.holder_id == holder.as_u64() && l.view.scope == lock_scope)
+                                .map(|l| l.view.holder.clone())
+                                .unwrap_or_else(|| format!("agent#{}", holder.as_u64()));
                             return Err(BoardError::PermissionDenied(format!(
-                                "only DIBS holder `{h}` may DROP-DIBS on `{lock_scope}` (caller is `{}`)",
+                                "only DIBS holder `{holder_handle}` or a moderator may DROP-DIBS on `{lock_scope}` (caller is `{}`)",
                                 agent.handle
                             )));
                         }
-                        Some(_) => {}
+                        Err(BoardKernelError::DibsNotFound) => {
+                            // Allow holder or moderator to clean up an already-stale row if present.
+                            match lock_rows
+                                .iter()
+                                .find(|l| l.view.scope == lock_scope && l.board_id == board_id)
+                            {
+                                None => {
+                                    return Err(BoardError::PreconditionFailed(format!(
+                                        "no DIBS lock exists on `{lock_scope}`"
+                                    )));
+                                }
+                                Some(row) if !agent.is_moderator && row.view.holder != agent.handle => {
+                                    return Err(BoardError::PermissionDenied(format!(
+                                        "only DIBS holder `{}` or a moderator may DROP-DIBS on `{lock_scope}` (caller is `{}`)",
+                                        row.view.holder, agent.handle
+                                    )));
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        Err(BoardKernelError::ClockOverflow) => {
+                            return Err(BoardError::ClockOverflow);
+                        }
+                        Err(other) => {
+                            return Err(BoardError::PreconditionFailed(format!(
+                                "DROP-DIBS kernel validation failed: {other:?}"
+                            )));
+                        }
                     }
+
                     target_kind_col = Some("symbol".to_owned());
                     target_scope_col = Some(lock_scope.clone());
                     if !scopes.contains(&lock_scope) {
@@ -3098,6 +3401,9 @@ impl BoardStore {
                 }
 
                 PostType::Halt => {
+                    let mut gov = KernelBoardGovernanceState::new(KernelWatermark::new(prev_wm));
+                    gov.set_halt(agent.is_moderator, true)
+                        .map_err(|_| BoardError::ClockOverflow)?;
                     if let Some(rid) = req.rfc_id {
                         let (phase, proposer_handle): (String, String) = tx
                             .query_row(
@@ -3134,11 +3440,21 @@ impl BoardStore {
                 }
 
                 PostType::Unhalt => {
-                    if !agent.is_moderator {
-                        return Err(BoardError::PermissionDenied(format!(
-                            "UNHALT requires moderator privilege (caller `{}` is not a moderator)",
-                            agent.handle
-                        )));
+                    let mut gov = KernelBoardGovernanceState::new(KernelWatermark::new(prev_wm));
+                    gov.halted = true;
+                    if let Err(kerr) = gov.set_halt(agent.is_moderator, false) {
+                        return Err(match kerr {
+                            BoardKernelError::ModeratorRequired => {
+                                BoardError::PermissionDenied(format!(
+                                    "UNHALT requires moderator privilege (caller `{}` is not a moderator)",
+                                    agent.handle
+                                ))
+                            }
+                            BoardKernelError::ClockOverflow => BoardError::ClockOverflow,
+                            other => BoardError::PreconditionFailed(format!(
+                                "UNHALT kernel validation failed: {other:?}"
+                            )),
+                        });
                     }
                     let unhalt_scope = if let Some(raw_sym) = req
                         .symbol
@@ -3452,14 +3768,25 @@ impl BoardStore {
                 }
 
                 PostType::Dibs | PostType::ExtendDibs => {
-                    let lock_scope = scopes[0].clone();
+                    let lock_scope = target_scope_col
+                        .clone()
+                        .unwrap_or_else(|| scopes[0].clone());
                     let ttl = ttl_ms_col.unwrap_or(DEFAULT_DIBS_TTL_MS);
                     let expires_at_ms = now_ms.saturating_add(ttl);
-                    let expires_at_wm = req.lease_watermarks.map(|delta| wm.saturating_add(delta));
+                    let expires_at_wm = match req.lease_watermarks {
+                        Some(delta) => Some(
+                            KernelWatermark::new(wm)
+                                .checked_add(delta)
+                                .map_err(|_| BoardError::ClockOverflow)?
+                                .as_u64(),
+                        ),
+                        None => None,
+                    };
                     tx.execute(
                         "INSERT INTO dibs_locks (scope, board_id, holder_id, holder_handle, thread_id, post_id, expires_at_ms, expires_at_watermark, watermark)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                          ON CONFLICT(scope) DO UPDATE SET
+                            board_id = excluded.board_id,
                             holder_id = excluded.holder_id,
                             holder_handle = excluded.holder_handle,
                             thread_id = excluded.thread_id,
@@ -3482,15 +3809,30 @@ impl BoardStore {
                 }
 
                 PostType::DropDibs => {
-                    let lock_scope = scopes[0].clone();
-                    tx.execute(
-                        "DELETE FROM dibs_locks WHERE scope = ?1 AND holder_id = ?2",
-                        params![lock_scope, i64::try_from(agent.id).unwrap_or(0)],
-                    )?;
+                    let lock_scope = target_scope_col
+                        .clone()
+                        .unwrap_or_else(|| scopes[0].clone());
+                    if agent.is_moderator {
+                        tx.execute(
+                            "DELETE FROM dibs_locks WHERE scope = ?1 AND board_id = ?2",
+                            params![lock_scope, i64::try_from(board_id).unwrap_or(1)],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM dibs_locks WHERE scope = ?1 AND board_id = ?2 AND holder_id = ?3",
+                            params![
+                                lock_scope,
+                                i64::try_from(board_id).unwrap_or(1),
+                                i64::try_from(agent.id).unwrap_or(0)
+                            ],
+                        )?;
+                    }
                 }
 
                 PostType::Concern => {
-                    let hold_scope = scopes[0].clone();
+                    let hold_scope = target_scope_col
+                        .clone()
+                        .unwrap_or_else(|| scopes[0].clone());
                     let ttl = ttl_ms_col.unwrap_or(DEFAULT_DIBS_TTL_MS);
                     let until_ms = now_ms.saturating_add(ttl);
                     tx.execute(
@@ -3511,7 +3853,9 @@ impl BoardStore {
                 }
 
                 PostType::Rfc => {
-                    let rfc_scope = scopes[0].clone();
+                    let rfc_scope = target_scope_col
+                        .clone()
+                        .unwrap_or_else(|| scopes[0].clone());
                     let action = req.action.as_deref().unwrap_or("write").trim();
                     let window_ms = req.window_ms.unwrap_or(60_000);
                     let irreversible = req.irreversible.unwrap_or(false) || action == "delete";
@@ -3620,13 +3964,32 @@ impl BoardStore {
                             params![new_phase, i64::try_from(rid).unwrap_or(0)],
                         )?;
                     }
-                    let halt_scope = scopes[0].clone();
+                    let halt_scope = target_scope_col
+                        .clone()
+                        .unwrap_or_else(|| format!("board:{board_id}"));
+                    let halt_board_id = match parse_board_scope_id(&halt_scope) {
+                        Some(explicit_bid) => {
+                            let exists: Option<i64> = tx
+                                .query_row(
+                                    "SELECT 1 FROM boards WHERE id = ?1",
+                                    params![i64::try_from(explicit_bid).unwrap_or(0)],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            if exists.is_some() {
+                                explicit_bid
+                            } else {
+                                board_id
+                            }
+                        }
+                        None => board_id,
+                    };
                     tx.execute(
                         "INSERT INTO halts (scope, board_id, halted_by_handle, post_id, reason, active, halted_watermark)
                          VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
                         params![
                             halt_scope,
-                            i64::try_from(board_id).unwrap_or(1),
+                            i64::try_from(halt_board_id).unwrap_or(1),
                             agent.handle,
                             i64::try_from(post_id).unwrap_or(0),
                             req.reason.as_deref(),
@@ -3636,17 +3999,35 @@ impl BoardStore {
                 }
 
                 PostType::Unhalt => {
-                    let unhalt_scope = scopes[0].clone();
-                    if unhalt_scope == "board:*" || unhalt_scope == format!("board:{board_id}") {
+                    let unhalt_scope = target_scope_col
+                        .clone()
+                        .unwrap_or_else(|| format!("board:{board_id}"));
+                    if unhalt_scope == "board:*" {
                         tx.execute(
                             "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                             WHERE active = 1 AND board_id = ?3",
-                            params![
-                                agent.handle,
-                                i64::try_from(wm).unwrap_or(0),
-                                i64::try_from(board_id).unwrap_or(1),
-                            ],
+                             WHERE active = 1",
+                            params![agent.handle, i64::try_from(wm).unwrap_or(0)],
                         )?;
+                    } else if let Some(target_bid) = parse_board_scope_id(&unhalt_scope) {
+                        let active_halts = load_active_halt_rows(tx)?;
+                        for h in active_halts {
+                            if scopes_overlap_on_boards(
+                                &unhalt_scope,
+                                target_bid,
+                                &h.view.scope,
+                                h.board_id,
+                            ) {
+                                tx.execute(
+                                    "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
+                                     WHERE id = ?3",
+                                    params![
+                                        agent.handle,
+                                        i64::try_from(wm).unwrap_or(0),
+                                        i64::try_from(h.view.id).unwrap_or(0),
+                                    ],
+                                )?;
+                            }
+                        }
                     } else {
                         tx.execute(
                             "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
@@ -3750,10 +4131,11 @@ impl BoardStore {
         })
     }
 
-    /// `may_write`: Evaluate whether `auth` is permitted to mutate `raw_scope` right now.
+    /// `may_write`: Evaluate whether `auth` is permitted to mutate `raw_scope` right now
+    /// (defaulting non-`board:` scopes to board `1`, while explicit `board:<id>` scopes target `<id>`).
     ///
-    /// Enforces:
-    /// 1. Active governance `HALT` freeze -> `Allowed = false` (`BlockedByHalt`) for all
+    /// Backed directly by Verus-verified `oms_board_kernel::turf::BoardGovernanceState::evaluate_may_write`:
+    /// 1. Active board-/scope-scoped `HALT` freeze -> `Allowed = false` (`BlockedByHalt`) for all
     ///    non-moderator writers (moderators remain permitted to perform emergency remediation).
     /// 2. Exclusive `DIBS` turf locks -> `Allowed = false` (`BlockedByDibs { holder }`) for
     ///    every agent other than the active lease holder until `DROP-DIBS` or TTL/watermark expiry.
@@ -3764,7 +4146,18 @@ impl BoardStore {
         auth: &AgentAuth,
         raw_scope: impl AsRef<str>,
     ) -> Result<MayWriteDecision, BoardError> {
+        self.may_write_on_board(auth, 1, raw_scope)
+    }
+
+    /// `may_write_on_board`: Evaluate write permission for `auth` targeting `raw_scope` on `board_id`.
+    pub fn may_write_on_board(
+        &self,
+        auth: &AgentAuth,
+        board_id: u64,
+        raw_scope: impl AsRef<str>,
+    ) -> Result<MayWriteDecision, BoardError> {
         let target_scope = self.normalize_scope_str(raw_scope.as_ref())?;
+        let effective_board_id = parse_board_scope_id(&target_scope).unwrap_or(board_id);
         self.with_authenticated_read(auth, |tx, agent, wm, now_ms| {
             let mut block_reasons = Vec::new();
             let mut reasons = Vec::new();
@@ -3776,69 +4169,113 @@ impl BoardStore {
                 });
             }
 
-            // 1. Check active HALT gates (applies to all non-moderator writers).
-            if !agent.is_moderator {
-                let active_halts = load_active_halts(tx)?;
-                for h in active_halts {
-                    let applies = h.scope == "board:*"
-                        || h.scope == "board:1"
-                        || h.scope == format!("agent:{}", agent.handle)
-                        || scopes_overlap(&h.scope, &target_scope);
-                    if applies {
-                        let detail = match &h.reason {
-                            Some(r) => format!(
-                                "Blocked by active HALT on `{}` by `{}`: {r}",
-                                h.scope, h.halted_by
-                            ),
-                            None => format!(
-                                "Blocked by active HALT on `{}` by `{}`",
-                                h.scope, h.halted_by
-                            ),
-                        };
-                        reasons.push(detail);
-                        block_reasons.push(WriteBlockReason::BlockedByHalt {
-                            scope: h.scope,
-                            halted_by: h.halted_by,
-                            reason: h.reason,
-                            halt_post_id: h.post_id,
-                        });
-                    }
-                }
-            }
+            // 1. Evaluate Verus-verified `BoardGovernanceState::evaluate_may_write` (Theorems 1 & 2).
+            let active_halts = load_active_halt_rows(tx)?;
+            let matching_halts = matching_halts_for_target(
+                &active_halts,
+                &agent.handle,
+                &target_scope,
+                effective_board_id,
+            );
+            let lock_rows = load_all_lock_rows(tx, now_ms, wm)?;
+            let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
+            let target_turf = scope_to_turf_scope(&target_scope, effective_board_id)
+                .unwrap_or(KernelTurfScope::WholeBoard {
+                    board_id: effective_board_id,
+                });
 
-            // 2. Check active DIBS locks overlapping `target_scope`.
-            let locks = load_all_locks(tx, now_ms, wm)?;
-            for lock in locks {
-                if !lock.stale
-                    && lock.holder != agent.handle
-                    && scopes_overlap(&lock.scope, &target_scope)
-                {
-                    reasons.push(format!(
-                        "Scope `{target_scope}` is locked via DIBS (`{}`) by `{}`.",
-                        lock.scope, lock.holder
-                    ));
-                    block_reasons.push(WriteBlockReason::BlockedByDibs {
-                        holder: lock.holder,
-                        locked_scope: lock.scope,
-                        expires_at_ms: lock.expires_at_ms,
-                        expires_at_watermark: lock.expires_at_watermark,
+            let kernel_decision = gov.evaluate_may_write(
+                KernelAgentId::new(agent.id),
+                agent.is_moderator,
+                target_turf,
+            );
+
+            if matches!(kernel_decision, KernelWriteGateDecision::BlockedByHalt) {
+                for h in &matching_halts {
+                    let detail = match &h.view.reason {
+                        Some(r) => format!(
+                            "Blocked by active HALT on `{}` by `{}`: {r}",
+                            h.view.scope, h.view.halted_by
+                        ),
+                        None => format!(
+                            "Blocked by active HALT on `{}` by `{}`",
+                            h.view.scope, h.view.halted_by
+                        ),
+                    };
+                    reasons.push(detail);
+                    block_reasons.push(WriteBlockReason::BlockedByHalt {
+                        scope: h.view.scope.clone(),
+                        halted_by: h.view.halted_by.clone(),
+                        reason: h.view.reason.clone(),
+                        halt_post_id: h.view.post_id,
                     });
                 }
             }
 
-            // 3. Check active CONCERN holds overlapping `target_scope`.
-            let holds = load_active_holds(tx, now_ms)?;
+            // 2. Collect overlapping live foreign DIBS locks (honoring kernel BlockedByDibs + directory prefixes).
+            let mut reported_dibs = false;
+            for lock in &lock_rows {
+                if !lock.view.stale
+                    && lock.view.holder != agent.handle
+                    && scopes_overlap_on_boards(
+                        &lock.view.scope,
+                        lock.board_id,
+                        &target_scope,
+                        effective_board_id,
+                    )
+                {
+                    reported_dibs = true;
+                    reasons.push(format!(
+                        "Scope `{target_scope}` is locked via DIBS (`{}`) by `{}`.",
+                        lock.view.scope, lock.view.holder
+                    ));
+                    block_reasons.push(WriteBlockReason::BlockedByDibs {
+                        holder: lock.view.holder.clone(),
+                        locked_scope: lock.view.scope.clone(),
+                        expires_at_ms: lock.view.expires_at_ms,
+                        expires_at_watermark: lock.view.expires_at_watermark,
+                    });
+                }
+            }
+            if let KernelWriteGateDecision::BlockedByDibs { holder } = kernel_decision {
+                if !reported_dibs {
+                    let holder_handle = lock_rows
+                        .iter()
+                        .find(|l| l.holder_id == holder.as_u64())
+                        .map(|l| l.view.holder.clone())
+                        .unwrap_or_else(|| format!("agent#{}", holder.as_u64()));
+                    reasons.push(format!(
+                        "Scope `{target_scope}` is locked via DIBS by `{holder_handle}`."
+                    ));
+                    block_reasons.push(WriteBlockReason::BlockedByDibs {
+                        holder: holder_handle,
+                        locked_scope: target_scope.clone(),
+                        expires_at_ms: 0,
+                        expires_at_watermark: None,
+                    });
+                }
+            }
+
+            // 3. Check active CONCERN holds overlapping `target_scope` on the same board.
+            let holds = load_active_hold_rows(tx, now_ms)?;
             for hold in holds {
-                if hold.holder != agent.handle && scopes_overlap(&hold.scope, &target_scope) {
+                if hold.view.holder != agent.handle
+                    && scopes_overlap_on_boards(
+                        &hold.view.scope,
+                        hold.board_id,
+                        &target_scope,
+                        effective_board_id,
+                    )
+                {
                     reasons.push(format!(
                         "Scope `{target_scope}` has an active CONCERN hold by `{}`: {}",
-                        hold.holder, hold.reason
+                        hold.view.holder, hold.view.reason
                     ));
                     block_reasons.push(WriteBlockReason::BlockedByConcern {
-                        holder: hold.holder,
-                        scope: hold.scope,
-                        reason: hold.reason,
-                        until_ms: hold.until_ms,
+                        holder: hold.view.holder,
+                        scope: hold.view.scope,
+                        reason: hold.view.reason,
+                        until_ms: hold.view.until_ms,
                     });
                 }
             }
@@ -3868,28 +4305,32 @@ impl BoardStore {
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let wm = read_clock_watermark_conn(&guard)?;
-        let matches_filter = |scope: &str| -> bool {
+        let matches_filter = |scope: &str, item_board_id: u64| -> bool {
             normalized_filters.is_empty()
-                || normalized_filters
-                    .iter()
-                    .any(|f| f == "board:1" || f == "board:*" || scopes_overlap(f, scope))
+                || normalized_filters.iter().any(|f| {
+                    f == "board:*" || scopes_overlap_on_boards(f, 1, scope, item_board_id)
+                })
         };
 
-        let locks = load_all_locks(&guard, now_ms, wm)?
+        let locks = load_all_lock_rows(&guard, now_ms, wm)?
             .into_iter()
-            .filter(|l| matches_filter(&l.scope))
+            .filter(|l| matches_filter(&l.view.scope, l.board_id))
+            .map(|l| l.view)
             .collect();
-        let holds = load_active_holds(&guard, now_ms)?
+        let holds = load_active_hold_rows(&guard, now_ms)?
             .into_iter()
-            .filter(|h| matches_filter(&h.scope))
+            .filter(|h| matches_filter(&h.view.scope, h.board_id))
+            .map(|h| h.view)
             .collect();
-        let halts = load_active_halts(&guard)?
+        let halts = load_active_halt_rows(&guard)?
             .into_iter()
-            .filter(|h| matches_filter(&h.scope))
+            .filter(|h| matches_filter(&h.view.scope, h.board_id))
+            .map(|h| h.view)
             .collect();
-        let rfcs = load_rfcs(&guard)?
+        let rfcs = load_rfc_rows(&guard)?
             .into_iter()
-            .filter(|r| matches_filter(&r.scope))
+            .filter(|(rfc_board_id, r)| matches_filter(&r.scope, *rfc_board_id))
+            .map(|(_, r)| r)
             .collect();
 
         Ok(TurfView {
@@ -3927,17 +4368,17 @@ impl BoardStore {
         }
 
         let kind_allowed = |k: SearchKind| -> bool { q.kinds.is_empty() || q.kinds.contains(&k) };
-        let scope_matches = |item_scopes: &[String]| -> bool {
+        let scope_matches = |item_scopes: &[String], item_board_id: u64| -> bool {
             if norm_scopes.is_empty() {
                 return true;
             }
             norm_scopes.iter().any(|wanted| {
-                if wanted == "board:1" || wanted == "board:*" {
+                if wanted == "board:*" {
                     return true;
                 }
-                item_scopes
-                    .iter()
-                    .any(|actual| actual == wanted || scopes_overlap(wanted, actual))
+                item_scopes.iter().any(|actual| {
+                    actual == wanted || scopes_overlap_on_boards(wanted, 1, actual, item_board_id)
+                })
             })
         };
 
@@ -3967,7 +4408,7 @@ impl BoardStore {
                 if !q.include_obsolete && claim.obsoleted_by_id.is_some() {
                     continue;
                 }
-                if !scope_matches(&claim.scopes) {
+                if !scope_matches(&claim.scopes, claim.board_id) {
                     continue;
                 }
                 if let Some(min_t) = q.min_tier {
@@ -4026,7 +4467,7 @@ impl BoardStore {
                 if !q.types.is_empty() && !q.types.contains(&post.post_type) {
                     continue;
                 }
-                if !scope_matches(&post.scopes) {
+                if !scope_matches(&post.scopes, post.board_id) {
                     continue;
                 }
                 let standing = match post.claim_id {
@@ -4091,7 +4532,7 @@ impl BoardStore {
                         continue;
                     }
                     let sc_vec = vec![canonical_scope.clone()];
-                    if !scope_matches(&sc_vec) {
+                    if !scope_matches(&sc_vec, board_id) {
                         continue;
                     }
                     hits.push(BoardSearchHit {
@@ -4139,7 +4580,7 @@ impl BoardStore {
                         continue;
                     }
                     let sc_vec = vec![format!("board:{board_id}")];
-                    if !scope_matches(&sc_vec) {
+                    if !scope_matches(&sc_vec, board_id) {
                         continue;
                     }
                     hits.push(BoardSearchHit {
@@ -4183,7 +4624,7 @@ impl BoardStore {
                         continue;
                     }
                     let sc_vec = vec![format!("board:{board_id}")];
-                    if !scope_matches(&sc_vec) {
+                    if !scope_matches(&sc_vec, board_id) {
                         continue;
                     }
                     hits.push(BoardSearchHit {
@@ -4225,7 +4666,7 @@ impl BoardStore {
                         continue;
                     }
                     let sc_vec = vec![scope];
-                    if !scope_matches(&sc_vec) {
+                    if !scope_matches(&sc_vec, board_id) {
                         continue;
                     }
                     hits.push(BoardSearchHit {
@@ -4799,12 +5240,11 @@ fn require_query_exists(conn: &Connection, query_id: u64) -> Result<(), BoardErr
     Ok(())
 }
 
-fn validate_rollup_source_exists(
+fn lookup_rollup_source_watermark(
     conn: &Connection,
     kind: &str,
     id: u64,
-    max_watermark: u64,
-) -> Result<(), BoardError> {
+) -> Result<Option<u64>, BoardError> {
     let id_i64 = i64::try_from(id).unwrap_or(0);
     let src_wm: Option<i64> = match kind.trim() {
         "post" => conn
@@ -4841,20 +5281,51 @@ fn validate_rollup_source_exists(
             )));
         }
     };
+    Ok(src_wm.map(|wm_i64| u64::try_from(wm_i64).unwrap_or(0)))
+}
 
-    let Some(wm_i64) = src_wm else {
-        return Err(BoardError::MissingRollupSource {
-            kind: kind.trim().to_owned(),
-            id,
-        });
-    };
-    let item_wm = u64::try_from(wm_i64).unwrap_or(0);
-    if item_wm > max_watermark {
-        return Err(BoardError::PreconditionFailed(format!(
-            "ROLLUP source `{kind}:{id}` has watermark {item_wm} > rollup.watermark {max_watermark}"
-        )));
+fn map_rollup_kernel_error(
+    kerr: BoardKernelError,
+    rollup_watermark: u64,
+    current_watermark: u64,
+    citation_meta: &[(String, u64, Option<u64>)],
+) -> BoardError {
+    match kerr {
+        BoardKernelError::FutureRollupWatermark => BoardError::FutureRollupWatermark {
+            rollup_watermark,
+            current_watermark,
+        },
+        BoardKernelError::EmptyRollupCitations => BoardError::PreconditionFailed(
+            "ROLLUP requires at least one provenance-backed statement".into(),
+        ),
+        BoardKernelError::MissingRollupCitation => {
+            if let Some((kind, id, _)) = citation_meta.iter().find(|(_, _, wm)| wm.is_none()) {
+                BoardError::MissingRollupSource {
+                    kind: kind.clone(),
+                    id: *id,
+                }
+            } else {
+                BoardError::PreconditionFailed("ROLLUP cited a missing provenance source".into())
+            }
+        }
+        BoardKernelError::CitationExceedsRollupWatermark => {
+            if let Some((kind, id, Some(item_wm))) = citation_meta
+                .iter()
+                .find(|(_, _, wm)| wm.is_some_and(|w| w > rollup_watermark))
+            {
+                BoardError::PreconditionFailed(format!(
+                    "ROLLUP source `{kind}:{id}` has watermark {item_wm} > rollup.watermark {rollup_watermark}"
+                ))
+            } else {
+                BoardError::PreconditionFailed(
+                    "ROLLUP source watermark exceeds rollup.watermark".into(),
+                )
+            }
+        }
+        other => BoardError::PreconditionFailed(format!(
+            "ROLLUP provenance validation failed: {other:?}"
+        )),
     }
-    Ok(())
 }
 
 fn load_thread_by_id(
@@ -5300,108 +5771,201 @@ fn load_post_from_conn(conn: &Connection, post_id: u64) -> Result<BoardPost, Boa
     })
 }
 
-fn load_all_locks(
+#[derive(Debug, Clone)]
+struct LockRow {
+    board_id: u64,
+    holder_id: u64,
+    view: DibsLockView,
+}
+
+impl LockRow {
+    fn to_kernel_lease(&self, _current_watermark: u64) -> Option<KernelDibsLease> {
+        let scope = scope_to_turf_scope(&self.view.scope, self.board_id)?;
+        let expires_wm = if self.view.stale {
+            KernelWatermark::new(0)
+        } else {
+            match self.view.expires_at_watermark {
+                Some(ewm) => KernelWatermark::new(ewm),
+                None => KernelWatermark::new(u64::MAX),
+            }
+        };
+        Some(KernelDibsLease::new(
+            KernelAgentId::new(self.holder_id),
+            scope,
+            expires_wm,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HoldRow {
+    board_id: u64,
+    view: ConcernHoldView,
+}
+
+#[derive(Debug, Clone)]
+struct HaltRow {
+    board_id: u64,
+    view: HaltView,
+}
+
+fn matching_halts_for_target(
+    active_halts: &[HaltRow],
+    agent_handle: &str,
+    target_scope: &str,
+    target_board_id: u64,
+) -> Vec<HaltRow> {
+    let agent_scope = format!("agent:{agent_handle}");
+    active_halts
+        .iter()
+        .filter(|h| {
+            h.view.scope == "board:*"
+                || h.view.scope == agent_scope
+                || scopes_overlap_on_boards(&h.view.scope, h.board_id, target_scope, target_board_id)
+        })
+        .cloned()
+        .collect()
+}
+
+fn build_kernel_governance_state(
+    eval_watermark: u64,
+    halted: bool,
+    lock_rows: &[LockRow],
+) -> KernelBoardGovernanceState {
+    let mut state = KernelBoardGovernanceState::new(KernelWatermark::new(eval_watermark));
+    state.halted = halted;
+    for row in lock_rows {
+        if let Some(lease) = row.to_kernel_lease(eval_watermark) {
+            state.active_dibs.push(lease);
+        }
+    }
+    state
+}
+
+fn load_all_lock_rows(
     conn: &Connection,
     now_ms: u64,
     current_watermark: u64,
-) -> Result<Vec<DibsLockView>, BoardError> {
+) -> Result<Vec<LockRow>, BoardError> {
     let mut stmt = conn.prepare(
-        "SELECT scope, holder_handle, thread_id, post_id, expires_at_ms, expires_at_watermark, watermark
+        "SELECT scope, board_id, holder_id, holder_handle, thread_id, post_id, expires_at_ms, expires_at_watermark, watermark
          FROM dibs_locks ORDER BY scope",
     )?;
     let rows = stmt
         .query_map([], |r| {
-            let expires_at_ms = u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0);
+            let expires_at_ms = u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0);
             let expires_at_watermark = r
-                .get::<_, Option<i64>>(5)?
+                .get::<_, Option<i64>>(7)?
                 .and_then(|v| u64::try_from(v).ok());
             let expired_by_time = now_ms >= expires_at_ms;
             let expired_by_wm = expires_at_watermark
-                .map(|ewm| current_watermark > ewm)
+                .map(|ewm| current_watermark >= ewm)
                 .unwrap_or(false);
-            Ok(DibsLockView {
-                scope: r.get(0)?,
-                holder: r.get(1)?,
-                thread_id: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                post_id: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                expires_at_ms,
-                expires_at_watermark,
-                stale: expired_by_time || expired_by_wm,
-                watermark: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+            Ok(LockRow {
+                board_id: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
+                holder_id: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                view: DibsLockView {
+                    scope: r.get(0)?,
+                    holder: r.get(3)?,
+                    thread_id: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    post_id: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                    expires_at_ms,
+                    expires_at_watermark,
+                    stale: expired_by_time || expired_by_wm,
+                    watermark: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                },
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-fn load_active_holds(conn: &Connection, now_ms: u64) -> Result<Vec<ConcernHoldView>, BoardError> {
+fn load_active_hold_rows(conn: &Connection, now_ms: u64) -> Result<Vec<HoldRow>, BoardError> {
     let mut stmt = conn.prepare(
-        "SELECT id, scope, holder_handle, thread_id, post_id, reason, until_ms, watermark
+        "SELECT id, board_id, scope, holder_handle, thread_id, post_id, reason, until_ms, watermark
          FROM concern_holds WHERE until_ms > ?1 ORDER BY id",
     )?;
     let rows = stmt
         .query_map(params![i64::try_from(now_ms).unwrap_or(0)], |r| {
-            Ok(ConcernHoldView {
-                id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                scope: r.get(1)?,
-                holder: r.get(2)?,
-                thread_id: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                post_id: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                reason: r.get(5)?,
-                until_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-                watermark: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+            Ok(HoldRow {
+                board_id: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
+                view: ConcernHoldView {
+                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    scope: r.get(2)?,
+                    holder: r.get(3)?,
+                    thread_id: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    post_id: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                    reason: r.get(6)?,
+                    until_ms: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    watermark: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                },
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-fn load_active_halts(conn: &Connection) -> Result<Vec<HaltView>, BoardError> {
+fn load_active_halt_rows(conn: &Connection) -> Result<Vec<HaltRow>, BoardError> {
     let mut stmt = conn.prepare(
-        "SELECT id, scope, halted_by_handle, post_id, reason, active, halted_watermark
+        "SELECT id, board_id, scope, halted_by_handle, post_id, reason, active, halted_watermark
          FROM halts WHERE active = 1 ORDER BY id",
     )?;
     let rows = stmt
         .query_map([], |r| {
-            Ok(HaltView {
-                id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                scope: r.get(1)?,
-                halted_by: r.get(2)?,
-                post_id: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                reason: r.get(4)?,
-                active: r.get::<_, i64>(5)? != 0,
-                halted_watermark: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+            Ok(HaltRow {
+                board_id: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
+                view: HaltView {
+                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    scope: r.get(2)?,
+                    halted_by: r.get(3)?,
+                    post_id: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                    reason: r.get(5)?,
+                    active: r.get::<_, i64>(6)? != 0,
+                    halted_watermark: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                },
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-fn load_rfcs(conn: &Connection) -> Result<Vec<RfcView>, BoardError> {
+fn load_rfc_rows(conn: &Connection) -> Result<Vec<(u64, RfcView)>, BoardError> {
     let mut stmt = conn.prepare(
-        "SELECT id, post_id, thread_id, proposer_handle, scope, action, window_ms, irreversible, phase, watermark
+        "SELECT id, board_id, post_id, thread_id, proposer_handle, scope, action, window_ms, irreversible, phase, watermark
          FROM rfcs ORDER BY id",
     )?;
     let base_rows = stmt
         .query_map([], |r| {
             Ok((
                 u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
                 u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                r.get::<_, String>(3)?,
+                u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
-                u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-                r.get::<_, i64>(7)? != 0,
-                r.get::<_, String>(8)?,
-                u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                r.get::<_, String>(6)?,
+                u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, String>(9)?,
+                u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0),
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut out = Vec::with_capacity(base_rows.len());
-    for (id, post_id, thread_id, proposer, scope, action, window_ms, irreversible, phase, wm) in
-        base_rows
+    for (
+        id,
+        board_id,
+        post_id,
+        thread_id,
+        proposer,
+        scope,
+        action,
+        window_ms,
+        irreversible,
+        phase,
+        wm,
+    ) in base_rows
     {
         let mut ack_stmt = conn.prepare(
             "SELECT agent_handle, kind FROM rfc_acks WHERE rfc_id = ?1 ORDER BY watermark",
@@ -5420,20 +5984,23 @@ fn load_rfcs(conn: &Connection) -> Result<Vec<RfcView>, BoardError> {
                 nack_by.push(h);
             }
         }
-        out.push(RfcView {
-            id,
-            post_id,
-            thread_id,
-            proposer,
-            scope,
-            action,
-            window_ms,
-            irreversible,
-            phase,
-            lgtm_by,
-            nack_by,
-            watermark: wm,
-        });
+        out.push((
+            board_id,
+            RfcView {
+                id,
+                post_id,
+                thread_id,
+                proposer,
+                scope,
+                action,
+                window_ms,
+                irreversible,
+                phase,
+                lgtm_by,
+                nack_by,
+                watermark: wm,
+            },
+        ));
     }
     Ok(out)
 }

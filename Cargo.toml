@@ -10,6 +10,8 @@ description = "Governed multi-agent epistemic Board and native Beads dependency-
 async-trait = "0.1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
+oms-beads-kernel = { path = "../oms-engine/crates/oms-beads-kernel" }
+oms-board-kernel = { path = "../oms-engine/crates/oms-board-kernel" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }

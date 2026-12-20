@@ -13,6 +13,20 @@
 //!   fail-closed with [`BeadsError::DependencyCycleDetected`].
 
 use async_trait::async_trait;
+use oms_beads_kernel::claim::{
+    atomic_claim_bead as kernel_atomic_claim_bead, close_bead as kernel_close_bead,
+    release_claim as kernel_release_claim, reopen_bead as kernel_reopen_bead,
+};
+use oms_beads_kernel::dag::{
+    BeadsGraphState as KernelBeadsGraphState,
+    check_edge_would_create_cycle as kernel_check_edge_would_create_cycle,
+};
+use oms_beads_kernel::paging::compute_page_bounds as kernel_compute_page_bounds;
+use oms_beads_kernel::types::{
+    AgentId as KernelBeadsAgentId, BeadId as KernelBeadId, BeadIssueType as KernelBeadIssueType,
+    BeadNode as KernelBeadNode, BeadPriority as KernelBeadPriority, BeadRev as KernelBeadRev,
+    BeadStatus as KernelBeadStatus, BeadsKernelError, DepEdge as KernelDepEdge,
+};
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
@@ -61,7 +75,8 @@ pub const BEADS_TOOL_TEXT_CAP: usize = 64_000;
 /// Maximum lines emitted when rendering `dep_tree`.
 pub const MAX_DEPENDENCY_TREE_LINES: usize = 200;
 
-const NATIVE_BEADS_SCHEMA_VERSION: i64 = 4;
+const NATIVE_BEADS_SCHEMA_VERSION: i64 = 5;
+const MIN_SUPPORTED_BEADS_SCHEMA_VERSION: i64 = 4;
 const MAX_TITLE_BYTES: usize = 512;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_MEMORY_BYTES: usize = 64 * 1024;
@@ -220,10 +235,16 @@ pub struct BeadsBlockerSummary {
     pub status: Option<String>,
 }
 
+fn default_issue_rev() -> u64 {
+    1
+}
+
 /// Hydrated Beads issue record faithful to upstream `BeadsIssue`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeadsIssue {
     pub id: String,
+    #[serde(default = "default_issue_rev")]
+    pub rev: u64,
     pub title: String,
     pub status: BeadsIssueStatus,
     pub priority: u8,
@@ -387,6 +408,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS issues (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
+    rev INTEGER NOT NULL DEFAULT 1,
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     design TEXT NOT NULL DEFAULT '',
@@ -578,6 +600,7 @@ impl BeadsRepository {
                 )));
             }
             tx.execute_batch(BEADS_DDL)?;
+            ensure_issues_rev_column(&tx)?;
             if prefix.is_some() {
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('issue_prefix', ?1)
@@ -617,10 +640,18 @@ impl BeadsRepository {
         if !db_path.is_file() {
             return Err(BeadsError::NotInitialized(root));
         }
-        let conn = open_sqlite_wal(&db_path)?;
+        let mut conn = open_sqlite_wal(&db_path)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != NATIVE_BEADS_SCHEMA_VERSION {
+        if !(MIN_SUPPORTED_BEADS_SCHEMA_VERSION..=NATIVE_BEADS_SCHEMA_VERSION).contains(&version) {
             return Err(BeadsError::NotInitialized(root));
+        }
+        if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&conn)? {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_issues_rev_column(&tx)?;
+            tx.execute_batch(&format!(
+                "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
+            ))?;
+            tx.commit()?;
         }
         Ok(Self {
             root,
@@ -685,11 +716,9 @@ impl BeadsRepository {
             ));
         }
         let priority = input.priority.unwrap_or(2);
-        if priority > 4 {
-            return Err(BeadsError::InvalidArgument(format!(
-                "issue priority must be in 0..=4, got {priority}"
-            )));
-        }
+        KernelBeadPriority::new_checked(priority).map_err(|_| {
+            BeadsError::InvalidArgument(format!("issue priority must be in 0..=4, got {priority}"))
+        })?;
         let issue_type = input.issue_type.unwrap_or(BeadsIssueType::Task);
         let description = input.description.unwrap_or_default();
         let design = input.design.unwrap_or_default();
@@ -722,11 +751,11 @@ impl BeadsRepository {
 
         tx.execute(
             "INSERT INTO issues (
-                id, title, description, design, acceptance_criteria, notes,
+                id, rev, title, description, design, acceptance_criteria, notes,
                 status, priority, issue_type, assignee, parent_id,
                 created_at, created_by, updated_at, started_at, closed_at, close_reason
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, '',
+                ?1, 1, ?2, ?3, ?4, ?5, '',
                 'open', ?6, ?7, '', ?8,
                 ?9, ?10, ?9, NULL, NULL, ''
              )",
@@ -773,7 +802,7 @@ impl BeadsRepository {
             ));
         }
 
-        let has_change = input.claim == Some(true)
+        let has_change = input.claim.is_some()
             || input.title.is_some()
             || input.description.is_some()
             || input.notes.is_some()
@@ -783,72 +812,339 @@ impl BeadsRepository {
             || input.status.is_some();
         if !has_change {
             return Err(BeadsError::InvalidArgument(
-                "update requires at least one field change or `claim: true`".into(),
+                "update requires at least one field change or `claim`".into(),
             ));
         }
 
         if let Some(p) = input.priority {
-            if p > 4 {
-                return Err(BeadsError::InvalidArgument(format!(
-                    "issue priority must be in 0..=4, got {p}"
-                )));
-            }
+            KernelBeadPriority::new_checked(p).map_err(|_| {
+                BeadsError::InvalidArgument(format!("issue priority must be in 0..=4, got {p}"))
+            })?;
         }
 
         let mut guard = self.lock_conn()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let (cur_status_raw, cur_assignee, cur_started_at): (String, String, Option<String>) = tx
+        let (
+            seq_i64,
+            cur_status_raw,
+            cur_priority_i64,
+            cur_issue_type_raw,
+            cur_assignee,
+            cur_started_at,
+            cur_closed_at,
+            cur_rev_i64,
+        ): (i64, String, i64, String, String, Option<String>, Option<String>, i64) = tx
             .query_row(
-                "SELECT status, assignee, started_at FROM issues WHERE id = ?1",
+                "SELECT seq, status, priority, issue_type, assignee, started_at, closed_at, rev FROM issues WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or_else(|| BeadsError::IssueNotFound(id.clone()))?;
 
+        let seq = u64::try_from(seq_i64).unwrap_or(0);
+        let cur_status = BeadsIssueStatus::parse(&cur_status_raw)?;
+        let cur_priority = u8::try_from(cur_priority_i64).unwrap_or(2);
+        let cur_issue_type = BeadsIssueType::parse(&cur_issue_type_raw)?;
+        let cur_rev = u64::try_from(cur_rev_i64).unwrap_or(1);
+        let expected_rev = KernelBeadRev::new(cur_rev);
+        let actor = input.actor.trim();
+
         let now = now_iso_timestamp();
-        let mut next_status = input
-            .status
-            .map(BeadsIssueStatus::as_str)
-            .unwrap_or(cur_status_raw.as_str())
-            .to_owned();
+        let mut next_status = cur_status;
         let mut next_assignee = cur_assignee.clone();
         let mut next_started_at = cur_started_at;
+        let mut next_closed_at = cur_closed_at;
+        let next_rev: u64;
 
-        if input.claim == Some(true) {
-            let actor = input.actor.trim();
-            if actor.is_empty() {
-                return Err(BeadsError::InvalidArgument(
-                    "atomic claim requires non-empty `actor`".into(),
-                ));
+        match input.claim {
+            Some(true) => {
+                if actor.is_empty() {
+                    return Err(BeadsError::InvalidArgument(
+                        "atomic claim requires non-empty `actor`".into(),
+                    ));
+                }
+                if cur_status == BeadsIssueStatus::Deferred {
+                    return Err(BeadsError::InvalidClaimState {
+                        id: id.clone(),
+                        status: cur_status_raw,
+                    });
+                }
+                if cur_status == BeadsIssueStatus::InProgress && cur_assignee.is_empty() {
+                    return Err(BeadsError::AlreadyClaimed {
+                        id: id.clone(),
+                        holder: "<unknown>".to_owned(),
+                    });
+                }
+                if !cur_assignee.is_empty() && cur_assignee != actor {
+                    return Err(BeadsError::AlreadyClaimed {
+                        id: id.clone(),
+                        holder: cur_assignee,
+                    });
+                }
+                let mut node = build_kernel_bead_node(
+                    seq,
+                    cur_rev,
+                    cur_issue_type,
+                    cur_status,
+                    cur_priority,
+                    &cur_assignee,
+                )?;
+                let bumped = kernel_atomic_claim_bead(&mut node, beads_agent_id(actor), expected_rev)
+                    .map_err(|kerr| map_claim_kernel_error(kerr, &id, &cur_status_raw, &cur_assignee))?;
+                next_status = BeadsIssueStatus::InProgress;
+                next_assignee = actor.to_owned();
+                if next_started_at.is_none() {
+                    next_started_at = Some(now.clone());
+                }
+                next_rev = bumped.as_u64();
             }
-            if cur_status_raw == "closed" || cur_status_raw == "deferred" {
-                return Err(BeadsError::InvalidClaimState {
-                    id: id.clone(),
-                    status: cur_status_raw,
-                });
+            Some(false) => {
+                if cur_status == BeadsIssueStatus::Deferred {
+                    return Err(BeadsError::InvalidClaimState {
+                        id: id.clone(),
+                        status: cur_status_raw,
+                    });
+                }
+                if cur_assignee.is_empty() {
+                    if cur_status == BeadsIssueStatus::InProgress {
+                        return Err(BeadsError::AlreadyClaimed {
+                            id: id.clone(),
+                            holder: "<unknown>".to_owned(),
+                        });
+                    }
+                    return Err(BeadsError::InvalidClaimState {
+                        id: id.clone(),
+                        status: cur_status_raw,
+                    });
+                }
+                if actor.is_empty() || cur_assignee != actor {
+                    return Err(BeadsError::AlreadyClaimed {
+                        id: id.clone(),
+                        holder: cur_assignee,
+                    });
+                }
+                let mut node = build_kernel_bead_node(
+                    seq,
+                    cur_rev,
+                    cur_issue_type,
+                    cur_status,
+                    cur_priority,
+                    &cur_assignee,
+                )?;
+                let bumped = kernel_release_claim(&mut node, beads_agent_id(actor), expected_rev)
+                    .map_err(|kerr| map_claim_kernel_error(kerr, &id, &cur_status_raw, &cur_assignee))?;
+                next_status = BeadsIssueStatus::Open;
+                next_assignee.clear();
+                next_rev = bumped.as_u64();
             }
-            if !cur_assignee.is_empty() && cur_assignee != actor {
-                return Err(BeadsError::AlreadyClaimed {
-                    id: id.clone(),
-                    holder: cur_assignee,
-                });
-            }
-            if cur_status_raw == "in_progress" && cur_assignee != actor {
-                return Err(BeadsError::AlreadyClaimed {
-                    id: id.clone(),
-                    holder: if cur_assignee.is_empty() {
-                        "<unknown>".to_owned()
-                    } else {
-                        cur_assignee
-                    },
-                });
-            }
-            next_status = "in_progress".to_owned();
-            next_assignee = actor.to_owned();
-            if next_started_at.is_none() {
-                next_started_at = Some(now.clone());
+            None => {
+                if let Some(requested_status) = input.status {
+                    // Prevent foreign-actor claim hijacking on an `in_progress` bead held by another assignee!
+                    if cur_status == BeadsIssueStatus::InProgress {
+                        if !cur_assignee.is_empty() && (actor.is_empty() || cur_assignee != actor) {
+                            if requested_status == BeadsIssueStatus::Open {
+                                // Drive Verus-verified `release_claim` so non-holder fails closed.
+                                let mut node = build_kernel_bead_node(
+                                    seq,
+                                    cur_rev,
+                                    cur_issue_type,
+                                    cur_status,
+                                    cur_priority,
+                                    &cur_assignee,
+                                )?;
+                                let _ = kernel_release_claim(
+                                    &mut node,
+                                    beads_agent_id(actor),
+                                    expected_rev,
+                                );
+                            }
+                            return Err(BeadsError::AlreadyClaimed {
+                                id: id.clone(),
+                                holder: cur_assignee,
+                            });
+                        }
+                        if cur_assignee.is_empty() && requested_status != BeadsIssueStatus::InProgress
+                        {
+                            return Err(BeadsError::AlreadyClaimed {
+                                id: id.clone(),
+                                holder: "<unknown>".to_owned(),
+                            });
+                        }
+                    }
+
+                    match (cur_status, requested_status) {
+                        (BeadsIssueStatus::InProgress, BeadsIssueStatus::Open) => {
+                            let mut node = build_kernel_bead_node(
+                                seq,
+                                cur_rev,
+                                cur_issue_type,
+                                cur_status,
+                                cur_priority,
+                                &cur_assignee,
+                            )?;
+                            let bumped = kernel_release_claim(
+                                &mut node,
+                                beads_agent_id(actor),
+                                expected_rev,
+                            )
+                            .map_err(|kerr| {
+                                map_claim_kernel_error(kerr, &id, &cur_status_raw, &cur_assignee)
+                            })?;
+                            next_status = BeadsIssueStatus::Open;
+                            next_assignee.clear();
+                            next_rev = bumped.as_u64();
+                        }
+                        (BeadsIssueStatus::Closed, BeadsIssueStatus::Open) => {
+                            let mut node = build_kernel_bead_node(
+                                seq,
+                                cur_rev,
+                                cur_issue_type,
+                                cur_status,
+                                cur_priority,
+                                &cur_assignee,
+                            )?;
+                            let bumped = kernel_reopen_bead(&mut node, expected_rev).map_err(
+                                |kerr| {
+                                    map_claim_kernel_error(
+                                        kerr,
+                                        &id,
+                                        &cur_status_raw,
+                                        &cur_assignee,
+                                    )
+                                },
+                            )?;
+                            next_status = BeadsIssueStatus::Open;
+                            next_assignee.clear();
+                            next_closed_at = None;
+                            next_rev = bumped.as_u64();
+                        }
+                        (
+                            BeadsIssueStatus::Open
+                            | BeadsIssueStatus::InProgress
+                            | BeadsIssueStatus::Closed,
+                            BeadsIssueStatus::Closed,
+                        ) => {
+                            let mut node = build_kernel_bead_node(
+                                seq,
+                                cur_rev,
+                                cur_issue_type,
+                                cur_status,
+                                cur_priority,
+                                &cur_assignee,
+                            )?;
+                            let bumped = kernel_close_bead(&mut node, expected_rev).map_err(
+                                |kerr| {
+                                    map_claim_kernel_error(
+                                        kerr,
+                                        &id,
+                                        &cur_status_raw,
+                                        &cur_assignee,
+                                    )
+                                },
+                            )?;
+                            next_status = BeadsIssueStatus::Closed;
+                            next_assignee.clear();
+                            next_closed_at = Some(now.clone());
+                            next_rev = bumped.as_u64();
+                        }
+                        (BeadsIssueStatus::Open, BeadsIssueStatus::InProgress) => {
+                            if actor.is_empty() {
+                                return Err(BeadsError::InvalidArgument(
+                                    "transitioning to `in_progress` requires non-empty `actor`"
+                                        .into(),
+                                ));
+                            }
+                            if !cur_assignee.is_empty() && cur_assignee != actor {
+                                return Err(BeadsError::AlreadyClaimed {
+                                    id: id.clone(),
+                                    holder: cur_assignee,
+                                });
+                            }
+                            let mut node = build_kernel_bead_node(
+                                seq,
+                                cur_rev,
+                                cur_issue_type,
+                                cur_status,
+                                cur_priority,
+                                &cur_assignee,
+                            )?;
+                            let bumped = kernel_atomic_claim_bead(
+                                &mut node,
+                                beads_agent_id(actor),
+                                expected_rev,
+                            )
+                            .map_err(|kerr| {
+                                map_claim_kernel_error(kerr, &id, &cur_status_raw, &cur_assignee)
+                            })?;
+                            next_status = BeadsIssueStatus::InProgress;
+                            next_assignee = actor.to_owned();
+                            if next_started_at.is_none() {
+                                next_started_at = Some(now.clone());
+                            }
+                            next_rev = bumped.as_u64();
+                        }
+                        (BeadsIssueStatus::Closed, BeadsIssueStatus::InProgress) => {
+                            let mut node = build_kernel_bead_node(
+                                seq,
+                                cur_rev,
+                                cur_issue_type,
+                                cur_status,
+                                cur_priority,
+                                &cur_assignee,
+                            )?;
+                            let err = kernel_atomic_claim_bead(
+                                &mut node,
+                                beads_agent_id(actor),
+                                expected_rev,
+                            )
+                            .unwrap_err();
+                            return Err(map_claim_kernel_error(
+                                err,
+                                &id,
+                                &cur_status_raw,
+                                &cur_assignee,
+                            ));
+                        }
+                        (_, target) => {
+                            let bumped = expected_rev.checked_next().map_err(|_| {
+                                BeadsError::InvalidArgument(
+                                    "issue revision counter overflow".into(),
+                                )
+                            })?;
+                            next_status = target;
+                            if matches!(
+                                target,
+                                BeadsIssueStatus::Deferred | BeadsIssueStatus::Closed
+                            ) {
+                                next_assignee.clear();
+                            }
+                            if target == BeadsIssueStatus::Closed {
+                                next_closed_at = Some(now.clone());
+                            } else if cur_status == BeadsIssueStatus::Closed {
+                                next_closed_at = None;
+                            }
+                            next_rev = bumped.as_u64();
+                        }
+                    }
+                } else {
+                    let bumped = expected_rev.checked_next().map_err(|_| {
+                        BeadsError::InvalidArgument("issue revision counter overflow".into())
+                    })?;
+                    next_rev = bumped.as_u64();
+                }
             }
         }
 
@@ -915,9 +1211,20 @@ impl BeadsRepository {
             )?;
         }
 
+        let next_rev_i64 = i64::try_from(next_rev).map_err(|_| {
+            BeadsError::InvalidArgument("issue revision counter overflow".into())
+        })?;
         tx.execute(
-            "UPDATE issues SET status = ?1, assignee = ?2, started_at = ?3, updated_at = ?4 WHERE id = ?5",
-            params![next_status, next_assignee, next_started_at, now, id],
+            "UPDATE issues SET status = ?1, assignee = ?2, started_at = ?3, closed_at = ?4, updated_at = ?5, rev = ?6 WHERE id = ?7",
+            params![
+                next_status.as_str(),
+                next_assignee,
+                next_started_at,
+                next_closed_at,
+                now,
+                next_rev_i64,
+                id
+            ],
         )?;
 
         let updated = hydrate_issue_from_conn(&tx, &id)?;
@@ -926,7 +1233,7 @@ impl BeadsRepository {
     }
 
     /// `close`: Close a single issue or batch of issues with an optional `reason`
-    /// inside `BEGIN IMMEDIATE`.
+    /// inside `BEGIN IMMEDIATE`, driven by Verus-verified `oms_beads_kernel::claim::close_bead`.
     pub fn close(
         &self,
         ids: &[String],
@@ -958,14 +1265,51 @@ impl BeadsRepository {
 
         let mut guard = self.lock_conn()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for id in &unique_ids {
-            require_issue_exists(&tx, id)?;
-        }
         let now = now_iso_timestamp();
+
+        let mut pending_updates = Vec::with_capacity(unique_ids.len());
         for id in &unique_ids {
+            let (seq_i64, status_raw, priority_i64, issue_type_raw, assignee, rev_i64): (
+                i64,
+                String,
+                i64,
+                String,
+                String,
+                i64,
+            ) = tx
+                .query_row(
+                    "SELECT seq, status, priority, issue_type, assignee, rev FROM issues WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?
+                .ok_or_else(|| BeadsError::IssueNotFound(id.clone()))?;
+
+            let cur_status = BeadsIssueStatus::parse(&status_raw)?;
+            let cur_issue_type = BeadsIssueType::parse(&issue_type_raw)?;
+            let cur_priority = u8::try_from(priority_i64).unwrap_or(2);
+            let cur_rev = u64::try_from(rev_i64).unwrap_or(1);
+            let mut node = build_kernel_bead_node(
+                u64::try_from(seq_i64).unwrap_or(0),
+                cur_rev,
+                cur_issue_type,
+                cur_status,
+                cur_priority,
+                &assignee,
+            )?;
+            let bumped = kernel_close_bead(&mut node, KernelBeadRev::new(cur_rev)).map_err(
+                |kerr| map_claim_kernel_error(kerr, id, &status_raw, &assignee),
+            )?;
+            let next_rev_i64 = i64::try_from(bumped.as_u64()).map_err(|_| {
+                BeadsError::InvalidArgument("issue revision counter overflow".into())
+            })?;
+            pending_updates.push((id.clone(), next_rev_i64));
+        }
+
+        for (id, next_rev_i64) in &pending_updates {
             tx.execute(
-                "UPDATE issues SET status = 'closed', closed_at = ?1, close_reason = ?2, updated_at = ?1 WHERE id = ?3",
-                params![now, close_reason, id],
+                "UPDATE issues SET status = 'closed', assignee = '', closed_at = ?1, close_reason = ?2, updated_at = ?1, rev = ?3 WHERE id = ?4",
+                params![now, close_reason, next_rev_i64, id],
             )?;
         }
         let mut out = Vec::with_capacity(unique_ids.len());
@@ -1067,68 +1411,54 @@ impl BeadsRepository {
         Ok(out)
     }
 
-    /// `ready`: Open issues whose blocking dependencies are ALL `closed`, ordered by `priority 0..=4`.
+    /// `ready`: Open issues whose blocking dependencies are ALL `closed`, ordered by `priority 0..=4`,
+    /// computed directly via Verus-verified `oms_beads_kernel::dag::BeadsGraphState`.
     pub fn ready(&self, limit: usize, offset: usize) -> Result<Vec<BeadsIssue>, BeadsError> {
         let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT issue.id
-             FROM issues issue
-             WHERE issue.status = 'open'
-               AND NOT EXISTS (
-                   SELECT 1 FROM dependencies dep
-                   LEFT JOIN issues blocker ON blocker.id = dep.depends_on_id
-                   WHERE dep.issue_id = issue.id
-                     AND dep.type IN ('blocks', 'conditional-blocks', 'waits-for')
-                     AND (blocker.id IS NULL OR blocker.status <> 'closed')
-               )
-             ORDER BY issue.priority ASC, issue.seq ASC, issue.id ASC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let ids: Vec<String> = stmt
-            .query_map(
-                params![
-                    i64::try_from(limit).unwrap_or(50),
-                    i64::try_from(offset).unwrap_or(0),
-                ],
-                |r| r.get(0),
-            )?
-            .collect::<Result<Vec<String>, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(hydrate_issue_from_conn(&guard, &id)?);
+        let loaded = load_beads_graph_state(&guard)?;
+        let (ready_indices, _blocked_indices) = loaded.graph.collect_ready_and_blocked();
+        let mut verified_ready: Vec<usize> = ready_indices
+            .into_iter()
+            .filter(|&idx| loaded.graph.is_bead_ready(idx))
+            .collect();
+        verified_ready.sort_by(|&a, &b| {
+            let ra = &loaded.rows[a];
+            let rb = &loaded.rows[b];
+            ra.priority
+                .cmp(&rb.priority)
+                .then_with(|| ra.seq.cmp(&rb.seq))
+                .then_with(|| ra.id.cmp(&rb.id))
+        });
+        let bounds = kernel_compute_page_bounds(verified_ready.len(), offset, limit);
+        let mut out = Vec::with_capacity(bounds.page_len());
+        for &idx in &verified_ready[bounds.start..bounds.end] {
+            out.push(hydrate_issue_from_conn(&guard, &loaded.rows[idx].id)?);
         }
         Ok(out)
     }
 
-    /// `blocked`: Unclosed issues with `>= 1` unclosed blocking dependency, ordered by `priority 0..=4`.
+    /// `blocked`: Unclosed issues with `>= 1` unclosed blocking dependency, ordered by `priority 0..=4`,
+    /// computed directly via Verus-verified `oms_beads_kernel::dag::BeadsGraphState`.
     pub fn blocked(&self, limit: usize, offset: usize) -> Result<Vec<BeadsIssue>, BeadsError> {
         let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT issue.id
-             FROM issues issue
-             WHERE issue.status IN ('open', 'in_progress')
-               AND EXISTS (
-                   SELECT 1 FROM dependencies dep
-                   LEFT JOIN issues blocker ON blocker.id = dep.depends_on_id
-                   WHERE dep.issue_id = issue.id
-                     AND dep.type IN ('blocks', 'conditional-blocks', 'waits-for')
-                     AND (blocker.id IS NULL OR blocker.status <> 'closed')
-               )
-             ORDER BY issue.priority ASC, issue.seq ASC, issue.id ASC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let ids: Vec<String> = stmt
-            .query_map(
-                params![
-                    i64::try_from(limit).unwrap_or(50),
-                    i64::try_from(offset).unwrap_or(0),
-                ],
-                |r| r.get(0),
-            )?
-            .collect::<Result<Vec<String>, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(hydrate_issue_from_conn(&guard, &id)?);
+        let loaded = load_beads_graph_state(&guard)?;
+        let (_ready_indices, blocked_indices) = loaded.graph.collect_ready_and_blocked();
+        let mut verified_blocked: Vec<usize> = blocked_indices
+            .into_iter()
+            .filter(|&idx| loaded.rows[idx].status != BeadsIssueStatus::Deferred)
+            .collect();
+        verified_blocked.sort_by(|&a, &b| {
+            let ra = &loaded.rows[a];
+            let rb = &loaded.rows[b];
+            ra.priority
+                .cmp(&rb.priority)
+                .then_with(|| ra.seq.cmp(&rb.seq))
+                .then_with(|| ra.id.cmp(&rb.id))
+        });
+        let bounds = kernel_compute_page_bounds(verified_blocked.len(), offset, limit);
+        let mut out = Vec::with_capacity(bounds.page_len());
+        for &idx in &verified_blocked[bounds.start..bounds.end] {
+            out.push(hydrate_issue_from_conn(&guard, &loaded.rows[idx].id)?);
         }
         Ok(out)
     }
@@ -1429,35 +1759,16 @@ impl BeadsRepository {
         )
         .unwrap_or(0);
 
-        let ready = usize::try_from(guard.query_row::<i64, _, _>(
-            "SELECT COUNT(*) FROM issues issue
-             WHERE issue.status = 'open'
-               AND NOT EXISTS (
-                   SELECT 1 FROM dependencies dep
-                   LEFT JOIN issues blocker ON blocker.id = dep.depends_on_id
-                   WHERE dep.issue_id = issue.id
-                     AND dep.type IN ('blocks', 'conditional-blocks', 'waits-for')
-                     AND (blocker.id IS NULL OR blocker.status <> 'closed')
-               )",
-            [],
-            |r| r.get(0),
-        )?)
-        .unwrap_or(0);
-
-        let blocked = usize::try_from(guard.query_row::<i64, _, _>(
-            "SELECT COUNT(*) FROM issues issue
-             WHERE issue.status IN ('open', 'in_progress')
-               AND EXISTS (
-                   SELECT 1 FROM dependencies dep
-                   LEFT JOIN issues blocker ON blocker.id = dep.depends_on_id
-                   WHERE dep.issue_id = issue.id
-                     AND dep.type IN ('blocks', 'conditional-blocks', 'waits-for')
-                     AND (blocker.id IS NULL OR blocker.status <> 'closed')
-               )",
-            [],
-            |r| r.get(0),
-        )?)
-        .unwrap_or(0);
+        let loaded = load_beads_graph_state(&guard)?;
+        let (ready_indices, blocked_indices) = loaded.graph.collect_ready_and_blocked();
+        let ready = ready_indices
+            .into_iter()
+            .filter(|&idx| loaded.graph.is_bead_ready(idx))
+            .count();
+        let blocked = blocked_indices
+            .into_iter()
+            .filter(|&idx| loaded.rows[idx].status != BeadsIssueStatus::Deferred)
+            .count();
 
         Ok(BeadsStats {
             total,
@@ -1469,14 +1780,243 @@ impl BeadsRepository {
             blocked,
             dependencies,
             memories,
-            cycles: 0,
+            cycles: loaded.cycles,
         })
     }
 }
 
 // ============================================================================
-// Internal SQLite WAL & DFS DAG Acyclicity Helpers
+// Internal SQLite WAL & Verus-Verified `oms-beads-kernel` Bridges
 // ============================================================================
+
+fn beads_agent_id(actor: &str) -> KernelBeadsAgentId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oms-beads-agent-v1:");
+    hasher.update(actor.as_bytes());
+    let digest = hasher.finalize();
+    KernelBeadsAgentId::new(u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]))
+}
+
+fn map_issue_type_to_kernel(issue_type: BeadsIssueType) -> KernelBeadIssueType {
+    match issue_type {
+        BeadsIssueType::Bug => KernelBeadIssueType::Bug,
+        BeadsIssueType::Feature => KernelBeadIssueType::Feature,
+        BeadsIssueType::Task => KernelBeadIssueType::Task,
+        BeadsIssueType::Epic => KernelBeadIssueType::Epic,
+        BeadsIssueType::Chore => KernelBeadIssueType::Chore,
+    }
+}
+
+fn map_status_to_kernel(status: BeadsIssueStatus) -> KernelBeadStatus {
+    match status {
+        BeadsIssueStatus::Open => KernelBeadStatus::Open,
+        BeadsIssueStatus::InProgress | BeadsIssueStatus::Deferred => KernelBeadStatus::InProgress,
+        BeadsIssueStatus::Closed => KernelBeadStatus::Closed,
+    }
+}
+
+fn build_kernel_bead_node(
+    seq: u64,
+    rev: u64,
+    issue_type: BeadsIssueType,
+    status: BeadsIssueStatus,
+    priority: u8,
+    assignee: &str,
+) -> Result<KernelBeadNode, BeadsError> {
+    let k_prio = KernelBeadPriority::new_checked(priority).map_err(|_| {
+        BeadsError::InvalidArgument(format!("issue priority must be in 0..=4, got {priority}"))
+    })?;
+    let k_assignee = (!assignee.is_empty()).then(|| beads_agent_id(assignee));
+    Ok(KernelBeadNode::new(
+        KernelBeadId::new(seq),
+        KernelBeadRev::new(rev),
+        map_issue_type_to_kernel(issue_type),
+        map_status_to_kernel(status),
+        k_prio,
+        k_assignee,
+        None,
+    ))
+}
+
+fn map_claim_kernel_error(
+    kerr: BeadsKernelError,
+    id: &str,
+    cur_status: &str,
+    cur_assignee: &str,
+) -> BeadsError {
+    match kerr {
+        BeadsKernelError::BeadClosed | BeadsKernelError::BeadNotClosed => {
+            BeadsError::InvalidClaimState {
+                id: id.to_owned(),
+                status: cur_status.to_owned(),
+            }
+        }
+        BeadsKernelError::AlreadyClaimed { .. } | BeadsKernelError::NotClaimHolder => {
+            BeadsError::AlreadyClaimed {
+                id: id.to_owned(),
+                holder: if cur_assignee.is_empty() {
+                    "<unknown>".to_owned()
+                } else {
+                    cur_assignee.to_owned()
+                },
+            }
+        }
+        BeadsKernelError::CounterOverflow => {
+            BeadsError::InvalidArgument("issue revision counter overflow".into())
+        }
+        BeadsKernelError::InvalidPriority => {
+            BeadsError::InvalidArgument("issue priority must be in 0..=4".into())
+        }
+        other => BeadsError::InvalidArgument(format!("beads kernel rejected transition: {other:?}")),
+    }
+}
+
+fn has_issues_rev_column(conn: &Connection) -> Result<bool, BeadsError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(issues)")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|c| c == "rev"))
+}
+
+fn ensure_issues_rev_column(tx: &Transaction<'_>) -> Result<(), BeadsError> {
+    if !has_issues_rev_column(tx)? {
+        tx.execute_batch("ALTER TABLE issues ADD COLUMN rev INTEGER NOT NULL DEFAULT 1;")?;
+    }
+    Ok(())
+}
+
+struct BeadRowMeta {
+    seq: u64,
+    id: String,
+    priority: u8,
+    status: BeadsIssueStatus,
+}
+
+struct LoadedBeadsGraph {
+    graph: KernelBeadsGraphState,
+    rows: Vec<BeadRowMeta>,
+    cycles: usize,
+}
+
+fn load_beads_graph_state(conn: &Connection) -> Result<LoadedBeadsGraph, BeadsError> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, id, status, priority, issue_type, assignee, parent_id
+         FROM issues
+         ORDER BY seq ASC",
+    )?;
+    let raw_rows = stmt
+        .query_map([], |r| {
+            Ok((
+                u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                u8::try_from(r.get::<_, i64>(3)?).unwrap_or(2),
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut graph = KernelBeadsGraphState::new();
+    let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rows = Vec::with_capacity(raw_rows.len());
+
+    for (seq, id, status_raw, priority, issue_type_raw, assignee, parent_id) in raw_rows {
+        let status = BeadsIssueStatus::parse(&status_raw)?;
+        let issue_type = BeadsIssueType::parse(&issue_type_raw)?;
+        let k_prio = KernelBeadPriority::new_checked(priority).map_err(|_| {
+            BeadsError::InvalidArgument(format!("issue priority must be in 0..=4, got {priority}"))
+        })?;
+        let parent_idx = parent_id
+            .as_deref()
+            .and_then(|p| id_to_idx.get(p).copied())
+            .filter(|&pidx| pidx < graph.beads.len());
+
+        let idx = graph
+            .add_bead(
+                KernelBeadId::new(seq),
+                map_issue_type_to_kernel(issue_type),
+                k_prio,
+                parent_idx,
+            )
+            .map_err(|e| BeadsError::InvalidArgument(format!("failed to load bead into kernel DAG: {e:?}")))?;
+
+        match status {
+            BeadsIssueStatus::Open => {}
+            BeadsIssueStatus::InProgress | BeadsIssueStatus::Deferred => {
+                let holder = if assignee.is_empty() {
+                    KernelBeadsAgentId::new(0)
+                } else {
+                    beads_agent_id(&assignee)
+                };
+                graph
+                    .claim_bead(idx, holder, KernelBeadRev::new(0))
+                    .map_err(|e| {
+                        BeadsError::InvalidArgument(format!(
+                            "failed to project in-progress bead into kernel DAG: {e:?}"
+                        ))
+                    })?;
+            }
+            BeadsIssueStatus::Closed => {
+                graph
+                    .close_bead_at(idx, KernelBeadRev::new(0))
+                    .map_err(|e| {
+                        BeadsError::InvalidArgument(format!(
+                            "failed to project closed bead into kernel DAG: {e:?}"
+                        ))
+                    })?;
+            }
+        }
+
+        id_to_idx.insert(id.clone(), idx);
+        rows.push(BeadRowMeta {
+            seq,
+            id,
+            priority,
+            status,
+        });
+    }
+
+    let mut dep_stmt = conn.prepare(
+        "SELECT DISTINCT issue_id, depends_on_id
+         FROM dependencies
+         WHERE type IN ('blocks', 'conditional-blocks', 'waits-for')
+         ORDER BY issue_id, depends_on_id",
+    )?;
+    let dep_rows = dep_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut cycles = 0_usize;
+    for (child_id, blocker_id) in dep_rows {
+        let (Some(&child_idx), Some(&blocker_idx)) =
+            (id_to_idx.get(&child_id), id_to_idx.get(&blocker_id))
+        else {
+            continue;
+        };
+        match graph.add_blocking_edge(child_idx, blocker_idx) {
+            Ok(()) | Err(BeadsKernelError::DuplicateEdge) => {}
+            Err(BeadsKernelError::DependencyCycleDetected) => {
+                cycles = cycles.saturating_add(1);
+            }
+            Err(other) => {
+                return Err(BeadsError::InvalidArgument(format!(
+                    "failed to project blocking edge into kernel DAG: {other:?}"
+                )));
+            }
+        }
+    }
+
+    Ok(LoadedBeadsGraph {
+        graph,
+        rows,
+        cycles,
+    })
+}
 
 fn open_sqlite_wal(db_path: &Path) -> Result<Connection, BeadsError> {
     let conn = Connection::open(db_path)?;
@@ -1544,7 +2084,7 @@ fn allocate_next_issue_id(tx: &Transaction<'_>) -> Result<String, BeadsError> {
 }
 
 /// Insert a directed dependency edge `child_id -> blocker_id` after verifying strict DAG acyclicity
-/// via explicit DFS inside the active `BEGIN IMMEDIATE` transaction.
+/// via Verus-verified `oms_beads_kernel::dag::check_edge_would_create_cycle` inside `BEGIN IMMEDIATE`.
 fn insert_dependency_in_tx(
     tx: &Transaction<'_>,
     child_id: &str,
@@ -1554,27 +2094,70 @@ fn insert_dependency_in_tx(
     created_at: &str,
     enforce_blocking_dag: bool,
 ) -> Result<bool, BeadsError> {
-    if child_id == blocker_id {
+    if enforce_blocking_dag && is_blocking_dep_type(dep_type) {
+        let mut id_stmt = tx.prepare("SELECT id FROM issues ORDER BY seq ASC")?;
+        let idx_to_id: Vec<String> = id_stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, issue_id) in idx_to_id.iter().enumerate() {
+            id_to_idx.insert(issue_id.clone(), idx);
+        }
+
+        let child_idx = *id_to_idx
+            .get(child_id)
+            .ok_or_else(|| BeadsError::IssueNotFound(child_id.to_owned()))?;
+        let blocker_idx = *id_to_idx
+            .get(blocker_id)
+            .ok_or_else(|| BeadsError::IssueNotFound(blocker_id.to_owned()))?;
+
+        let mut dep_stmt = tx.prepare(
+            "SELECT DISTINCT issue_id, depends_on_id
+             FROM dependencies
+             WHERE type IN ('blocks', 'conditional-blocks', 'waits-for')
+             ORDER BY issue_id, depends_on_id",
+        )?;
+        let raw_edges = dep_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut kernel_edges: Vec<KernelDepEdge> = Vec::with_capacity(raw_edges.len());
+        for (src, dst) in raw_edges {
+            if let (Some(&u), Some(&v)) = (id_to_idx.get(&src), id_to_idx.get(&dst)) {
+                kernel_edges.push(KernelDepEdge::new(u, v));
+            }
+        }
+
+        if let Err(kerr) = kernel_check_edge_would_create_cycle(
+            idx_to_id.len(),
+            &kernel_edges,
+            child_idx,
+            blocker_idx,
+        ) {
+            return Err(match kerr {
+                BeadsKernelError::DependencyCycleDetected => {
+                    let cycle_path = reconstruct_cycle_witness(
+                        &idx_to_id,
+                        &kernel_edges,
+                        child_idx,
+                        blocker_idx,
+                    );
+                    BeadsError::DependencyCycleDetected {
+                        child_id: child_id.to_owned(),
+                        blocker_id: blocker_id.to_owned(),
+                        cycle_path,
+                    }
+                }
+                other => BeadsError::InvalidArgument(format!(
+                    "DAG kernel rejected dependency `{child_id} -> {blocker_id}`: {other:?}"
+                )),
+            });
+        }
+    } else if child_id == blocker_id {
         return Err(BeadsError::DependencyCycleDetected {
             child_id: child_id.to_owned(),
             blocker_id: blocker_id.to_owned(),
             cycle_path: vec![child_id.to_owned(), blocker_id.to_owned()],
         });
-    }
-
-    if enforce_blocking_dag && is_blocking_dep_type(dep_type) {
-        if let Some(mut path_from_blocker_to_child) =
-            find_blocking_path_dfs(tx, blocker_id, child_id)?
-        {
-            let mut full_cycle = Vec::with_capacity(path_from_blocker_to_child.len() + 1);
-            full_cycle.push(child_id.to_owned());
-            full_cycle.append(&mut path_from_blocker_to_child);
-            return Err(BeadsError::DependencyCycleDetected {
-                child_id: child_id.to_owned(),
-                blocker_id: blocker_id.to_owned(),
-                cycle_path: full_cycle,
-            });
-        }
     }
 
     let changed = tx.execute(
@@ -1585,67 +2168,55 @@ fn insert_dependency_in_tx(
     Ok(changed > 0)
 }
 
-/// Explicit iterative DFS over blocking dependency edges inside the active transaction.
-///
-/// Returns `Some(vec![start, ..., target])` if `target` is reachable from `start`.
-fn find_blocking_path_dfs(
-    conn: &Connection,
-    start: &str,
-    target: &str,
-) -> Result<Option<Vec<String>>, BeadsError> {
-    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT issue_id, depends_on_id
-             FROM dependencies
-             WHERE type IN ('blocks', 'conditional-blocks', 'waits-for')
-             ORDER BY issue_id, depends_on_id",
-        )?;
-        let edges = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (src, dst) in edges {
-            adj.entry(src).or_default().push(dst);
-        }
+/// Reconstruct a diagnostic cycle path `[child, blocker, ..., child]` after
+/// `oms_beads_kernel::dag::check_edge_would_create_cycle` rejects an edge.
+fn reconstruct_cycle_witness(
+    idx_to_id: &[String],
+    edges: &[KernelDepEdge],
+    child_idx: usize,
+    blocker_idx: usize,
+) -> Vec<String> {
+    if child_idx == blocker_idx {
+        return vec![idx_to_id[child_idx].clone(), idx_to_id[blocker_idx].clone()];
     }
+    let n = idx_to_id.len();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut visited = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    visited[blocker_idx] = true;
+    queue.push_back(blocker_idx);
 
-    let mut visited = BTreeSet::new();
-    let mut parent_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut stack = vec![start.to_owned()];
-    visited.insert(start.to_owned());
-
-    while let Some(node) = stack.pop() {
-        if node == target {
-            let mut rev_path = vec![target.to_owned()];
-            let mut cur = target;
-            while cur != start {
-                let Some(prev) = parent_map.get(cur) else {
+    while let Some(cur) = queue.pop_front() {
+        if cur == child_idx {
+            let mut rev_path = vec![idx_to_id[child_idx].clone()];
+            let mut cursor = child_idx;
+            while cursor != blocker_idx {
+                let Some(prev) = parent[cursor] else {
                     break;
                 };
-                rev_path.push(prev.clone());
-                cur = prev.as_str();
+                rev_path.push(idx_to_id[prev].clone());
+                cursor = prev;
             }
+            rev_path.push(idx_to_id[child_idx].clone());
             rev_path.reverse();
-            return Ok(Some(rev_path));
+            return rev_path;
         }
-
-        if let Some(neighbors) = adj.get(&node) {
-            for next in neighbors.iter().rev() {
-                if visited.insert(next.clone()) {
-                    parent_map.insert(next.clone(), node.clone());
-                    stack.push(next.clone());
-                }
+        for e in edges {
+            if e.child_idx == cur && !visited[e.blocker_idx] {
+                visited[e.blocker_idx] = true;
+                parent[e.blocker_idx] = Some(cur);
+                queue.push_back(e.blocker_idx);
             }
         }
     }
 
-    Ok(None)
+    vec![idx_to_id[child_idx].clone(), idx_to_id[blocker_idx].clone()]
 }
 
 fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, BeadsError> {
     let row = conn
         .query_row(
-            "SELECT id, title, description, design, acceptance_criteria, notes,
+            "SELECT id, rev, title, description, design, acceptance_criteria, notes,
                     status, priority, issue_type, assignee, parent_id,
                     created_at, created_by, updated_at, started_at, closed_at, close_reason
              FROM issues WHERE id = ?1",
@@ -1653,22 +2224,23 @@ fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, Be
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
+                    u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
-                    u8::try_from(r.get::<_, i64>(7)?).unwrap_or(2),
-                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(7)?,
+                    u8::try_from(r.get::<_, i64>(8)?).unwrap_or(2),
                     r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<String>>(11)?,
                     r.get::<_, String>(12)?,
                     r.get::<_, String>(13)?,
-                    r.get::<_, Option<String>>(14)?,
+                    r.get::<_, String>(14)?,
                     r.get::<_, Option<String>>(15)?,
-                    r.get::<_, String>(16)?,
+                    r.get::<_, Option<String>>(16)?,
+                    r.get::<_, String>(17)?,
                 ))
             },
         )
@@ -1677,6 +2249,7 @@ fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, Be
 
     let (
         issue_id,
+        rev,
         title,
         description,
         design,
@@ -1745,6 +2318,7 @@ fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, Be
 
     Ok(BeadsIssue {
         id: issue_id,
+        rev,
         title,
         status,
         priority,
@@ -1904,7 +2478,8 @@ fn load_memory_from_conn(conn: &Connection, key: &str) -> Result<BeadsMemory, Be
     .ok_or_else(|| BeadsError::MemoryNotFound(key.to_owned()))
 }
 
-/// Character-indexed pagination helper faithful to `pagedText` in upstream `beads.ts`.
+/// Character-indexed pagination helper faithful to `pagedText` in upstream `beads.ts`,
+/// backed directly by Verus-verified `oms_beads_kernel::paging::compute_page_bounds`.
 pub fn page_characters(
     label: &str,
     value: &str,
@@ -1918,11 +2493,14 @@ pub fn page_characters(
             "`offset` ({offset}) exceeds the {total} character `{label}` length"
         )));
     }
-    let end = total.min(offset.saturating_add(page_cap));
-    let slice: String = chars[offset..end].iter().collect();
-    let next_offset = (end < total).then_some(end);
+    let bounds = kernel_compute_page_bounds(total, offset, page_cap);
+    let slice: String = chars[bounds.start..bounds.end].iter().collect();
+    let next_offset = bounds.next_offset();
     let mut lines = vec![
-        format!("{label} characters {offset}-{end} of {total}"),
+        format!(
+            "{label} characters {}-{} of {total}",
+            bounds.start, bounds.end
+        ),
         String::new(),
         slice.clone(),
     ];
@@ -1936,8 +2514,8 @@ pub fn page_characters(
         label: label.to_owned(),
         slice,
         rendered: lines.join("\n"),
-        offset,
-        end_offset: end,
+        offset: bounds.start,
+        end_offset: bounds.end,
         total_chars: total,
         next_offset,
     })

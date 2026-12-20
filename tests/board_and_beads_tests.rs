@@ -18,12 +18,13 @@ use oms_sdk::{
     ToolExecutionContext,
 };
 use oms_tool_board::{
-    checked_next_watermark, module_manifest_toml, AgentAuth, AgentCredentials, AuditPayload,
-    BeadsError, BeadsIssueStatus, BeadsIssueType, BeadsRepository, BeadsShowField, BoardError,
-    BoardSearchQuery, BoardStore, BoardStoreConfig, CreateIssueInput, EpistemicBasis,
-    GovernancePackConfig, GovernancePackRouter, PostRequest, PostType, RollupOmissions,
-    RollupPayload, RollupSourceRef, RollupStatement, SearchKind, ToolExecutor, UpdateIssueInput,
-    WatchKind, WriteBlockReason, BEADS_TOOL_ID, BOARD_TOOL_ID, MODULE_ID,
+    checked_next_watermark, module_manifest_toml, page_characters, scopes_overlap, AgentAuth,
+    AgentCredentials, AuditPayload, BeadsError, BeadsIssueStatus, BeadsIssueType, BeadsRepository,
+    BeadsShowField, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig, CreateIssueInput,
+    EpistemicBasis, GovernancePackConfig, GovernancePackRouter, PostRequest, PostType,
+    RollupOmissions, RollupPayload, RollupSourceRef, RollupStatement, SearchKind, ToolExecutor,
+    UpdateIssueInput, WatchKind, WriteBlockReason, BEADS_DATABASE_FILE, BEADS_DIR_NAME,
+    BEADS_TOOL_ID, BOARD_TOOL_ID, MODULE_ID,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use std::path::PathBuf;
@@ -1516,4 +1517,594 @@ async fn test_11_zero_capability_landlock_seccomp_handshake_succeeds() {
         .expect("zero-cap confined oms-tool-board exited promptly")
         .expect("wait confined child");
     assert!(status.success(), "expected clean exit 0, got {status}");
+}
+
+// ============================================================================
+// Test 12: H11 Board Kernel — Board-Scoped HALT Isolation & HALT on DIBS/DROP
+// ============================================================================
+
+#[test]
+fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mod_creds = AgentCredentials::from_seed("govmod", "mod-seed-12").unwrap();
+    let agent_a = AgentCredentials::from_seed("agentA", "seed-a-12").unwrap();
+    let agent_b = AgentCredentials::from_seed("agentB", "seed-b-12").unwrap();
+
+    // Verify Verus-backed `scopes_overlap` board isolation directly.
+    assert!(scopes_overlap("board:2", "board:2"));
+    assert!(!scopes_overlap("board:2", "board:1"));
+    assert!(!scopes_overlap("board:1", "board:2"));
+    assert!(scopes_overlap("board:1", "path:src/x.rs"));
+    assert!(!scopes_overlap("board:2", "path:src/x.rs"));
+
+    let store = BoardStore::open(
+        BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds),
+    )
+    .unwrap();
+
+    let board2_id = store
+        .create_board(&mod_creds.clone().into(), "/board-two", "Board Two")
+        .unwrap();
+    assert_eq!(board2_id, 2);
+
+    let t1 = store
+        .new_thread(&agent_a.clone().into(), "Board 1 Thread")
+        .unwrap();
+    assert_eq!(t1.board_id, 1);
+
+    let t2 = store
+        .new_thread_on_board(&agent_a.clone().into(), board2_id, "Board 2 Thread")
+        .unwrap();
+    assert_eq!(t2.board_id, 2);
+
+    // Pre-acquire a live DIBS on board 2 before HALT to verify EXTEND-DIBS and DROP-DIBS are blocked during HALT.
+    let mut pre_dibs_b2 = PostRequest::new(t2.id, PostType::Dibs, "Claiming board 2 file");
+    pre_dibs_b2.symbol = Some("path:src/b2_existing.rs".to_owned());
+    pre_dibs_b2.ttl_ms = Some(60_000);
+    store.post(&agent_a.clone().into(), pre_dibs_b2).unwrap();
+
+    // Post HALT scoped to `board:2`!
+    let mut halt_b2 = PostRequest::new(t2.id, PostType::Halt, "Freeze board:2 only");
+    halt_b2.target = Some("board:2".to_owned());
+    halt_b2.reason = Some("board:2 incident".to_owned());
+    store.post(&agent_a.clone().into(), halt_b2).unwrap();
+
+    // 1. Writes on `board:2` (whole-board AND file-level) MUST be blocked by HALT.
+    let b2_whole = store.may_write(&agent_b.clone().into(), "board:2").unwrap();
+    assert!(!b2_whole.allowed);
+    assert!(b2_whole.block_reasons.iter().any(|r| matches!(
+        r,
+        WriteBlockReason::BlockedByHalt { scope, .. } if scope == "board:2"
+    )));
+
+    let b2_file = store
+        .may_write_on_board(&agent_b.clone().into(), 2, "path:src/b2_other.rs")
+        .unwrap();
+    assert!(!b2_file.allowed);
+    assert!(b2_file
+        .block_reasons
+        .iter()
+        .any(|r| matches!(r, WriteBlockReason::BlockedByHalt { .. })));
+
+    // 2. Writes on `board:1` (whole-board AND file-level) MUST NOT be falsely blocked!
+    let b1_whole = store.may_write(&agent_b.clone().into(), "board:1").unwrap();
+    assert!(
+        b1_whole.allowed,
+        "HALT on board:2 must NOT block board:1, got: {:?}",
+        b1_whole.block_reasons
+    );
+    let b1_file = store
+        .may_write(&agent_b.clone().into(), "path:src/b1_file.rs")
+        .unwrap();
+    assert!(
+        b1_file.allowed,
+        "HALT on board:2 must NOT block path writes on board:1, got: {:?}",
+        b1_file.block_reasons
+    );
+
+    // 3. DIBS, EXTEND-DIBS, and DROP-DIBS on halted `board:2` MUST fail closed for non-moderators (Theorem 1!).
+    let mut blocked_dibs_b2 =
+        PostRequest::new(t2.id, PostType::Dibs, "Attempt DIBS on halted board:2");
+    blocked_dibs_b2.symbol = Some("path:src/b2_new.rs".to_owned());
+    assert!(matches!(
+        store.post(&agent_b.clone().into(), blocked_dibs_b2),
+        Err(BoardError::PermissionDenied(_))
+    ));
+
+    let mut blocked_ext_b2 =
+        PostRequest::new(t2.id, PostType::ExtendDibs, "Attempt EXTEND-DIBS on halted board:2");
+    blocked_ext_b2.symbol = Some("path:src/b2_existing.rs".to_owned());
+    assert!(matches!(
+        store.post(&agent_a.clone().into(), blocked_ext_b2),
+        Err(BoardError::PermissionDenied(_))
+    ));
+
+    let mut blocked_drop_b2 =
+        PostRequest::new(t2.id, PostType::DropDibs, "Attempt DROP-DIBS on halted board:2");
+    blocked_drop_b2.symbol = Some("path:src/b2_existing.rs".to_owned());
+    assert!(matches!(
+        store.post(&agent_a.clone().into(), blocked_drop_b2),
+        Err(BoardError::PermissionDenied(_))
+    ));
+
+    // 4. DIBS on unhalted `board:1` MUST still succeed!
+    let mut allowed_dibs_b1 =
+        PostRequest::new(t1.id, PostType::Dibs, "Acquire DIBS on unhalted board:1");
+    allowed_dibs_b1.symbol = Some("path:src/b1_file.rs".to_owned());
+    allowed_dibs_b1.ttl_ms = Some(60_000);
+    store.post(&agent_a.clone().into(), allowed_dibs_b1).unwrap();
+
+    // 5. Moderator UNHALT on `board:2` restores `board:2` writes & DIBS.
+    let mut unhalt_b2 = PostRequest::new(t2.id, PostType::Unhalt, "Lifting board:2 halt");
+    unhalt_b2.target = Some("board:2".to_owned());
+    store.post(&mod_creds.into(), unhalt_b2).unwrap();
+
+    // Agent A (holder of `path:src/b2_existing.rs`) is now allowed on `board:2`.
+    assert!(
+        store
+            .may_write(&agent_a.clone().into(), "board:2")
+            .unwrap()
+            .allowed
+    );
+    // Agent B is allowed on an unlocked file on `board:2`, while whole-board `board:2`
+    // is blocked ONLY by Agent A's live DIBS (NOT by HALT!), proving WholeBoard/FilePath overlap!
+    assert!(
+        store
+            .may_write_on_board(&agent_b.clone().into(), 2, "path:src/b2_new.rs")
+            .unwrap()
+            .allowed
+    );
+    let b2_whole_after_unhalt = store.may_write(&agent_b.clone().into(), "board:2").unwrap();
+    assert!(!b2_whole_after_unhalt.allowed);
+    assert!(b2_whole_after_unhalt
+        .block_reasons
+        .iter()
+        .all(|r| matches!(r, WriteBlockReason::BlockedByDibs { holder, .. } if holder == agent_a.handle())));
+
+    let mut dibs_after_unhalt =
+        PostRequest::new(t2.id, PostType::Dibs, "Acquire DIBS after board:2 unhalt");
+    dibs_after_unhalt.symbol = Some("path:src/b2_new.rs".to_owned());
+    store.post(&agent_b.clone().into(), dibs_after_unhalt).unwrap();
+
+    // Once Agent A drops `path:src/b2_existing.rs`, Agent B is allowed on `board:2` as a whole!
+    let mut drop_b2 = PostRequest::new(t2.id, PostType::DropDibs, "Drop board:2 DIBS after unhalt");
+    drop_b2.symbol = Some("path:src/b2_existing.rs".to_owned());
+    store.post(&agent_a.into(), drop_b2).unwrap();
+    assert!(
+        store
+            .may_write(&agent_b.into(), "board:2")
+            .unwrap()
+            .allowed
+    );
+}
+
+// ============================================================================
+// Test 13: H11 Board Kernel — Moderator DROP-DIBS, Stale EXTEND-DIBS & Rollup Causal Check
+// ============================================================================
+
+#[test]
+fn test_13_board_moderator_drop_dibs_stale_extend_rejection_and_rollup_kernel() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let now_ms = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let clock_ref = Arc::clone(&now_ms);
+
+    let mod_creds = AgentCredentials::from_seed("govmod", "mod-seed-13").unwrap();
+    let agent_a = AgentCredentials::from_seed("agentA", "seed-a-13").unwrap();
+    let agent_b = AgentCredentials::from_seed("agentB", "seed-b-13").unwrap();
+
+    let cfg = BoardStoreConfig::for_workspace(tmp.path())
+        .with_moderator(&mod_creds)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+    let store = BoardStore::open(cfg).unwrap();
+
+    let thread = store
+        .new_thread(&agent_a.clone().into(), "Stuck & Stale Leases")
+        .unwrap();
+
+    // 1. Agent A acquires a DIBS lease on `path:src/stuck.rs`, then goes silent.
+    let mut stuck_dibs = PostRequest::new(thread.id, PostType::Dibs, "Holding stuck lock");
+    stuck_dibs.symbol = Some("path:src/stuck.rs".to_owned());
+    stuck_dibs.ttl_ms = Some(300_000);
+    store.post(&agent_a.clone().into(), stuck_dibs).unwrap();
+
+    assert!(
+        !store
+            .may_write(&agent_b.clone().into(), "path:src/stuck.rs")
+            .unwrap()
+            .allowed
+    );
+
+    // Non-moderator Agent B cannot drop Agent A's lease.
+    let mut bad_drop = PostRequest::new(thread.id, PostType::DropDibs, "Non-mod drop");
+    bad_drop.symbol = Some("path:src/stuck.rs".to_owned());
+    assert!(matches!(
+        store.post(&agent_b.clone().into(), bad_drop),
+        Err(BoardError::PermissionDenied(_))
+    ));
+
+    // Moderator CAN drop Agent A's stuck lease (matching `oms-board-kernel::turf::drop_dibs`).
+    let mut mod_drop =
+        PostRequest::new(thread.id, PostType::DropDibs, "Moderator clearing stuck lease");
+    mod_drop.symbol = Some("path:src/stuck.rs".to_owned());
+    store.post(&mod_creds.clone().into(), mod_drop).unwrap();
+
+    assert!(
+        store
+            .may_write(&agent_b.clone().into(), "path:src/stuck.rs")
+            .unwrap()
+            .allowed,
+        "moderator DROP-DIBS must release stuck lock for other agents"
+    );
+
+    // 2. Live EXTEND-DIBS succeeds, but stale EXTEND-DIBS MUST be rejected!
+    let mut short_dibs = PostRequest::new(thread.id, PostType::Dibs, "Short 10s lease");
+    short_dibs.symbol = Some("path:src/expiring.rs".to_owned());
+    short_dibs.ttl_ms = Some(10_000);
+    store.post(&agent_a.clone().into(), short_dibs).unwrap();
+
+    // While live (5s elapsed), EXTEND-DIBS succeeds.
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+    let mut live_ext = PostRequest::new(thread.id, PostType::ExtendDibs, "Extend live lease");
+    live_ext.symbol = Some("path:src/expiring.rs".to_owned());
+    live_ext.ttl_ms = Some(10_000);
+    store.post(&agent_a.clone().into(), live_ext).unwrap();
+
+    // Advance past 10s TTL -> lease becomes stale (`l.stale == true`) -> EXTEND-DIBS fails closed!
+    now_ms.fetch_add(15_000, Ordering::SeqCst);
+    let mut stale_ext =
+        PostRequest::new(thread.id, PostType::ExtendDibs, "Attempt extending stale lease");
+    stale_ext.symbol = Some("path:src/expiring.rs".to_owned());
+    stale_ext.ttl_ms = Some(10_000);
+    assert!(
+        matches!(
+            store.post(&agent_a.clone().into(), stale_ext),
+            Err(BoardError::PreconditionFailed(_))
+        ),
+        "EXTEND-DIBS on a stale/expired lease must fail closed"
+    );
+
+    // 3. Watermark-expired lease ALSO rejects EXTEND-DIBS fail-closed!
+    let mut wm_dibs = PostRequest::new(thread.id, PostType::Dibs, "Watermark-bounded lease");
+    wm_dibs.symbol = Some("path:src/wm_lease.rs".to_owned());
+    wm_dibs.ttl_ms = Some(300_000);
+    wm_dibs.lease_watermarks = Some(1);
+    store.post(&agent_a.clone().into(), wm_dibs).unwrap();
+
+    // Advance watermark by 1 mutation -> lease expires by watermark!
+    let later_post = store
+        .post(
+            &agent_b.clone().into(),
+            PostRequest::new(thread.id, PostType::Info, "Advance board clock"),
+        )
+        .unwrap();
+    let mut stale_wm_ext = PostRequest::new(
+        thread.id,
+        PostType::ExtendDibs,
+        "Attempt extending watermark-stale lease",
+    );
+    stale_wm_ext.symbol = Some("path:src/wm_lease.rs".to_owned());
+    stale_wm_ext.ttl_ms = Some(300_000);
+    assert!(matches!(
+        store.post(&agent_a.clone().into(), stale_wm_ext),
+        Err(BoardError::PreconditionFailed(_))
+    ));
+
+    // 4. ROLLUP citing an item stamped AFTER `rollup.watermark` fails closed via `validate_rollup_provenance`.
+    let mut causal_violation_rollup =
+        PostRequest::new(thread.id, PostType::Rollup, "Rollup with post-watermark citation");
+    causal_violation_rollup.rollup = Some(RollupPayload {
+        scope: vec!["board:1".to_owned()],
+        watermark: later_post.watermark - 1,
+        statements: vec![RollupStatement {
+            text: "Citing future post relative to rollup watermark".to_owned(),
+            src: vec![RollupSourceRef {
+                kind: "post".to_owned(),
+                id: later_post.id,
+            }],
+        }],
+        omissions: RollupOmissions::default(),
+        level: 0,
+    });
+    assert!(matches!(
+        store.post(&agent_a.into(), causal_violation_rollup),
+        Err(BoardError::PreconditionFailed(_))
+    ));
+}
+
+// ============================================================================
+// Test 14: H11 Beads Kernel — Foreign Claim Hijacking Prevention & Legacy v4 `rev` Migration
+// ============================================================================
+
+#[test]
+fn test_14_beads_prevents_foreign_claim_hijacking_and_auto_migrates_rev() {
+    // Part A: Create a legacy v4 Beads SQLite DB WITHOUT the `rev` column and verify `open` auto-migrates it!
+    let legacy_tmp = tempfile::tempdir().expect("legacy tempdir");
+    let beads_dir = legacy_tmp.path().join(BEADS_DIR_NAME);
+    std::fs::create_dir_all(&beads_dir).unwrap();
+    let db_path = beads_dir.join(BEADS_DATABASE_FILE);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta (key, value) VALUES ('issue_prefix', 'bd'), ('next_issue_seq', '2');
+            CREATE TABLE issues (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                design TEXT NOT NULL DEFAULT '',
+                acceptance_criteria TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                issue_type TEXT NOT NULL,
+                assignee TEXT NOT NULL DEFAULT '',
+                parent_id TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                started_at TEXT,
+                closed_at TEXT,
+                close_reason TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE dependencies (
+                issue_id TEXT NOT NULL REFERENCES issues(id),
+                depends_on_id TEXT NOT NULL REFERENCES issues(id),
+                type TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                created_by TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (issue_id, depends_on_id, type)
+            );
+            CREATE TABLE memories (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO issues (id, title, status, priority, issue_type, created_at, created_by, updated_at)
+            VALUES ('bd-1', 'Legacy v4 issue', 'open', 1, 'task', '2026-01-01T00:00:00.000Z', 'lead', '2026-01-01T00:00:00.000Z');
+            PRAGMA user_version = 4;
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Opening legacy v4 DB MUST auto-migrate `rev INTEGER NOT NULL DEFAULT 1` cleanly!
+    let repo = BeadsRepository::open(legacy_tmp.path()).expect("open & migrate legacy v4 DB");
+    let migrated = &repo.show(&["bd-1".to_owned()]).unwrap()[0];
+    assert_eq!(migrated.rev, 1);
+
+    // Part B: Agent A atomically claims `bd-1` (`rev`: 1 -> 2).
+    let claimed = repo
+        .update(UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            claim: Some(true),
+            actor: "agent-A".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(claimed.status, BeadsIssueStatus::InProgress);
+    assert_eq!(claimed.assignee.as_deref(), Some("agent-A"));
+    assert_eq!(claimed.rev, 2);
+
+    // Foreign actor Agent B attempting to reset `status = open` MUST fail closed with `AlreadyClaimed`!
+    let hijack_open = repo
+        .update(UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            status: Some(BeadsIssueStatus::Open),
+            title: Some("Hijacked title must not persist".to_owned()),
+            actor: "agent-B".to_owned(),
+            ..Default::default()
+        })
+        .expect_err("foreign actor status=open overwrite on in_progress bead must fail closed");
+    assert!(matches!(
+        hijack_open,
+        BeadsError::AlreadyClaimed { ref id, ref holder } if id == "bd-1" && holder == "agent-A"
+    ));
+
+    // Foreign actor attempting `status = deferred`, `status = closed`, or `claim = false` MUST also fail closed!
+    for attempt in [
+        UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            status: Some(BeadsIssueStatus::Deferred),
+            actor: "agent-B".to_owned(),
+            ..Default::default()
+        },
+        UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            status: Some(BeadsIssueStatus::Closed),
+            actor: "agent-B".to_owned(),
+            ..Default::default()
+        },
+        UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            claim: Some(false),
+            actor: "agent-B".to_owned(),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            repo.update(attempt),
+            Err(BeadsError::AlreadyClaimed { ref id, ref holder }) if id == "bd-1" && holder == "agent-A"
+        ));
+    }
+
+    // Verify bead remained untouched (`in_progress`, `agent-A`, `rev == 2`, original title).
+    let untouched = &repo.show(&["bd-1".to_owned()]).unwrap()[0];
+    assert_eq!(untouched.status, BeadsIssueStatus::InProgress);
+    assert_eq!(untouched.assignee.as_deref(), Some("agent-A"));
+    assert_eq!(untouched.rev, 2);
+    assert_eq!(untouched.title, "Legacy v4 issue");
+
+    // Holder Agent A releases claim via `status = open` (`release_claim`, `rev`: 2 -> 3).
+    let released = repo
+        .update(UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            status: Some(BeadsIssueStatus::Open),
+            actor: "agent-A".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(released.status, BeadsIssueStatus::Open);
+    assert_eq!(released.assignee, None);
+    assert_eq!(released.rev, 3);
+
+    // Now Agent B can legitimately claim (`rev`: 3 -> 4), close (`rev`: 4 -> 5), and reopen (`rev`: 5 -> 6)!
+    let claimed_b = repo
+        .update(UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            claim: Some(true),
+            actor: "agent-B".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(claimed_b.assignee.as_deref(), Some("agent-B"));
+    assert_eq!(claimed_b.rev, 4);
+
+    let closed = &repo.close(&["bd-1".to_owned()], Some("done")).unwrap()[0];
+    assert_eq!(closed.status, BeadsIssueStatus::Closed);
+    assert_eq!(closed.assignee, None);
+    assert_eq!(closed.rev, 5);
+
+    let reopened = repo
+        .update(UpdateIssueInput {
+            id: "bd-1".to_owned(),
+            status: Some(BeadsIssueStatus::Open),
+            actor: "agent-B".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(reopened.status, BeadsIssueStatus::Open);
+    assert_eq!(reopened.assignee, None);
+    assert_eq!(reopened.closed_at, None);
+    assert_eq!(reopened.rev, 6);
+}
+
+// ============================================================================
+// Test 15: H11 Beads Kernel — Verus DAG Cycle Check, Ready/Blocked Partition & Paging Bounds
+// ============================================================================
+
+#[test]
+fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+
+    let a = repo.create(CreateIssueInput::new("Node A", "arch")).unwrap();
+    let b = repo.create(CreateIssueInput::new("Node B", "arch")).unwrap();
+    let c = repo.create(CreateIssueInput::new("Node C", "arch")).unwrap();
+    let d = repo.create(CreateIssueInput::new("Node D", "arch")).unwrap();
+    let e = repo.create(CreateIssueInput::new("Node E (independent)", "arch")).unwrap();
+    let deferred = repo.create(CreateIssueInput::new("Deferred item", "arch")).unwrap();
+    repo.update(UpdateIssueInput {
+        id: deferred.id.clone(),
+        status: Some(BeadsIssueStatus::Deferred),
+        actor: "arch".to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Build chain A -> B -> C -> D plus diamond edge A -> C (valid DAG).
+    assert!(repo.dep_add(&a.id, &b.id, "blocks", "arch").unwrap());
+    assert!(repo.dep_add(&b.id, &c.id, "blocks", "arch").unwrap());
+    assert!(repo.dep_add(&c.id, &d.id, "blocks", "arch").unwrap());
+    assert!(repo.dep_add(&a.id, &c.id, "blocks", "arch").unwrap());
+
+    // Self-loop and 4-hop cycle D -> A -> B -> C -> D rejected by Verus `check_edge_would_create_cycle`.
+    assert!(matches!(
+        repo.dep_add(&d.id, &d.id, "blocks", "arch"),
+        Err(BeadsError::DependencyCycleDetected { .. })
+    ));
+    let long_cycle = repo
+        .dep_add(&d.id, &a.id, "blocks", "arch")
+        .expect_err("4-hop cycle D -> A must fail closed");
+    match long_cycle {
+        BeadsError::DependencyCycleDetected {
+            child_id,
+            blocker_id,
+            cycle_path,
+        } => {
+            assert_eq!(child_id, d.id);
+            assert_eq!(blocker_id, a.id);
+            assert_eq!(cycle_path.first(), Some(&d.id));
+            assert_eq!(cycle_path.last(), Some(&d.id));
+            assert!(cycle_path.len() >= 4);
+        }
+        other => panic!("expected DependencyCycleDetected, got {other:?}"),
+    }
+
+    // Verify exact Ready ⊔ Blocked partition of Open beads (Deferred excluded from both!).
+    let ready: Vec<String> = repo.ready(50, 0).unwrap().into_iter().map(|i| i.id).collect();
+    let blocked: Vec<String> = repo
+        .blocked(50, 0)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(ready, vec![d.id.clone(), e.id.clone()]);
+    assert_eq!(blocked, vec![a.id.clone(), b.id.clone(), c.id.clone()]);
+    assert!(!ready.contains(&deferred.id));
+    assert!(!blocked.contains(&deferred.id));
+    for r in &ready {
+        assert!(!blocked.contains(r), "ready and blocked must be strictly disjoint");
+    }
+
+    // Close D -> promotes C to ready, while A and B stay blocked!
+    repo.close(&[d.id.clone()], Some("done D")).unwrap();
+    let ready_2: Vec<String> = repo.ready(50, 0).unwrap().into_iter().map(|i| i.id).collect();
+    let blocked_2: Vec<String> = repo
+        .blocked(50, 0)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(ready_2, vec![c.id.clone(), e.id.clone()]);
+    assert_eq!(blocked_2, vec![a.id.clone(), b.id.clone()]);
+
+    // Verify Verus `compute_page_bounds` end-to-end via `page_characters`, `show_field_paged`, and `memory_paged`.
+    let empty_page = page_characters("empty", "", 0, 8_000).unwrap();
+    assert_eq!(empty_page.offset, 0);
+    assert_eq!(empty_page.end_offset, 0);
+    assert_eq!(empty_page.next_offset, None);
+
+    let exact_end = page_characters("abc", "abcdef", 6, 8_000).unwrap();
+    assert_eq!(exact_end.slice, "");
+    assert_eq!(exact_end.next_offset, None);
+
+    let max_cap = page_characters("maxcap", "hello world", 3, usize::MAX).unwrap();
+    assert_eq!(max_cap.slice, "lo world");
+    assert_eq!(max_cap.end_offset, 11);
+    assert_eq!(max_cap.next_offset, None);
+
+    assert!(matches!(
+        page_characters("oob", "abc", 4, 8_000),
+        Err(BeadsError::InvalidArgument(_))
+    ));
+
+    let big_body = "x".repeat(16_005);
+    repo.update(UpdateIssueInput {
+        id: e.id.clone(),
+        description: Some(big_body.clone()),
+        actor: "arch".to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let (_, p1) = repo
+        .show_field_paged(&e.id, BeadsShowField::Description, 0)
+        .unwrap();
+    assert_eq!((p1.offset, p1.end_offset, p1.next_offset), (0, 8_000, Some(8_000)));
+    let (_, p2) = repo
+        .show_field_paged(&e.id, BeadsShowField::Description, 8_000)
+        .unwrap();
+    assert_eq!((p2.offset, p2.end_offset, p2.next_offset), (8_000, 16_000, Some(16_000)));
+    let (_, p3) = repo
+        .show_field_paged(&e.id, BeadsShowField::Description, 16_000)
+        .unwrap();
+    assert_eq!((p3.offset, p3.end_offset, p3.next_offset), (16_000, 16_005, None));
+    assert_eq!(format!("{}{}{}", p1.slice, p2.slice, p3.slice), big_body);
+
+    let mem = repo.remember(&big_body, Some("verus-paging-mem")).unwrap();
+    let (_, mp3) = repo.memory_paged(&mem.key, 16_000).unwrap();
+    assert_eq!(mp3.slice, "xxxxx");
+    assert_eq!(mp3.next_offset, None);
 }
