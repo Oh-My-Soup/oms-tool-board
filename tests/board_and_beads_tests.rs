@@ -20,7 +20,8 @@ use oms_sdk::{
 use oms_tool_board::{
     checked_next_watermark, module_manifest_toml, page_characters, scopes_overlap, AgentAuth,
     AgentCredentials, AuditPayload, BeadsError, BeadsIssueStatus, BeadsIssueType, BeadsRepository,
-    BeadsShowField, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig, CreateIssueInput,
+    BeadsShowField, BeadsToolExecutor, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig,
+    CreateIssueInput,
     EpistemicBasis, GovernancePackConfig, GovernancePackRouter, PostRequest, PostType,
     RollupOmissions, RollupPayload, RollupSourceRef, RollupStatement, SearchKind, ToolExecutor,
     UpdateIssueInput, WatchKind, WriteBlockReason, BEADS_DATABASE_FILE, BEADS_DIR_NAME,
@@ -905,11 +906,14 @@ fn test_6_beads_lifecycle_ready_vs_blocked_auto_promotion_memory_and_paging() {
     assert_eq!(t3.id, "bd-4");
 
     // Check `ready` vs `blocked` frontier:
-    // Epic (bd-1, P1) and Task 1 (bd-2, P2) have no unclosed blockers -> READY (ordered P1, P2).
+    // Epic (bd-1, P1, eff P1) and Task 1 (bd-2, P2, eff P0 via blocking P0 bd-3) have no unclosed blockers -> READY.
+    // Under verified critical-path priority inheritance (M23), bd-2 sorts AHEAD of bd-1!
     // Task 2 (bd-3, P0) and Task 3 (bd-4, P1) have unclosed blockers -> BLOCKED (ordered P0, P1).
     let ready_initial = repo.ready(50, 0).unwrap();
     let ready_ids: Vec<&str> = ready_initial.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(ready_ids, vec!["bd-1", "bd-2"]);
+    assert_eq!(ready_ids, vec!["bd-2", "bd-1"]);
+    assert_eq!(ready_initial[0].effective_priority, Some(0));
+    assert_eq!(ready_initial[1].effective_priority, Some(1));
 
     let blocked_initial = repo.blocked(50, 0).unwrap();
     let blocked_ids: Vec<&str> = blocked_initial.iter().map(|i| i.id.as_str()).collect();
@@ -2107,4 +2111,312 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
     let (_, mp3) = repo.memory_paged(&mem.key, 16_000).unwrap();
     assert_eq!(mp3.slice, "xxxxx");
     assert_eq!(mp3.next_offset, None);
+}
+
+// ============================================================================
+// Test 16: M23 — Ready Frontier Sorted by Verified `compute_effective_priorities()`
+// ============================================================================
+
+#[test]
+fn m23_ready_frontier_orders_by_verified_effective_priority() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+
+    // Unrelated P2 ready bead created FIRST (lowest seq/earliest created_at).
+    let unrelated_p2 = repo
+        .create(CreateIssueInput {
+            priority: Some(2),
+            ..CreateIssueInput::new("Unrelated P2 task", "lead")
+        })
+        .unwrap();
+
+    // Low-priority P4 blocker created AFTER unrelated P2.
+    let low_blocker_p4 = repo
+        .create(CreateIssueInput {
+            priority: Some(4),
+            ..CreateIssueInput::new("Low-priority P4 foundation chore", "lead")
+        })
+        .unwrap();
+
+    // Urgent P0 dependent blocked by the P4 blocker!
+    let urgent_p0 = repo
+        .create(CreateIssueInput {
+            priority: Some(0),
+            deps: vec![format!("blocks:{}", low_blocker_p4.id)],
+            ..CreateIssueInput::new("Urgent P0 incident fix", "lead")
+        })
+        .unwrap();
+
+    // Multi-hop transitive chain: P1 leaf -> P3 mid -> P4 root_chain.
+    let chain_root_p4 = repo
+        .create(CreateIssueInput {
+            priority: Some(4),
+            ..CreateIssueInput::new("Chain root P4", "lead")
+        })
+        .unwrap();
+    let chain_mid_p3 = repo
+        .create(CreateIssueInput {
+            priority: Some(3),
+            deps: vec![format!("blocks:{}", chain_root_p4.id)],
+            ..CreateIssueInput::new("Chain mid P3", "lead")
+        })
+        .unwrap();
+    let _chain_leaf_p1 = repo
+        .create(CreateIssueInput {
+            priority: Some(1),
+            deps: vec![format!("blocks:{}", chain_mid_p3.id)],
+            ..CreateIssueInput::new("Chain leaf P1", "lead")
+        })
+        .unwrap();
+
+    // Native P0 ready bead (same effective_priority = 0 as low_blocker_p4, but tighter original priority 0 < 4).
+    let native_p0 = repo
+        .create(CreateIssueInput {
+            priority: Some(0),
+            ..CreateIssueInput::new("Direct P0 ready task", "lead")
+        })
+        .unwrap();
+
+    // Ready frontier order MUST be:
+    // 1. native_p0       (eff P0, orig P0)
+    // 2. low_blocker_p4  (eff P0 inherited from urgent_p0, orig P4) -> AHEAD of unrelated_p2!
+    // 3. chain_root_p4   (eff P1 transitively inherited from chain_leaf_p1, orig P4) -> AHEAD of unrelated_p2!
+    // 4. unrelated_p2    (eff P2, orig P2)
+    let ready = repo.ready(50, 0).unwrap();
+    let ready_ids: Vec<&str> = ready.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(
+        ready_ids,
+        vec![
+            native_p0.id.as_str(),
+            low_blocker_p4.id.as_str(),
+            chain_root_p4.id.as_str(),
+            unrelated_p2.id.as_str(),
+        ],
+        "low-priority blocker blocking P0 dependent must sort ahead of unrelated P2 ready bead"
+    );
+    assert_eq!(ready[0].effective_priority, Some(0));
+    assert_eq!(ready[1].effective_priority, Some(0));
+    assert_eq!(ready[2].effective_priority, Some(1));
+    assert_eq!(ready[3].effective_priority, Some(2));
+    assert_eq!(ready[1].priority, 4);
+
+    // Ensure `show()` keeps `effective_priority: None` omitted from JSON serialization.
+    let shown = &repo.show(&[urgent_p0.id.clone()]).unwrap()[0];
+    assert_eq!(shown.effective_priority, None);
+    let shown_json = serde_json::to_value(shown).unwrap();
+    assert!(shown_json.get("effective_priority").is_none());
+
+    let ready_json = serde_json::to_value(&ready[1]).unwrap();
+    assert_eq!(ready_json.get("effective_priority"), Some(&serde_json::json!(0)));
+}
+
+// ============================================================================
+// Test 17: M24 — Caller-Visible Optimistic CAS (`expected_rev`)
+// ============================================================================
+
+#[tokio::test]
+async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+
+    let created = repo
+        .create(CreateIssueInput::new("CAS-protected bead", "lead"))
+        .unwrap();
+    assert_eq!(created.rev, 1);
+
+    // Two concurrent readers both observe revision `r = 1`.
+    let reader_a = &repo.show(&[created.id.clone()]).unwrap()[0];
+    let reader_b = &repo.show(&[created.id.clone()]).unwrap()[0];
+    let r = reader_a.rev;
+    assert_eq!(r, 1);
+    assert_eq!(reader_b.rev, r);
+
+    // Reader A updates title with matching `expected_rev: Some(r)` -> succeeds, rev becomes r + 1.
+    let updated_a = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            title: Some("Reader A committed update".to_owned()),
+            expected_rev: Some(r),
+            actor: "reader-A".to_owned(),
+            ..Default::default()
+        })
+        .expect("matching expected_rev must succeed");
+    assert_eq!(updated_a.rev, r + 1);
+    assert_eq!(updated_a.title, "Reader A committed update");
+
+    // Reader B submits a field update with stale `expected_rev: Some(r)` -> rejected with StaleRevision!
+    let stale_field = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            title: Some("Stale Reader B overwrite MUST NOT persist".to_owned()),
+            notes: Some("Stale note MUST NOT persist".to_owned()),
+            expected_rev: Some(r),
+            actor: "reader-B".to_owned(),
+            ..Default::default()
+        })
+        .expect_err("stale expected_rev on field update must fail closed");
+    assert!(
+        matches!(
+            stale_field,
+            BeadsError::StaleRevision { ref id, expected, actual }
+                if id == &created.id && expected == r && actual == r + 1
+        ),
+        "expected StaleRevision, got {stale_field:?}"
+    );
+
+    // Verify DB was NOT mutated by Reader B!
+    let after_stale = &repo.show(&[created.id.clone()]).unwrap()[0];
+    assert_eq!(after_stale.rev, r + 1);
+    assert_eq!(after_stale.title, "Reader A committed update");
+    assert_eq!(after_stale.notes, None);
+
+    // Reader B attempts atomic `claim: Some(true)` with stale `expected_rev: Some(r)` -> rejected via Verus kernel!
+    let stale_claim = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            claim: Some(true),
+            expected_rev: Some(r),
+            actor: "reader-B".to_owned(),
+            ..Default::default()
+        })
+        .expect_err("stale expected_rev on claim must fail closed");
+    assert!(matches!(
+        stale_claim,
+        BeadsError::StaleRevision { ref id, expected, actual }
+            if id == &created.id && expected == r && actual == r + 1
+    ));
+
+    // Reader A claims with current rev `r + 1` -> succeeds (`r + 2`).
+    let claimed = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            claim: Some(true),
+            expected_rev: Some(r + 1),
+            actor: "reader-A".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(claimed.rev, r + 2);
+    assert_eq!(claimed.status, BeadsIssueStatus::InProgress);
+
+    // Stale `expected_rev` on release (`claim: Some(false)`), close (`status: Closed`), and reopen (`status: Open`) all fail closed!
+    let stale_release = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            claim: Some(false),
+            expected_rev: Some(r + 1),
+            actor: "reader-A".to_owned(),
+            ..Default::default()
+        })
+        .expect_err("stale expected_rev on release must fail closed");
+    assert!(matches!(
+        stale_release,
+        BeadsError::StaleRevision { expected, actual, .. } if expected == r + 1 && actual == r + 2
+    ));
+
+    let stale_close = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            status: Some(BeadsIssueStatus::Closed),
+            expected_rev: Some(r + 1),
+            actor: "reader-A".to_owned(),
+            ..Default::default()
+        })
+        .expect_err("stale expected_rev on close must fail closed");
+    assert!(matches!(
+        stale_close,
+        BeadsError::StaleRevision { expected, actual, .. } if expected == r + 1 && actual == r + 2
+    ));
+
+    // Matching rev close (`r + 2 -> r + 3`) succeeds, then stale reopen (`r + 2`) fails, matching reopen (`r + 3 -> r + 4`) succeeds.
+    let closed = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            status: Some(BeadsIssueStatus::Closed),
+            expected_rev: Some(r + 2),
+            actor: "reader-A".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(closed.rev, r + 3);
+    assert_eq!(closed.status, BeadsIssueStatus::Closed);
+
+    let stale_reopen = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            status: Some(BeadsIssueStatus::Open),
+            expected_rev: Some(r + 2),
+            actor: "reader-A".to_owned(),
+            ..Default::default()
+        })
+        .expect_err("stale expected_rev on reopen must fail closed");
+    assert!(matches!(
+        stale_reopen,
+        BeadsError::StaleRevision { expected, actual, .. } if expected == r + 2 && actual == r + 3
+    ));
+
+    let reopened = repo
+        .update(UpdateIssueInput {
+            id: created.id.clone(),
+            status: Some(BeadsIssueStatus::Open),
+            expected_rev: Some(r + 3),
+            actor: "reader-A".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(reopened.rev, r + 4);
+    assert_eq!(reopened.status, BeadsIssueStatus::Open);
+
+    // Verify `BeadsToolExecutor` advertises `expected_rev` in JSON schema and returns `SdkError::FenceConflict` on stale rev!
+    let exec = BeadsToolExecutor::from_repository(repo);
+    let schema = exec.descriptor().input_schema_json;
+    assert!(
+        schema["properties"].get("expected_rev").is_some(),
+        "beads tool JSON schema must expose optional expected_rev parameter"
+    );
+
+    let tool_stale = exec
+        .execute(
+            make_invocation(
+                900,
+                BEADS_TOOL_ID,
+                serde_json::json!({
+                    "op": "update",
+                    "id": created.id,
+                    "title": "Stale tool update",
+                    "expected_rev": r + 3,
+                    "actor": "reader-B"
+                }),
+            ),
+            make_ctx(900),
+        )
+        .await
+        .expect_err("beads tool update with stale expected_rev must fail with FenceConflict");
+    assert!(
+        matches!(tool_stale, SdkError::FenceConflict(_)),
+        "expected SdkError::FenceConflict, got {tool_stale:?}"
+    );
+
+    let tool_ok = exec
+        .execute(
+            make_invocation(
+                901,
+                BEADS_TOOL_ID,
+                serde_json::json!({
+                    "op": "update",
+                    "id": created.id,
+                    "title": "Fresh tool CAS update",
+                    "expected_rev": r + 4,
+                    "actor": "reader-B"
+                }),
+            ),
+            make_ctx(901),
+        )
+        .await
+        .expect("beads tool update with matching expected_rev must succeed");
+    assert_eq!(tool_ok.details_json["issue"]["rev"], r + 5);
+    assert_eq!(
+        tool_ok.details_json["issue"]["title"],
+        "Fresh tool CAS update"
+    );
 }
