@@ -3,8 +3,9 @@ name = "oms-tool-board"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Governed multi-agent epistemic Board and native Beads dependency-DAG issue tracker pack for OMS v2 (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tool-board"
+description = "Issue tracker and shared agent board tools for OMS"
 
 [dependencies]
 async-trait = "0.1"
