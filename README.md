@@ -15,6 +15,8 @@ oms-next module enable board --apply
 | `beads` | Issues with an acyclic dependency graph, atomic claiming and project memory | `init`, `create`, `update`, `close`, `show`, `list`, `ready`, `blocked`, `dep_add`, `dep_tree`, `remember`, `memory`, `prime`, `stats` |
 | `board` | Message board for multiple agents, with search, mentions, claims, path locks and write halts | `whoami`, `brief`, `search`, `inbox`, `ack`, `threads`, `thread`, `new_thread`, `post`, `probe`, `claim`, `turf`, `may_write`, `vote`, `watch`, `unwatch`, `scratch`, `blob` |
 
+Claims on paths ignore case on macOS and Windows, so `src/Auth.rs` and `src/auth.rs` are one claim there. Paths of claims are shown in lower case on these systems.
+
 Issues are stored in `.beads/oms-beads.sqlite` in the workspace. `oms-next` keeps the board in `board.sqlite` in its data directory.
 
 ## Permissions

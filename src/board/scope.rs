@@ -6,14 +6,20 @@ use oms_board_kernel::{
     clock::{FileHash as KernelFileHash, SymbolHash as KernelSymbolHash},
     turf::{TurfScope as KernelTurfScope, scopes_overlap as kernel_scopes_overlap},
 };
+use oms_platform_fs_safe::names::{is_portable_name, name_key};
 use rusqlite::{Transaction, params};
 use sha2::{Digest, Sha256};
 
 use crate::board::error::BoardError;
 
+/// Whether `src/Auth.rs` and `src/auth.rs` are normally one file on this system, so that they must
+/// be one claim. Their scopes are then written in the form of [`name_key`].
+const IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
 /// Normalize a scope reference (`path:<p>`, `sym:<p#s>`, `term:<w>`, `board:<id>`, `res:<r>`).
 ///
 /// Bare workspace-relative paths (e.g. `"src/auth.rs"`) are normalized to `"path:src/auth.rs"`.
+/// On macOS and Windows, paths are lower case, so that every spelling of a path is one scope.
 pub fn normalize_scope(raw: &str, workspace_root: Option<&Path>) -> Result<String, BoardError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -22,7 +28,12 @@ pub fn normalize_scope(raw: &str, workspace_root: Option<&Path>) -> Result<Strin
         ));
     }
 
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
+    let kind_and_target = if starts_with_drive(trimmed) {
+        None
+    } else {
+        trimmed.split_once(':')
+    };
+    if let Some((prefix, rest)) = kind_and_target {
         let target = rest.trim();
         if target.is_empty() {
             return Err(BoardError::InvalidArgument(format!(
@@ -87,10 +98,41 @@ pub fn normalize_scope(raw: &str, workspace_root: Option<&Path>) -> Result<Strin
     }
 }
 
+/// Whether this is a Windows path such as `C:\work\a.rs`, not a scope of the kind `C`.
+fn starts_with_drive(text: &str) -> bool {
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    cfg!(windows)
+        && matches!(text.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+/// The path with `/` between the names, in the one spelling that this system's scopes use.
+fn comparable_path(raw: &str) -> String {
+    let path = raw.replace('\\', "/");
+    if !IGNORES_CASE {
+        return path;
+    }
+    let path = name_key(&path);
+    if !cfg!(windows) {
+        return path;
+    }
+    if let Some(rest) = path.strip_prefix("//?/") {
+        return rest.to_owned();
+    }
+    // Git Bash writes `/c/work` for `C:\work`.
+    let bash_drive = path
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_once('/'))
+        .filter(|(drive, _)| matches!(drive.as_bytes(), [letter] if letter.is_ascii_alphabetic()));
+    match bash_drive {
+        Some((drive, rest)) => format!("{drive}:/{rest}"),
+        None => path,
+    }
+}
+
 fn normalize_rel_path(raw: &str, workspace_root: Option<&Path>) -> Result<String, BoardError> {
-    let mut candidate = raw.trim().replace('\\', "/");
+    let mut candidate = comparable_path(raw.trim());
     if let Some(root) = workspace_root {
-        let root_str = root.to_string_lossy().replace('\\', "/");
+        let root_str = comparable_path(&root.to_string_lossy());
         let root_trimmed = root_str.trim_end_matches('/');
         if !root_trimmed.is_empty() {
             if let Some(stripped) = candidate.strip_prefix(root_trimmed) {
@@ -119,6 +161,12 @@ fn normalize_rel_path(raw: &str, workspace_root: Option<&Path>) -> Result<String
         if seg == ".." {
             return Err(BoardError::InvalidArgument(format!(
                 "path scope `{raw}` must not contain `..` traversal"
+            )));
+        }
+        let is_drive = clean_segments.is_empty() && starts_with_drive(trimmed);
+        if cfg!(windows) && !is_drive && !is_portable_name(seg) {
+            return Err(BoardError::InvalidArgument(format!(
+                "path scope `{raw}` contains `{seg}`, which is not a plain file name on Windows"
             )));
         }
         clean_segments.push(seg);
@@ -296,4 +344,60 @@ pub(super) fn ensure_symbol_for_scope(
         params![id],
     )?;
     Ok(u64::try_from(id).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn normalize(raw: &str) -> String {
+        let root = if cfg!(windows) {
+            r"\\?\C:\Users\me\Work"
+        } else {
+            "/home/me/Work"
+        };
+        normalize_scope(raw, Some(Path::new(root))).unwrap()
+    }
+
+    #[test]
+    fn spellings_of_one_file_are_one_claim_where_case_is_ignored() {
+        for (first, second) in [
+            ("path:src/Auth.rs", "path:src/auth.rs"),
+            ("sym:src/Auth.rs#Login", "sym:SRC/auth.rs#Login"),
+            ("caf\u{e9}.rs", "cafe\u{301}.rs"),
+        ] {
+            assert_eq!(
+                normalize(first) == normalize(second),
+                IGNORES_CASE,
+                "{first} {second}"
+            );
+        }
+        // The case of a symbol matters everywhere.
+        assert_ne!(normalize("sym:a.rs#Login"), normalize("sym:a.rs#login"));
+        assert_eq!(normalize("src//./a.rs"), "path:src/a.rs");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_are_relative_to_the_workspace() {
+        for raw in [
+            r"C:\Users\me\Work\src\a.rs",
+            r"c:/users/ME/work/src/A.rs",
+            r"path:C:\Users\me\Work\src\a.rs",
+            r"\\?\C:\Users\me\Work\src\a.rs",
+            "/c/Users/me/Work/src/a.rs",
+            r".\src\a.rs",
+        ] {
+            assert_eq!(normalize(raw), "path:src/a.rs", "{raw}");
+        }
+        assert_eq!(
+            normalize(r"C:\Users\me\Work\src\a.rs#Login"),
+            "sym:src/a.rs#Login"
+        );
+        assert_eq!(normalize(r"D:\Other\a.rs"), "path:d:/other/a.rs");
+        for raw in ["path:a.rs:x", "path:a.rs::$DATA", "a.rs.", "path:src /a.rs"] {
+            assert!(normalize_scope(raw, None).is_err(), "{raw}");
+        }
+        assert!(normalize_scope("C:a.rs", None).is_err());
+    }
 }

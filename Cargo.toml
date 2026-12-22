@@ -14,6 +14,7 @@ hex = "0.4"
 oms-beads-kernel = { path = "../oms-engine/crates/oms-beads-kernel" }
 oms-board-kernel = { path = "../oms-engine/crates/oms-board-kernel" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
 rand_core = { version = "0.6", features = ["getrandom"] }

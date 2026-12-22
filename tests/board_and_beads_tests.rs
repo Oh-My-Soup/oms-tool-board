@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Barrier,
         atomic::{AtomicU64, Ordering},
@@ -15,8 +15,10 @@ use std::{
 };
 
 use oms_confinement::{ConfinementPolicy, spawn_confined};
+#[cfg(unix)]
+use oms_contracts::ContentBlock;
 use oms_contracts::{
-    BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId, ModuleId,
+    BranchId, CapabilitySpec, ConnectionEpoch, ContractSlot, LogicalCallId, ModuleId,
     ModuleManifest, ModuleTransport, MountMode, PublisherId, SessionId, SpeculationClass,
     ToolInvocation, TrustClass, TurnId,
 };
@@ -1272,6 +1274,7 @@ async fn test_9_manifest_contract_and_in_process_governance_pack_router() {
 // Test 10: OS-Confined Protobuf Stdio RPC Server Round-Trip (Board + Beads!)
 // ============================================================================
 
+#[cfg(unix)] // The sandbox of Windows refuses a writable workspace.
 #[tokio::test]
 async fn test_10_confined_protobuf_stdio_rpc_server_roundtrip_board_and_beads() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1526,6 +1529,10 @@ async fn test_10_confined_protobuf_stdio_rpc_server_roundtrip_board_and_beads() 
 
 #[tokio::test]
 async fn test_11_zero_capability_landlock_seccomp_handshake_succeeds() {
+    // Wine has no sandbox.
+    if cfg!(windows) && Path::new(r"C:\windows\system32\winecfg.exe").exists() {
+        return;
+    }
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-board"));
 
     // Match `oms store install` zero-capability handshake smoke-test:
