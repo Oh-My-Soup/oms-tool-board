@@ -275,11 +275,15 @@ pub(super) fn load_inbox_for_agent(
     let mut watched_scopes = BTreeSet::new();
     for (watch_kind, tid, sc_opt) in watches {
         match watch_kind.as_str() {
+            // New posts go to the thread or claim that replaced the watched one. Posts that are older
+            // than that still name the watched one.
             "thread" => {
                 watched_threads.insert(tid);
+                watched_threads.insert(resolve_head_thread_id(conn, tid)?);
             }
             "claim" => {
                 watched_claims.insert(tid);
+                watched_claims.insert(resolve_head_claim_id(conn, tid)?);
             }
             "symbol" => {
                 if let Some(sc) = sc_opt {

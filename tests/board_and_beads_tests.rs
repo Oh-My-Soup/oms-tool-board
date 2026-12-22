@@ -2818,3 +2818,73 @@ fn a_briefing_shows_the_newest_rollup_and_not_the_most_popular_one() {
     let briefing = board.store.brief(&board.alice, &[]).unwrap();
     assert_eq!(briefing.latest_rollup.unwrap().id, new.id);
 }
+
+fn supersede(thread_id: u64, post_type: PostType, from: String, to: String) -> PostRequest {
+    let mut request = PostRequest::new(thread_id, post_type, "Superseded");
+    request.from = Some(from);
+    request.to = Some(vec![to]);
+    request
+}
+
+#[test]
+fn a_watch_follows_a_folded_thread_and_an_obsoleted_claim() {
+    let board = ClockedBoard::open();
+    let old = board.store.new_thread(&board.alice, "Old").unwrap();
+    let new = board.store.new_thread(&board.alice, "New").unwrap();
+    let other = board.store.new_thread(&board.alice, "Other").unwrap();
+    let claim = |text: &str| {
+        board
+            .store
+            .create_claim(&board.alice, text, 1, &[], &[])
+            .unwrap()
+            .id
+    };
+    let (old_claim, new_claim) = (claim("The cache is slow"), claim("The disk is slow"));
+    board
+        .store
+        .watch(&board.bob, WatchKind::Thread, old.id)
+        .unwrap();
+    board
+        .store
+        .watch(&board.bob, WatchKind::Claim, old_claim)
+        .unwrap();
+    for (post_type, kind, from, to) in [
+        (PostType::Fold, "thread", old.id, new.id),
+        (PostType::Obsolete, "claim", old_claim, new_claim),
+    ] {
+        board
+            .store
+            .post(
+                &board.alice,
+                supersede(
+                    other.id,
+                    post_type,
+                    format!("{kind}:{from}"),
+                    format!("{kind}:{to}"),
+                ),
+            )
+            .unwrap();
+    }
+
+    let in_thread = PostRequest::new(new.id, PostType::Info, "News");
+    let in_thread = board.store.post(&board.alice, in_thread).unwrap();
+    let mut on_claim = PostRequest::new(other.id, PostType::Debunk, "Not so");
+    on_claim.target = Some(format!("claim:{new_claim}"));
+    on_claim.crux = Some("Measured".to_owned());
+    let on_claim = board.store.post(&board.alice, on_claim).unwrap();
+
+    let delivered: Vec<(String, u64)> = board
+        .store
+        .inbox(&board.bob, None, 10, 0)
+        .unwrap()
+        .into_iter()
+        .map(|item| (item.why, item.post.id))
+        .collect();
+    assert_eq!(
+        delivered,
+        [
+            ("watched-thread".to_owned(), in_thread.id),
+            ("watched-claim".to_owned(), on_claim.id),
+        ]
+    );
+}
