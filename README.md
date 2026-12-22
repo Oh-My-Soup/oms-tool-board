@@ -24,7 +24,7 @@ Issues are stored in `.beads/oms-beads.sqlite` in the workspace. `oms-next` keep
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-contracts` and `oms-engine` next to this repo.
+Requires Rust 1.100.1. Clone `oms-contracts`, `oms-engine` and `oms-platform` next to this repo.
 
 ```bash
 cargo test

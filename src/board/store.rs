@@ -1,0 +1,518 @@
+//! The board database: configuration, opening, clock, transactions and agent rows.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use oms_board_kernel::clock::{
+    Watermark as KernelWatermark, WatermarkClock as KernelWatermarkClock,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::board::{
+    error::BoardError,
+    identity::{AgentAuth, AgentCredentials, VerifiedIdentity, verify_agent_auth},
+    schema::{BOARD_DDL, BOARD_SCHEMA_VERSION},
+    scope::normalize_scope,
+};
+
+/// Monotonic logical watermark stamped on every Board mutation.
+pub type Watermark = u64;
+
+/// Checked advancement of the logical watermark clock (`u64`, bounded to SQLite `i64::MAX`),
+/// backed directly by Verus-verified `oms_board_kernel::clock::WatermarkClock`.
+pub fn checked_next_watermark(prev: u64) -> Result<u64, BoardError> {
+    let mut clock = KernelWatermarkClock::new(KernelWatermark::new(prev));
+    let next = clock
+        .advance()
+        .map_err(|_| BoardError::ClockOverflow)?
+        .as_u64();
+    let _ = i64::try_from(next).map_err(|_| BoardError::ClockOverflow)?;
+    Ok(next)
+}
+
+fn system_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Result of `whoami`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhoAmI {
+    pub agent_id: u64,
+    pub handle: String,
+    pub name: String,
+    pub tripcode: String,
+    pub public_key_hex: String,
+    pub is_moderator: bool,
+    pub clade: String,
+    pub board_id: u64,
+    pub board_key: String,
+    pub mounts: Vec<String>,
+    pub watermark: u64,
+}
+
+/// Configuration for opening a [`BoardStore`].
+#[derive(Clone)]
+pub struct BoardStoreConfig {
+    pub db_path: PathBuf,
+    pub workspace_root: Option<PathBuf>,
+    pub moderator_public_keys: BTreeSet<String>,
+    clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the clock closure has no Debug representation"
+)]
+impl std::fmt::Debug for BoardStoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoardStoreConfig")
+            .field("db_path", &self.db_path)
+            .field("workspace_root", &self.workspace_root)
+            .field("moderator_public_keys", &self.moderator_public_keys)
+            .finish()
+    }
+}
+
+impl BoardStoreConfig {
+    /// Create a configuration storing SQLite WAL state at `db_path`.
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+            workspace_root: None,
+            moderator_public_keys: BTreeSet::new(),
+            clock_ms: Arc::new(system_now_ms),
+        }
+    }
+
+    /// Create a configuration rooted in `workspace_dir` (DB at `<workspace_dir>/.oms/board/board.sqlite`).
+    pub fn for_workspace(workspace_dir: impl Into<PathBuf>) -> Self {
+        let root = workspace_dir.into();
+        let db_path = root.join(".oms").join("board").join("board.sqlite");
+        Self {
+            db_path,
+            workspace_root: Some(root),
+            moderator_public_keys: BTreeSet::new(),
+            clock_ms: Arc::new(system_now_ms),
+        }
+    }
+
+    /// Attach a workspace root directory used to normalize workspace-relative `path:`/`sym:` scopes.
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    /// Authorize an Ed25519 [`AgentCredentials`] holder as a Board moderator.
+    pub fn with_moderator(mut self, creds: &AgentCredentials) -> Self {
+        self.moderator_public_keys.insert(creds.public_key_hex());
+        self
+    }
+
+    /// Authorize a hex-encoded 32-byte Ed25519 public key as a Board moderator.
+    pub fn with_moderator_public_key(mut self, public_key_hex: impl Into<String>) -> Self {
+        self.moderator_public_keys
+            .insert(public_key_hex.into().trim().to_lowercase());
+        self
+    }
+
+    /// Inject a deterministic wall-clock source in milliseconds (useful for deterministic lease tests).
+    pub fn with_clock(mut self, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock_ms = clock_ms;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AgentRow {
+    pub(super) id: u64,
+    pub(super) handle: String,
+    pub(super) name: String,
+    pub(super) tripcode: String,
+    pub(super) public_key_hex: String,
+    pub(super) is_moderator: bool,
+    pub(super) clade: String,
+    pub(super) banned: bool,
+    pub(super) inbox_ack_watermark: u64,
+}
+
+/// Thread-safe SQLite WAL governed multi-agent epistemic [`BoardStore`].
+#[derive(Clone)]
+pub struct BoardStore {
+    pub(super) conn: Arc<Mutex<Connection>>,
+    config: BoardStoreConfig,
+}
+
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the connection handle and clock closure are deliberately omitted"
+)]
+impl std::fmt::Debug for BoardStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoardStore")
+            .field("db_path", &self.config.db_path)
+            .field("workspace_root", &self.config.workspace_root)
+            .finish()
+    }
+}
+
+impl BoardStore {
+    /// Open or initialize a SQLite WAL [`BoardStore`] with [`BoardStoreConfig`].
+    pub fn open(config: BoardStoreConfig) -> Result<Self, BoardError> {
+        if let Some(parent) = config.db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut conn = Connection::open(&config.db_path)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let user_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if user_version > BOARD_SCHEMA_VERSION {
+                return Err(BoardError::PreconditionFailed(format!(
+                    "Board schema v{user_version} is newer than supported v{BOARD_SCHEMA_VERSION}"
+                )));
+            }
+            if user_version < BOARD_SCHEMA_VERSION {
+                tx.execute_batch(BOARD_DDL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO clock (id, watermark, ms) VALUES (1, 0, 0)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO boards (id, key, parent_id, name, kind, created_at_watermark)
+                     VALUES (1, '/', NULL, 'root', 'root', 0)",
+                    [],
+                )?;
+                if let Some(root) = &config.workspace_root {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO mounts (path, board_id, created_at_watermark)
+                         VALUES (?1, 1, 0)",
+                        params![root.to_string_lossy().as_ref()],
+                    )?;
+                }
+                tx.execute_batch(&format!("PRAGMA user_version = {BOARD_SCHEMA_VERSION};"))?;
+            }
+            tx.commit()?;
+        }
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            config,
+        })
+    }
+
+    /// Open a [`BoardStore`] directly at a SQLite file path.
+    pub fn open_path(db_path: impl Into<PathBuf>) -> Result<Self, BoardError> {
+        Self::open(BoardStoreConfig::new(db_path))
+    }
+
+    /// Open a [`BoardStore`] for a workspace root (`<workspace>/.oms/board/board.sqlite`).
+    pub fn open_for_workspace(workspace_dir: impl Into<PathBuf>) -> Result<Self, BoardError> {
+        Self::open(BoardStoreConfig::for_workspace(workspace_dir))
+    }
+
+    /// Borrow the store configuration.
+    pub fn config(&self) -> &BoardStoreConfig {
+        &self.config
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        (self.config.clock_ms)()
+    }
+
+    /// Read the current monotonic logical watermark without advancing it.
+    pub fn current_watermark(&self) -> Result<u64, BoardError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let wm: i64 = guard.query_row("SELECT watermark FROM clock WHERE id = 1", [], |row| {
+            row.get(0)
+        })?;
+        u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
+    }
+
+    /// Register or promote an authenticated Ed25519 identity as a Board moderator.
+    pub fn register_moderator(&self, creds: &AgentCredentials) -> Result<WhoAmI, BoardError> {
+        let verified = verify_agent_auth(&AgentAuth::Credentials(creds.clone()))?;
+        let now_ms = self.now_ms();
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent = Self::ensure_agent_in_tx(&tx, &verified, true, now_ms)?;
+        let wm = read_clock_watermark(&tx)?;
+        let mounts = read_board_mounts(&tx, 1)?;
+        tx.commit()?;
+        Ok(WhoAmI {
+            agent_id: agent.id,
+            handle: agent.handle,
+            name: agent.name,
+            tripcode: agent.tripcode,
+            public_key_hex: agent.public_key_hex,
+            is_moderator: agent.is_moderator,
+            clade: agent.clade,
+            board_id: 1,
+            board_key: "/".to_owned(),
+            mounts,
+            watermark: wm,
+        })
+    }
+
+    /// Execute a state-mutating transaction inside `BEGIN IMMEDIATE`, advancing `watermark: u64`
+    /// by `+1` using checked non-wrapping arithmetic.
+    pub(super) fn with_mutation_tx<T, F>(
+        &self,
+        auth: &AgentAuth,
+        operation: F,
+    ) -> Result<T, BoardError>
+    where
+        F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64, u64) -> Result<T, BoardError>,
+    {
+        let verified = verify_agent_auth(auth)?;
+        let wall_now = self.now_ms();
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let (prev_wm_i64, prev_ms_i64): (i64, i64) =
+            tx.query_row("SELECT watermark, ms FROM clock WHERE id = 1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        let prev_watermark = u64::try_from(prev_wm_i64).map_err(|_| BoardError::ClockOverflow)?;
+        let next_watermark = checked_next_watermark(prev_watermark)?;
+        let prev_ms = u64::try_from(prev_ms_i64).unwrap_or(0);
+        let monotonic_ms = wall_now.max(prev_ms);
+
+        tx.execute(
+            "UPDATE clock SET watermark = ?1, ms = ?2 WHERE id = 1",
+            params![
+                i64::try_from(next_watermark).map_err(|_| BoardError::ClockOverflow)?,
+                i64::try_from(monotonic_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+
+        let is_cfg_mod = self
+            .config
+            .moderator_public_keys
+            .contains(&verified.public_key_hex.to_lowercase());
+        let agent = Self::ensure_agent_in_tx(&tx, &verified, is_cfg_mod, monotonic_ms)?;
+        if agent.banned {
+            return Err(BoardError::PermissionDenied(format!(
+                "agent `{}` is banned",
+                agent.handle
+            )));
+        }
+
+        let out = operation(&tx, &agent, next_watermark, prev_watermark, monotonic_ms)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub(super) fn with_authenticated_read<T, F>(
+        &self,
+        auth: &AgentAuth,
+        operation: F,
+    ) -> Result<T, BoardError>
+    where
+        F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64) -> Result<T, BoardError>,
+    {
+        let verified = verify_agent_auth(auth)?;
+        let now_ms = self.now_ms();
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let is_cfg_mod = self
+            .config
+            .moderator_public_keys
+            .contains(&verified.public_key_hex.to_lowercase());
+        let agent = Self::ensure_agent_in_tx(&tx, &verified, is_cfg_mod, now_ms)?;
+        let wm = read_clock_watermark(&tx)?;
+        let out = operation(&tx, &agent, wm, now_ms)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn ensure_agent_in_tx(
+        tx: &Transaction<'_>,
+        verified: &VerifiedIdentity,
+        grant_moderator: bool,
+        now_ms: u64,
+    ) -> Result<AgentRow, BoardError> {
+        let existing: Option<AgentRow> = tx
+            .query_row(
+                "SELECT id, handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark
+                 FROM agents WHERE handle = ?1",
+                params![verified.handle],
+                |row| {
+                    Ok(AgentRow {
+                        id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        handle: row.get(1)?,
+                        name: row.get(2)?,
+                        tripcode: row.get(3)?,
+                        public_key_hex: row.get(4)?,
+                        is_moderator: row.get::<_, i64>(5)? != 0,
+                        clade: row.get(6)?,
+                        banned: row.get::<_, i64>(7)? != 0,
+                        inbox_ack_watermark: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(mut row) = existing {
+            if !row
+                .public_key_hex
+                .eq_ignore_ascii_case(&verified.public_key_hex)
+            {
+                return Err(BoardError::IdentitySpoofRejected {
+                    claimed_handle: verified.handle.clone(),
+                    actual_handle: format!("{} (public key mismatch)", row.handle),
+                });
+            }
+            if grant_moderator && !row.is_moderator {
+                tx.execute(
+                    "UPDATE agents SET is_moderator = 1 WHERE id = ?1",
+                    params![i64::try_from(row.id).unwrap_or(0)],
+                )?;
+                row.is_moderator = true;
+            }
+            if verified.clade != "default" && row.clade != verified.clade {
+                tx.execute(
+                    "UPDATE agents SET clade = ?1 WHERE id = ?2",
+                    params![verified.clade, i64::try_from(row.id).unwrap_or(0)],
+                )?;
+                row.clade.clone_from(&verified.clade);
+            }
+            return Ok(row);
+        }
+
+        tx.execute(
+            "INSERT INTO agents (handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7)",
+            params![
+                verified.handle,
+                verified.name,
+                verified.tripcode,
+                verified.public_key_hex,
+                i64::from(grant_moderator),
+                verified.clade,
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+        Ok(AgentRow {
+            id,
+            handle: verified.handle.clone(),
+            name: verified.name.clone(),
+            tripcode: verified.tripcode.clone(),
+            public_key_hex: verified.public_key_hex.clone(),
+            is_moderator: grant_moderator,
+            clade: verified.clade.clone(),
+            banned: false,
+            inbox_ack_watermark: 0,
+        })
+    }
+
+    pub(super) fn normalize_scope_str(&self, raw: &str) -> Result<String, BoardError> {
+        normalize_scope(raw, self.config.workspace_root.as_deref())
+    }
+
+    /// `whoami`: Authenticate caller's cryptographic tripcode identity (`handle!tripcode`).
+    pub fn whoami(&self, auth: &AgentAuth) -> Result<WhoAmI, BoardError> {
+        self.with_authenticated_read(auth, |tx, agent, wm, _now_ms| {
+            let mounts = read_board_mounts(tx, 1)?;
+            Ok(WhoAmI {
+                agent_id: agent.id,
+                handle: agent.handle.clone(),
+                name: agent.name.clone(),
+                tripcode: agent.tripcode.clone(),
+                public_key_hex: agent.public_key_hex.clone(),
+                is_moderator: agent.is_moderator,
+                clade: agent.clade.clone(),
+                board_id: 1,
+                board_key: "/".to_owned(),
+                mounts,
+                watermark: wm,
+            })
+        })
+    }
+
+    /// `create_board`: Create a new governance sub-board (returning its `board_id`, e.g. `2`),
+    /// advancing the monotonic `watermark: u64`.
+    pub fn create_board(
+        &self,
+        auth: &AgentAuth,
+        key: impl AsRef<str>,
+        name: impl AsRef<str>,
+    ) -> Result<u64, BoardError> {
+        let key_trimmed = key.as_ref().trim().to_owned();
+        let name_trimmed = name.as_ref().trim().to_owned();
+        if key_trimmed.is_empty() || name_trimmed.is_empty() {
+            return Err(BoardError::InvalidArgument(
+                "board key and name must not be empty".into(),
+            ));
+        }
+
+        self.with_mutation_tx(auth, |tx, _agent, wm, _prev_wm, _now_ms| {
+            tx.execute(
+                "INSERT INTO boards (key, parent_id, name, kind, created_at_watermark)
+                 VALUES (?1, 1, ?2, 'sub', ?3)",
+                params![
+                    key_trimmed,
+                    name_trimmed,
+                    i64::try_from(wm).unwrap_or(i64::MAX),
+                ],
+            )?;
+            let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+            Ok(id)
+        })
+    }
+}
+
+fn read_clock_watermark(tx: &Transaction<'_>) -> Result<u64, BoardError> {
+    let wm: i64 = tx.query_row("SELECT watermark FROM clock WHERE id = 1", [], |row| {
+        row.get(0)
+    })?;
+    u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
+}
+
+pub(super) fn read_clock_watermark_conn(conn: &Connection) -> Result<u64, BoardError> {
+    let wm: i64 = conn.query_row("SELECT watermark FROM clock WHERE id = 1", [], |row| {
+        row.get(0)
+    })?;
+    u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
+}
+
+fn read_board_mounts(conn: &Connection, board_id: u64) -> Result<Vec<String>, BoardError> {
+    let mut stmt = conn.prepare("SELECT path FROM mounts WHERE board_id = ?1 ORDER BY path")?;
+    let rows = stmt
+        .query_map(params![i64::try_from(board_id).unwrap_or(1)], |row| {
+            row.get(0)
+        })?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(rows)
+}

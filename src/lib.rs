@@ -3,12 +3,12 @@
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
 //!
 //! # Public Components
-//! - [`BoardStore`] & [`BoardToolExecutor`] (`src/board.rs`): SQLite WAL epistemic multi-agent
+//! - [`BoardStore`] & [`BoardToolExecutor`] (`src/board/`): SQLite WAL epistemic multi-agent
 //!   governance board with checked monotonic `watermark: u64` clock, Ed25519 cryptographic
 //!   tripcode identities (`handle!tripcode`), FTS5 search, contested `DEBUNK`/`DISMISS-DEBUNK`
 //!   standing, `ROLLUP` provenance verification, `@mention`/watched-thread `inbox` & `ack`, and
 //!   exclusive `DIBS` turf locking + emergency `HALT`/`UNHALT` write gating (`may_write`).
-//! - [`BeadsRepository`] & [`BeadsToolExecutor`] (`src/beads.rs`): Native SQLite WAL issue,
+//! - [`BeadsRepository`] & [`BeadsToolExecutor`] (`src/beads/`): Native SQLite WAL issue,
 //!   strictly acyclic blocking dependency-DAG, atomic `claim = true` contention guard, and
 //!   persistent paged project memory store.
 //! - [`GovernancePackRouter`] & [`serve_tool_stdio`]: Combined Slot 3 router & Protobuf stdio

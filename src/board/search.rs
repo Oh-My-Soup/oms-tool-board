@@ -1,0 +1,569 @@
+//! Search over posts, claims, threads, symbols and queries.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::board::{
+    claim::{ClaimStanding, load_claim_from_conn, load_claim_post_types},
+    error::BoardError,
+    post::load_post_from_conn,
+    post_type::{PostType, validate_epistemic_tier},
+    scope::scopes_overlap_on_boards,
+    store::BoardStore,
+};
+
+/// Entity kinds searchable via `BoardStore::search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchKind {
+    Claim,
+    Post,
+    Query,
+    Ruling,
+    Symbol,
+    Thread,
+    Stream,
+}
+
+impl SearchKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Post => "post",
+            Self::Query => "query",
+            Self::Ruling => "ruling",
+            Self::Symbol => "symbol",
+            Self::Thread => "thread",
+            Self::Stream => "stream",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, BoardError> {
+        match raw.trim() {
+            "claim" => Ok(Self::Claim),
+            "post" => Ok(Self::Post),
+            "query" => Ok(Self::Query),
+            "ruling" => Ok(Self::Ruling),
+            "symbol" => Ok(Self::Symbol),
+            "thread" => Ok(Self::Thread),
+            "stream" => Ok(Self::Stream),
+            other => Err(BoardError::InvalidArgument(format!(
+                "unknown search kind `{other}`"
+            ))),
+        }
+    }
+}
+
+/// Query parameters for `BoardStore::search`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardSearchQuery {
+    pub query: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<SearchKind>,
+    #[serde(default)]
+    pub types: Vec<PostType>,
+    pub min_tier: Option<i8>,
+    pub contested: Option<bool>,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    #[serde(default)]
+    pub include_obsolete: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+/// Single ranked search result returned by `BoardStore::search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardSearchHit {
+    pub kind: SearchKind,
+    pub id: u64,
+    pub board_id: u64,
+    pub score: f64,
+    pub text: String,
+    pub post_type: Option<PostType>,
+    pub standing: Option<ClaimStanding>,
+    pub scopes: Vec<String>,
+    pub watermark: u64,
+}
+
+impl BoardStore {
+    /// `search`: SQLite FTS5 lexical search with governance filters on `types`, `kinds`,
+    /// `min_tier: -1..=3`, `contested: bool`, and `scope` (`path:<p>`, `sym:<p#s>`, `term:<w>`, `board:<id>`).
+    pub fn search(&self, request: &BoardSearchQuery) -> Result<Vec<BoardSearchHit>, BoardError> {
+        if let Some(min_t) = request.min_tier {
+            validate_epistemic_tier(min_t)?;
+        }
+        let mut norm_scopes = Vec::new();
+        for sc in &request.scope {
+            norm_scopes.push(self.normalize_scope_str(sc)?);
+        }
+
+        let fts_match = request
+            .query
+            .as_deref()
+            .map_or_default(build_fts5_match_expr);
+        let has_query = request
+            .query
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        if has_query && fts_match.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let kind_allowed = |kind: SearchKind| -> bool {
+            request.kinds.is_empty() || request.kinds.contains(&kind)
+        };
+        let scope_matches = |item_scopes: &[String], item_board_id: u64| -> bool {
+            if norm_scopes.is_empty() {
+                return true;
+            }
+            norm_scopes.iter().any(|wanted| {
+                if wanted == "board:*" {
+                    return true;
+                }
+                item_scopes.iter().any(|actual| {
+                    actual == wanted || scopes_overlap_on_boards(wanted, 1, actual, item_board_id)
+                })
+            })
+        };
+
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+
+        let mut hits: Vec<BoardSearchHit> = Vec::new();
+
+        // 1. Claims (`claims_fts`)
+        if kind_allowed(SearchKind::Claim) {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "claims_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt = guard.prepare("SELECT id FROM claims ORDER BY watermark DESC")?;
+            let ids: Vec<u64> = stmt
+                .query_map([], |row| {
+                    Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in ids {
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
+                }
+                let claim = load_claim_from_conn(&guard, id)?;
+                if !request.include_obsolete && claim.obsoleted_by_id.is_some() {
+                    continue;
+                }
+                if !scope_matches(&claim.scopes, claim.board_id) {
+                    continue;
+                }
+                if let Some(min_t) = request.min_tier {
+                    if claim.standing.tier < min_t {
+                        continue;
+                    }
+                }
+                if let Some(want_contested) = request.contested {
+                    if claim.standing.contested != want_contested {
+                        continue;
+                    }
+                }
+                if !request.types.is_empty() {
+                    let take_types = load_claim_post_types(&guard, claim.id)?;
+                    if !request
+                        .types
+                        .iter()
+                        .any(|wanted_type| take_types.contains(wanted_type))
+                    {
+                        continue;
+                    }
+                }
+                let base_rel = fts_scores.get(&id).copied().unwrap_or(1.0);
+                let tier_boost = 1.0 + f64::from(claim.standing.tier + 1) * 0.25;
+                let contest_factor = if claim.standing.contested { 0.85 } else { 1.0 };
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Claim,
+                    id: claim.id,
+                    board_id: claim.board_id,
+                    score: base_rel * tier_boost * contest_factor,
+                    text: claim.statement,
+                    post_type: None,
+                    standing: Some(claim.standing),
+                    scopes: claim.scopes,
+                    watermark: claim.watermark,
+                });
+            }
+        }
+
+        // 2. Posts (`posts_fts`)
+        if kind_allowed(SearchKind::Post) {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "posts_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt =
+                guard.prepare("SELECT id FROM posts WHERE purged = 0 ORDER BY watermark DESC")?;
+            let ids: Vec<u64> = stmt
+                .query_map([], |row| {
+                    Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in ids {
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
+                }
+                let post = load_post_from_conn(&guard, id)?;
+                if !request.include_obsolete && post.obsoleted_by_id.is_some() {
+                    continue;
+                }
+                if !request.types.is_empty() && !request.types.contains(&post.post_type) {
+                    continue;
+                }
+                if !scope_matches(&post.scopes, post.board_id) {
+                    continue;
+                }
+                let standing = match post.claim_id {
+                    Some(cid) => Some(load_claim_from_conn(&guard, cid)?.standing),
+                    None => None,
+                };
+                if let Some(min_t) = request.min_tier {
+                    let eff_tier = standing
+                        .as_ref()
+                        .map(|current| current.tier)
+                        .or(post.tier)
+                        .unwrap_or(-1);
+                    if eff_tier < min_t {
+                        continue;
+                    }
+                }
+                if let Some(want_contested) = request.contested {
+                    let is_cont = standing.as_ref().is_some_and(|current| current.contested);
+                    if is_cont != want_contested {
+                        continue;
+                    }
+                }
+                let base_rel = fts_scores.get(&id).copied().unwrap_or(1.0);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "karma is a vote sum far below 2^52 and the boost is clamped"
+                )]
+                let karma_boost = 1.0 + (post.karma as f64 * 0.1).clamp(-0.5, 1.0);
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Post,
+                    id: post.id,
+                    board_id: post.board_id,
+                    score: base_rel * karma_boost,
+                    text: post.body,
+                    post_type: Some(post.post_type),
+                    standing,
+                    scopes: post.scopes,
+                    watermark: post.watermark,
+                });
+            }
+        }
+
+        // 3. Symbols (`symbols_fts`)
+        if kind_allowed(SearchKind::Symbol)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "symbols_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt = guard.prepare(
+                    "SELECT id, board_id, canonical_scope, watermark FROM symbols ORDER BY watermark DESC",
+                )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, canonical_scope, wm) in rows {
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
+                }
+                let sc_vec = vec![canonical_scope.clone()];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Symbol,
+                    id,
+                    board_id,
+                    score: fts_scores.get(&id).copied().unwrap_or(1.0),
+                    text: canonical_scope,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
+            }
+        }
+
+        // 4. Threads (`threads_fts`)
+        if kind_allowed(SearchKind::Thread)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "threads_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt = guard.prepare(
+                    "SELECT id, board_id, title, folded_into_id, watermark FROM threads ORDER BY watermark DESC",
+                )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, title, folded, wm) in rows {
+                if !request.include_obsolete && folded.is_some() {
+                    continue;
+                }
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
+                }
+                let sc_vec = vec![format!("board:{board_id}")];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Thread,
+                    id,
+                    board_id,
+                    score: fts_scores.get(&id).copied().unwrap_or(1.0),
+                    text: title,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
+            }
+        }
+
+        // 5. Queries (`queries_fts`)
+        if kind_allowed(SearchKind::Query)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "queries_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt = guard.prepare(
+                "SELECT id, board_id, statement, watermark FROM queries ORDER BY watermark DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, statement, wm) in rows {
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
+                }
+                let sc_vec = vec![format!("board:{board_id}")];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Query,
+                    id,
+                    board_id,
+                    score: fts_scores.get(&id).copied().unwrap_or(1.0),
+                    text: statement,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
+            }
+        }
+
+        // 6. Rulings
+        if kind_allowed(SearchKind::Ruling)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
+            let mut stmt = guard.prepare(
+                    "SELECT id, board_id, scope, action, watermark FROM rulings ORDER BY watermark DESC",
+                )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, scope, action, wm) in rows {
+                let text = format!("ruling {id}: {action} on {scope}");
+                if !needle.is_empty() && !text.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let sc_vec = vec![scope];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Ruling,
+                    id,
+                    board_id,
+                    score: 1.0,
+                    text,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
+            }
+        }
+
+        // 7. Streams (only when explicitly requested via `kinds` containing `Stream`)
+        if request.kinds.contains(&SearchKind::Stream) && request.contested.is_none() {
+            let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
+            let mut stmt = guard.prepare(
+                "SELECT id, body, watermark FROM streams WHERE kind = 'scratch' ORDER BY watermark DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        row.get::<_, String>(1)?,
+                        u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, body, wm) in rows {
+                if !needle.is_empty() && !body.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Stream,
+                    id,
+                    board_id: 1,
+                    score: 1.0,
+                    text: body,
+                    post_type: None,
+                    standing: None,
+                    scopes: vec!["board:1".to_owned()],
+                    watermark: wm,
+                });
+            }
+        }
+
+        // Claims/Queries/Rulings/Symbols/Threads rank slightly ahead of raw posts when scores tie, matching upstream `views.ts`.
+        let kind_rank = |kind: SearchKind| -> u8 {
+            match kind {
+                SearchKind::Claim
+                | SearchKind::Ruling
+                | SearchKind::Query
+                | SearchKind::Symbol
+                | SearchKind::Thread => 0,
+                SearchKind::Post | SearchKind::Stream => 1,
+            }
+        };
+        hits.sort_by(|left, right| {
+            kind_rank(left.kind)
+                .cmp(&kind_rank(right.kind))
+                .then_with(|| right.score.total_cmp(&left.score))
+                .then_with(|| right.watermark.cmp(&left.watermark))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+
+        let offset = request.offset.unwrap_or(0);
+        let limit = request.limit.unwrap_or(50).clamp(1, 200);
+        Ok(hits.into_iter().skip(offset).take(limit).collect())
+    }
+}
+
+fn build_fts5_match_expr(raw_query: &str) -> String {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in raw_query.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            if tokens.contains(&current) {
+                current.clear();
+            } else {
+                tokens.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() && !tokens.contains(&current) {
+        tokens.push(current);
+    }
+    tokens
+        .into_iter()
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn fts_lookup(
+    conn: &Connection,
+    table: &str,
+    match_expr: &str,
+) -> Result<BTreeMap<u64, f64>, BoardError> {
+    if match_expr.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let sql = format!("SELECT rowid, -bm25({table}) FROM {table} WHERE {table} MATCH ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![match_expr], |row| {
+            Ok((
+                u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                1.0 + row.get::<_, f64>(1)?.max(0.0),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut map = BTreeMap::new();
+    for (id, score) in rows {
+        map.insert(id, score);
+    }
+    Ok(map)
+}
+
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        let mut truncated: String = text.chars().take(max_chars).collect();
+        truncated.push_str("\n...[truncated]");
+        truncated
+    }
+}

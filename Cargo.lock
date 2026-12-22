@@ -466,7 +466,6 @@ dependencies = [
  "oms-contracts",
  "oms-wire",
  "serde",
- "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -486,7 +485,6 @@ dependencies = [
  "oms-wire",
  "rand_core",
  "rusqlite",
- "semver",
  "serde",
  "serde_json",
  "sha2",

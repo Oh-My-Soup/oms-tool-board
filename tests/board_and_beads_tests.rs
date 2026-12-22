@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId, ModuleId,
@@ -22,9 +21,8 @@ use oms_contracts::{
     ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, ToolExecutionContext,
-    default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, RpcToolClient, SdkError,
+    ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_board::{
     AgentAuth, AgentCredentials, AuditPayload, BEADS_DATABASE_FILE, BEADS_DIR_NAME, BEADS_TOOL_ID,
@@ -36,23 +34,6 @@ use oms_tool_board::{
     checked_next_watermark, module_manifest_toml, page_characters, scopes_overlap,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-
-struct NoopHostProxy;
-
-#[async_trait]
-impl HostCapProxy for NoopHostProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied(
-            "host fs_read unused in governance store tests".into(),
-        ))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied(
-            "host fs_list unused in governance store tests".into(),
-        ))
-    }
-}
 
 fn make_invocation(call_id: u64, tool_id: &str, args: serde_json::Value) -> ToolInvocation {
     ToolInvocation {
@@ -69,7 +50,7 @@ fn make_invocation(call_id: u64, tool_id: &str, args: serde_json::Value) -> Tool
 
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in board test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
     }
@@ -1334,7 +1315,7 @@ async fn test_10_confined_protobuf_stdio_rpc_server_roundtrip_board_and_beads() 
         stdin,
         ConnectionEpoch::new(7),
         host_info,
-        Arc::new(NoopHostProxy),
+        Arc::new(DenyAllHostCapProxy::new("unused in board test")),
         limits,
         WireDeadlines::default(),
     )
@@ -1572,7 +1553,7 @@ async fn test_11_zero_capability_landlock_seccomp_handshake_succeeds() {
         stdin,
         ConnectionEpoch::initial(),
         host_info,
-        Arc::new(NoopHostProxy),
+        Arc::new(DenyAllHostCapProxy::new("unused in board test")),
         limits,
         WireDeadlines::default(),
     )

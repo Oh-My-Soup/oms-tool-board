@@ -5,9 +5,10 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::print_stderr, reason = "command line diagnostics")]
 
-use std::{env, path::PathBuf, process::ExitCode, time::Duration};
+use std::{env, path::PathBuf, process::ExitCode};
 
 use oms_contracts::ConnectionEpoch;
+use oms_sdk::{parse_connection_epoch, run_stdio_server};
 use oms_tool_board::{
     AgentCredentials, GovernancePackConfig, GovernancePackRouter, serve_tool_stdio,
 };
@@ -17,16 +18,6 @@ struct CliOptions {
     workspace_dir: PathBuf,
     board_db_path: Option<PathBuf>,
     moderator_public_keys: Vec<String>,
-}
-
-fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
-    let val: u64 = raw
-        .parse()
-        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
-    if val == 0 {
-        return Err("--connection-epoch must be >= 1".to_owned());
-    }
-    Ok(ConnectionEpoch::new(val))
 }
 
 fn parse_mod_seed(raw: &str) -> Result<String, String> {
@@ -51,9 +42,9 @@ where
             let val = iter
                 .next()
                 .ok_or_else(|| "missing value for --connection-epoch".to_owned())?;
-            connection_epoch = parse_epoch(&val)?;
+            connection_epoch = parse_connection_epoch(&val)?;
         } else if let Some(val) = arg.strip_prefix("--connection-epoch=") {
-            connection_epoch = parse_epoch(val)?;
+            connection_epoch = parse_connection_epoch(val)?;
         } else if arg == "--workspace-dir" {
             let val = iter
                 .next()
@@ -121,27 +112,10 @@ fn main() -> ExitCode {
     // smoke-tests (`Hello` + `tool.list`, RFC-0001 R18/R22) succeed without filesystem writes.
     let router = GovernancePackRouter::new_lazy(config);
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("oms-tool-board: failed to build Tokio current_thread runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let result = rt.block_on(serve_tool_stdio(&router, opts.connection_epoch));
-    rt.shutdown_timeout(Duration::from_millis(250));
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("oms-tool-board: RPC server exited with error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    run_stdio_server(
+        "oms-tool-board",
+        serve_tool_stdio(&router, opts.connection_epoch),
+    )
 }
 
 #[cfg(test)]
