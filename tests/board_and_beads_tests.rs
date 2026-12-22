@@ -2888,3 +2888,90 @@ fn a_watch_follows_a_folded_thread_and_an_obsoleted_claim() {
         ]
     );
 }
+
+#[test]
+fn an_item_cannot_be_replaced_by_one_that_it_replaces() {
+    let board = ClockedBoard::open();
+    let thread = board.store.new_thread(&board.alice, "Main").unwrap();
+    let claim = |text: &str| {
+        board
+            .store
+            .create_claim(&board.alice, text, 1, &[], &[])
+            .unwrap()
+            .id
+    };
+    let open = |title: &str| board.store.new_thread(&board.alice, title).unwrap().id;
+    let post = |body: &str| {
+        board
+            .store
+            .post(
+                &board.alice,
+                PostRequest::new(thread.id, PostType::Info, body),
+            )
+            .unwrap()
+            .id
+    };
+    for (post_type, kind, first, second) in [
+        (PostType::Obsolete, "claim", claim("One"), claim("Two")),
+        (PostType::Fold, "thread", open("One"), open("Two")),
+        (PostType::Obsolete, "post", post("One"), post("Two")),
+    ] {
+        let replace = |from: u64, to: u64| {
+            board.store.post(
+                &board.alice,
+                supersede(
+                    thread.id,
+                    post_type,
+                    format!("{kind}:{from}"),
+                    format!("{kind}:{to}"),
+                ),
+            )
+        };
+        replace(first, second).unwrap();
+        assert!(
+            matches!(
+                replace(second, first),
+                Err(BoardError::PreconditionFailed(_))
+            ),
+            "{kind}"
+        );
+    }
+    let texts: Vec<String> = board
+        .store
+        .search(&BoardSearchQuery {
+            kinds: vec![SearchKind::Claim],
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.text)
+        .collect();
+    assert_eq!(texts, ["Two"]);
+}
+
+#[test]
+fn a_long_chain_of_replaced_claims_leads_to_the_last_one() {
+    let board = ClockedBoard::open();
+    let thread = board.store.new_thread(&board.alice, "Main").unwrap();
+    let claim = |number: usize| {
+        board
+            .store
+            .create_claim(&board.alice, format!("Version {number}"), 1, &[], &[])
+            .unwrap()
+            .id
+    };
+    let first = claim(0);
+    let mut last = first;
+    for number in 1..=40 {
+        let next = claim(number);
+        let request = supersede(
+            thread.id,
+            PostType::Obsolete,
+            format!("claim:{last}"),
+            format!("claim:{next}"),
+        );
+        board.store.post(&board.alice, request).unwrap();
+        last = next;
+    }
+    assert_eq!(board.store.get_claim(first).unwrap().claim.id, last);
+}

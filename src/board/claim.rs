@@ -12,6 +12,7 @@ use crate::board::{
     post_type::{PostType, validate_epistemic_tier},
     scope::ensure_symbol_for_scope,
     store::BoardStore,
+    supersession::{Supersedable, resolve_head},
 };
 
 /// Current epistemic standing of a [`BoardClaim`].
@@ -132,7 +133,7 @@ impl BoardStore {
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
-        let head_id = resolve_head_claim_id(&guard, claim_id)?;
+        let head_id = resolve_head(&guard, Supersedable::Claim, claim_id)?;
         let claim = load_claim_from_conn(&guard, head_id)?;
 
         let mut take_stmt = guard.prepare(
@@ -243,26 +244,6 @@ impl BoardStore {
     }
 }
 
-pub(super) fn resolve_head_claim_id(conn: &Connection, mut id: u64) -> Result<u64, BoardError> {
-    for _ in 0..32 {
-        let next: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT obsoleted_by_id FROM claims WHERE id = ?1",
-                params![i64::try_from(id).unwrap_or(0)],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match next {
-            None => return Err(BoardError::NotFound(format!("claim {id} does not exist"))),
-            Some(None) => return Ok(id),
-            Some(Some(next_id)) => {
-                id = u64::try_from(next_id).unwrap_or(id);
-            }
-        }
-    }
-    Ok(id)
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "private helper writing one claim row and its scopes and edges"
@@ -320,7 +301,7 @@ pub(super) fn insert_claim_in_tx(
                 edge.rel
             )));
         }
-        let target_cid = resolve_head_claim_id(tx, edge.claim_id)?;
+        let target_cid = resolve_head(tx, Supersedable::Claim, edge.claim_id)?;
         tx.execute(
             "INSERT INTO edges (kind, from_ref, to_ref, rel, reason, author_handle, watermark)
              VALUES ('distinct', ?1, ?2, ?3, ?4, ?5, ?6)",
@@ -342,7 +323,7 @@ pub(super) fn recompute_claim_standing(
     claim_id: u64,
     watermark: u64,
 ) -> Result<ClaimStanding, BoardError> {
-    let head_id = resolve_head_claim_id(tx, claim_id)?;
+    let head_id = resolve_head(tx, Supersedable::Claim, claim_id)?;
     let (prev_tier, prev_contested, prev_version): (i8, bool, u64) = tx.query_row(
         "SELECT tier, contested, version FROM standing WHERE claim_id = ?1",
         params![i64::try_from(head_id).unwrap_or(0)],

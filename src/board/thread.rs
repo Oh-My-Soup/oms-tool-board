@@ -9,6 +9,7 @@ use crate::board::{
     post::{BoardPost, load_post_from_conn},
     post_type::PostType,
     store::BoardStore,
+    supersession::{Supersedable, resolve_head},
 };
 
 /// Thread lifecycle state.
@@ -180,7 +181,7 @@ impl BoardStore {
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let now_ms = self.now_ms(&guard)?;
-        let head_id = resolve_head_thread_id(&guard, thread_id)?;
+        let head_id = resolve_head(&guard, Supersedable::Thread, thread_id)?;
         let thread = load_thread_from_conn(&guard, head_id, now_ms)?;
         let total_i64: i64 = guard.query_row(
             "SELECT COUNT(*) FROM posts WHERE thread_id = ?1 AND purged = 0",
@@ -212,26 +213,6 @@ impl BoardStore {
             total_posts: u64::try_from(total_i64).unwrap_or(0),
         })
     }
-}
-
-pub(super) fn resolve_head_thread_id(conn: &Connection, mut id: u64) -> Result<u64, BoardError> {
-    for _ in 0..32 {
-        let next: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT folded_into_id FROM threads WHERE id = ?1",
-                params![i64::try_from(id).unwrap_or(0)],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match next {
-            None => return Err(BoardError::NotFound(format!("thread {id} does not exist"))),
-            Some(None) => return Ok(id),
-            Some(Some(next_id)) => {
-                id = u64::try_from(next_id).unwrap_or(id);
-            }
-        }
-    }
-    Ok(id)
 }
 
 fn load_thread_by_id(

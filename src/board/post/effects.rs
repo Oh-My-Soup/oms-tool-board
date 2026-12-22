@@ -4,17 +4,17 @@ use oms_board_kernel::clock::Watermark as KernelWatermark;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::board::{
-    claim::{recompute_claim_standing, resolve_head_claim_id},
+    claim::recompute_claim_standing,
     error::BoardError,
     post::{
         PostRequest,
         draft::{PostDraft, PostSite},
-        parse_typed_numeric_ref, require_post_exists,
+        parse_typed_numeric_ref,
     },
     post_type::PostType,
     scope::{parse_board_scope_id, scopes_overlap_on_boards},
     store::AgentRow,
-    thread::resolve_head_thread_id,
+    supersession::{Supersedable, supersede},
     turf::{DEFAULT_DIBS_TTL_MS, load_active_halt_rows},
 };
 
@@ -456,47 +456,13 @@ pub(super) fn apply_post_effects(
                     .and_then(|targets| targets.first())
                     .map_or_default(String::as_str),
             )?;
-            match fk.as_str() {
-                "post" => {
-                    require_post_exists(tx, fid)?;
-                    require_post_exists(tx, tid)?;
-                    tx.execute(
-                        "UPDATE posts SET obsoleted_by_id = ?1 WHERE id = ?2",
-                        params![
-                            i64::try_from(tid).unwrap_or(0),
-                            i64::try_from(fid).unwrap_or(0),
-                        ],
-                    )?;
-                }
-                "claim" => {
-                    let _ = resolve_head_claim_id(tx, fid)?;
-                    let head_to = resolve_head_claim_id(tx, tid)?;
-                    tx.execute(
-                        "UPDATE claims SET obsoleted_by_id = ?1 WHERE id = ?2",
-                        params![
-                            i64::try_from(head_to).unwrap_or(0),
-                            i64::try_from(fid).unwrap_or(0),
-                        ],
-                    )?;
-                }
-                "thread" => {
-                    let _ = resolve_head_thread_id(tx, fid)?;
-                    let head_to = resolve_head_thread_id(tx, tid)?;
-                    tx.execute(
-                        "UPDATE threads SET folded_into_id = ?1 WHERE id = ?2",
-                        params![
-                            i64::try_from(head_to).unwrap_or(0),
-                            i64::try_from(fid).unwrap_or(0),
-                        ],
-                    )?;
-                }
-                other => {
-                    return Err(BoardError::InvalidArgument(format!(
-                        "unsupported {} endpoint kind `{other}`",
-                        req.post_type.as_str()
-                    )));
-                }
-            }
+            let kind = Supersedable::parse(&fk).ok_or_else(|| {
+                BoardError::InvalidArgument(format!(
+                    "unsupported {} endpoint kind `{fk}`",
+                    req.post_type.as_str()
+                ))
+            })?;
+            supersede(tx, kind, fid, tid)?;
         }
 
         PostType::Tldr

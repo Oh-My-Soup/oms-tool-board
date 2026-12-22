@@ -26,6 +26,7 @@ mod scope;
 mod scratch;
 mod search;
 mod store;
+mod supersession;
 mod thread;
 mod tool;
 mod turf;

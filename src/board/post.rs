@@ -19,7 +19,7 @@ use crate::board::{
     rollup::{AuditPayload, RollupPayload},
     scope::ensure_symbol_for_scope,
     store::BoardStore,
-    thread::resolve_head_thread_id,
+    supersession::{Supersedable, resolve_head},
 };
 
 /// Maximum post body or scratch length in bytes (256 KiB).
@@ -188,7 +188,7 @@ impl BoardStore {
         }
 
         self.with_mutation_tx(auth, |tx, agent, wm, prev_wm, now_ms| {
-            let head_thread_id = resolve_head_thread_id(tx, req.thread_id)?;
+            let head_thread_id = resolve_head(tx, Supersedable::Thread, req.thread_id)?;
             let board_id: u64 = tx.query_row(
                 "SELECT board_id FROM threads WHERE id = ?1",
                 params![i64::try_from(head_thread_id).unwrap_or(0)],

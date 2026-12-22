@@ -6,14 +6,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
-    claim::resolve_head_claim_id,
     error::BoardError,
     identity::AgentAuth,
     post::{BoardPost, load_post_from_conn, require_post_exists},
     post_type::PostType,
     scope::scopes_overlap,
     store::{AgentRow, BoardStore},
-    thread::resolve_head_thread_id,
+    supersession::{Supersedable, resolve_head},
 };
 
 /// Unread notification item returned by `BoardStore::inbox`.
@@ -226,11 +225,11 @@ fn validate_watch_target(
     let tid = i64::try_from(target_id).unwrap_or(0);
     match kind {
         WatchKind::Thread => {
-            let _ = resolve_head_thread_id(conn, target_id)?;
+            let _ = resolve_head(conn, Supersedable::Thread, target_id)?;
             Ok(None)
         }
         WatchKind::Claim => {
-            let _ = resolve_head_claim_id(conn, target_id)?;
+            let _ = resolve_head(conn, Supersedable::Claim, target_id)?;
             Ok(None)
         }
         WatchKind::Symbol => {
@@ -279,11 +278,11 @@ pub(super) fn load_inbox_for_agent(
             // than that still name the watched one.
             "thread" => {
                 watched_threads.insert(tid);
-                watched_threads.insert(resolve_head_thread_id(conn, tid)?);
+                watched_threads.insert(resolve_head(conn, Supersedable::Thread, tid)?);
             }
             "claim" => {
                 watched_claims.insert(tid);
-                watched_claims.insert(resolve_head_claim_id(conn, tid)?);
+                watched_claims.insert(resolve_head(conn, Supersedable::Claim, tid)?);
             }
             "symbol" => {
                 if let Some(sc) = sc_opt {

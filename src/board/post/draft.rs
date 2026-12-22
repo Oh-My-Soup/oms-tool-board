@@ -11,13 +11,14 @@ use oms_board_kernel::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::board::{
-    claim::{insert_claim_in_tx, resolve_head_claim_id},
+    claim::insert_claim_in_tx,
     error::BoardError,
     post::{PostRequest, load_post_from_conn, parse_typed_numeric_ref, require_post_exists},
     post_type::{EpistemicBasis, PostType, validate_epistemic_tier},
     rollup::{lookup_rollup_source_watermark, map_rollup_kernel_error},
     scope::{is_lockable_scope, scope_to_turf_scope, scopes_overlap_on_boards},
     store::{AgentRow, BoardStore},
+    supersession::{Supersedable, resolve_head},
     turf::{
         DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, build_kernel_governance_state, load_active_halt_rows,
         load_all_lock_rows, matching_halts_for_target,
@@ -148,7 +149,7 @@ impl BoardStore {
                         claim_id_col = Some(cid);
                     }
                     (None, Some(existing_cid)) => {
-                        let head_cid = resolve_head_claim_id(tx, existing_cid)?;
+                        let head_cid = resolve_head(tx, Supersedable::Claim, existing_cid)?;
                         claim_id_col = Some(head_cid);
                     }
                     (None, None) => {
@@ -269,7 +270,7 @@ impl BoardStore {
                 let cid = req.claim_id.ok_or_else(|| {
                     BoardError::InvalidArgument("CAN-REPRO requires `claim_id`".into())
                 })?;
-                let head_cid = resolve_head_claim_id(tx, cid)?;
+                let head_cid = resolve_head(tx, Supersedable::Claim, cid)?;
                 claim_id_col = Some(head_cid);
                 let basis = req.basis.unwrap_or(EpistemicBasis::Firsthand);
                 if basis != EpistemicBasis::Firsthand {
@@ -290,7 +291,7 @@ impl BoardStore {
                 let (tkind, tid) = parse_typed_numeric_ref(raw_target)?;
                 match tkind.as_str() {
                     "claim" => {
-                        let head_cid = resolve_head_claim_id(tx, tid)?;
+                        let head_cid = resolve_head(tx, Supersedable::Claim, tid)?;
                         target_kind_col = Some("claim".to_owned());
                         target_id_col = Some(head_cid);
                     }
@@ -909,7 +910,7 @@ impl BoardStore {
                 let cid = req.claim_id.ok_or_else(|| {
                     BoardError::InvalidArgument("DEFUN requires `claim_id`".into())
                 })?;
-                let head_cid = resolve_head_claim_id(tx, cid)?;
+                let head_cid = resolve_head(tx, Supersedable::Claim, cid)?;
                 claim_id_col = Some(head_cid);
                 let term_scope = format!("term:{}", term.to_lowercase());
                 if !scopes.contains(&term_scope) {
