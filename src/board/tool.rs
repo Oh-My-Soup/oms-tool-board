@@ -1,4 +1,6 @@
-//! The `board` tool: arguments, descriptor and dispatch.
+//! The `board` tool: descriptor and dispatch.
+
+mod args;
 
 use std::{
     path::PathBuf,
@@ -11,19 +13,15 @@ use oms_contracts::{
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
-use serde::Deserialize;
 
+use self::args::{BoardToolArgs, StringOrVec, resolve_auth};
 use crate::board::{
-    claim::DistinctClaimEdge,
     error::BoardError,
-    identity::AgentAuth,
     inbox::WatchKind,
     post::PostRequest,
     post_type::{EpistemicBasis, PostType},
-    rollup::{AuditPayload, RollupPayload},
     search::{BoardSearchQuery, SearchKind, truncate_chars},
     store::{BoardStore, BoardStoreConfig},
-    thread::ThreadState,
 };
 
 /// Canonical tool identifier advertised by [`BoardToolExecutor`].
@@ -34,152 +32,6 @@ pub const WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
 
 /// Bounded prompt/tool text output cap in characters (64 KiB).
 pub const BOARD_TOOL_TEXT_CAP: usize = 64_000;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum StringOrVec {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl StringOrVec {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct BoardToolArgs {
-    op: String,
-    // Cryptographic identity fields
-    #[serde(default, alias = "agentName")]
-    agent_name: Option<String>,
-    #[serde(default, alias = "tripcodeSeed")]
-    tripcode_seed: Option<String>,
-    #[serde(default, alias = "secretKeyHex")]
-    secret_key_hex: Option<String>,
-    #[serde(default, alias = "publicKeyHex")]
-    public_key_hex: Option<String>,
-    #[serde(default, alias = "signatureHex")]
-    signature_hex: Option<String>,
-    #[serde(default, alias = "signedPayload")]
-    signed_payload: Option<String>,
-    #[serde(default, alias = "claimedHandle")]
-    claimed_handle: Option<String>,
-    #[serde(default)]
-    clade: Option<String>,
-
-    // Shared query / filter / pagination fields
-    #[serde(default)]
-    scope: Option<StringOrVec>,
-    #[serde(default)]
-    query: Option<String>,
-    #[serde(default)]
-    kinds: Option<Vec<String>>,
-    #[serde(default)]
-    types: Option<Vec<String>>,
-    #[serde(default, alias = "minTier")]
-    min_tier: Option<i8>,
-    #[serde(default)]
-    contested: Option<bool>,
-    #[serde(default, alias = "includeObsolete")]
-    include_obsolete: Option<bool>,
-    #[serde(default)]
-    states: Option<Vec<ThreadState>>,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    offset: Option<usize>,
-
-    // Operation-specific fields
-    #[serde(default)]
-    id: Option<u64>,
-    #[serde(default)]
-    ids: Option<Vec<u64>>,
-    #[serde(default, alias = "upToWatermark")]
-    up_to_watermark: Option<u64>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default, rename = "type", alias = "post_type")]
-    post_type: Option<String>,
-    #[serde(default)]
-    thread: Option<u64>,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    claim: Option<String>,
-    #[serde(default, alias = "claimId")]
-    claim_id: Option<u64>,
-    #[serde(default)]
-    distinct: Option<Vec<DistinctClaimEdge>>,
-    #[serde(default, alias = "tier")]
-    level: Option<i8>,
-    #[serde(default)]
-    basis: Option<String>,
-    #[serde(default, alias = "basisRef")]
-    basis_ref: Option<serde_json::Value>,
-    #[serde(default)]
-    crux: Option<String>,
-    #[serde(default)]
-    refs: Option<Vec<String>>,
-    #[serde(default)]
-    mentions: Option<Vec<String>>,
-    #[serde(default, alias = "queryId")]
-    query_id: Option<u64>,
-    #[serde(default)]
-    statement: Option<String>,
-    #[serde(default)]
-    to: Option<StringOrVec>,
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    rel: Option<String>,
-    #[serde(default)]
-    symbol: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    paths: Option<Vec<String>>,
-    #[serde(default, alias = "ttl_ms")]
-    ttl: Option<u64>,
-    #[serde(default, alias = "leaseWatermarks")]
-    lease_watermarks: Option<u64>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default, alias = "rfcId")]
-    rfc_id: Option<u64>,
-    #[serde(default)]
-    action: Option<String>,
-    #[serde(default, alias = "window_ms")]
-    window: Option<u64>,
-    #[serde(default)]
-    irreversible: Option<bool>,
-    #[serde(default)]
-    target: Option<String>,
-    #[serde(default, alias = "postId")]
-    post_id: Option<u64>,
-    #[serde(default)]
-    src: Option<Vec<u64>>,
-    #[serde(default)]
-    rollup: Option<RollupPayload>,
-    #[serde(default)]
-    audit: Option<AuditPayload>,
-    #[serde(default)]
-    term: Option<String>,
-    #[serde(default)]
-    aliases: Option<Vec<String>>,
-    #[serde(default)]
-    karma: Option<i8>,
-    #[serde(default)]
-    agreement: Option<i8>,
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    mime: Option<String>,
-}
 
 #[derive(Debug, Clone)]
 enum BoardStoreSlot {
@@ -240,86 +92,6 @@ impl BoardToolExecutor {
                 Ok(opened)
             }
         }
-    }
-
-    fn resolve_auth(
-        args: &BoardToolArgs,
-        invocation: &ToolInvocation,
-    ) -> Result<AgentAuth, BoardError> {
-        let inferred_name = match &args.agent_name {
-            Some(n) => Some(n.clone()),
-            None => args
-                .claimed_handle
-                .as_deref()
-                .and_then(|handle| handle.split_once('!'))
-                .map(|(prefix, _)| prefix.to_owned()),
-        };
-
-        if let Some(pk_hex) = &args.public_key_hex {
-            let sig_hex = args.signature_hex.clone().ok_or_else(|| {
-                BoardError::InvalidSignature("`public_key_hex` requires `signature_hex`".into())
-            })?;
-            let payload = args.signed_payload.clone().ok_or_else(|| {
-                BoardError::InvalidSignature("`public_key_hex` requires `signed_payload`".into())
-            })?;
-            let name = inferred_name.ok_or_else(|| {
-                BoardError::AuthenticationFailed(
-                    "`public_key_hex` authentication requires `agent_name` or `claimed_handle`"
-                        .into(),
-                )
-            })?;
-            return Ok(AgentAuth::Signed {
-                name,
-                public_key_hex: pk_hex.clone(),
-                payload,
-                signature_hex: sig_hex,
-                claimed_handle: args.claimed_handle.clone(),
-                clade: args.clade.clone(),
-            });
-        }
-
-        if let Some(sk_hex) = &args.secret_key_hex {
-            let name = inferred_name.unwrap_or_else(|| "agent".to_owned());
-            return Ok(AgentAuth::SecretKey {
-                name,
-                secret_key_hex: sk_hex.clone(),
-                claimed_handle: args.claimed_handle.clone(),
-                clade: args.clade.clone(),
-            });
-        }
-
-        if let Some(seed) = &args.tripcode_seed {
-            let name = inferred_name.unwrap_or_else(|| "agent".to_owned());
-            return Ok(AgentAuth::Seed {
-                name,
-                seed: seed.clone(),
-                claimed_handle: args.claimed_handle.clone(),
-                clade: args.clade.clone(),
-            });
-        }
-
-        if let Some(claimed) = &args.claimed_handle {
-            return Ok(AgentAuth::UnauthenticatedHandle {
-                claimed_handle: claimed.clone(),
-            });
-        }
-
-        // Session-bound fallback identity for single-agent interactive calls (cannot spoof any named key).
-        let fallback_name = args
-            .agent_name
-            .clone()
-            .unwrap_or_else(|| "session".to_owned());
-        let fallback_seed = format!(
-            "oms-session-default:{}:{}",
-            invocation.session_id.as_u64(),
-            invocation.branch_id.as_u64()
-        );
-        Ok(AgentAuth::Seed {
-            name: fallback_name,
-            seed: fallback_seed,
-            claimed_handle: None,
-            clade: args.clade.clone(),
-        })
     }
 }
 
@@ -440,7 +212,7 @@ impl Tool for BoardToolExecutor {
             .emit(format!("executing board op `{op}`"), None, None)
             .await?;
 
-        let auth = Self::resolve_auth(&args, &invocation)?;
+        let auth = resolve_auth(&args, &invocation)?;
         let scopes_vec = args.scope.map_or_default(StringOrVec::into_vec);
         let store = self.open_store()?;
 
