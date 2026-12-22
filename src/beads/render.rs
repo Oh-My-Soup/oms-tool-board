@@ -1,22 +1,15 @@
 //! Text form of issues.
 
-use crate::beads::issue::{BeadsIssue, BeadsIssueStatus};
+use crate::{
+    beads::issue::{BeadsIssue, BeadsIssueStatus},
+    tool_call::truncate_preview,
+};
 
 /// Inline preview cap per field in multi-field `show`.
 pub const BEADS_DETAIL_PREVIEW_CAP: usize = 1_500;
 
 pub(super) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub(super) fn truncate_preview(value: &str, max_chars: usize) -> String {
-    let count = value.chars().count();
-    if count <= max_chars {
-        value.to_owned()
-    } else {
-        let prefix: String = value.chars().take(max_chars).collect();
-        format!("{prefix}[...{}ch elided...]", count - max_chars)
-    }
 }
 
 pub(super) fn format_issue_line(issue: &BeadsIssue) -> String {

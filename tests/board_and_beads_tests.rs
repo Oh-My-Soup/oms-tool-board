@@ -3019,3 +3019,31 @@ fn only_its_author_or_a_moderator_can_make_a_debunk_obsolete() {
     replace(&board.bob).unwrap();
     assert!(!is_contested());
 }
+
+// ============================================================================
+// Limits of a tool call
+// ============================================================================
+
+#[tokio::test]
+async fn a_large_issue_gives_a_result_that_fits_into_a_frame() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+    let tool = BeadsToolExecutor::from_repository(repo.clone());
+    let description = "\u{e9}".repeat(400_000);
+    let arguments =
+        serde_json::json!({ "op": "create", "title": "Large", "description": description });
+
+    let output = tool
+        .execute(make_invocation(1, BEADS_TOOL_ID, arguments), make_ctx(1))
+        .await
+        .unwrap();
+    let details = output.details_json;
+    assert!(details.to_string().len() <= 512 * 1024);
+    let issue = details.get("issue").unwrap();
+    assert_eq!(issue.get("id").unwrap(), "bd-1");
+    let shown = issue.get("description").unwrap().as_str().unwrap();
+    assert!(shown.ends_with("[...392000ch elided...]"));
+
+    let stored = repo.show(&["bd-1".to_owned()]).unwrap();
+    assert_eq!(stored.first().unwrap().description, Some(description));
+}

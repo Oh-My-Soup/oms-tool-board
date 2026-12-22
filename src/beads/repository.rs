@@ -10,15 +10,18 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::beads::{
-    error::BeadsError,
-    graph::load_beads_graph_state,
-    issue::BeadsIssueStatus,
-    render::{collapse_whitespace, truncate_preview},
-    schema::{
-        BEADS_DDL, MIN_SUPPORTED_BEADS_SCHEMA_VERSION, NATIVE_BEADS_SCHEMA_VERSION,
-        ensure_issues_rev_column, has_issues_rev_column, open_sqlite_wal,
+use crate::{
+    beads::{
+        error::BeadsError,
+        graph::load_beads_graph_state,
+        issue::BeadsIssueStatus,
+        render::collapse_whitespace,
+        schema::{
+            BEADS_DDL, MIN_SUPPORTED_BEADS_SCHEMA_VERSION, NATIVE_BEADS_SCHEMA_VERSION,
+            ensure_issues_rev_column, has_issues_rev_column, open_sqlite_wal,
+        },
     },
+    tool_call::truncate_preview,
 };
 
 /// Relative directory name inside a project workspace storing native Beads SQLite state.

@@ -15,13 +15,16 @@ use oms_contracts::{
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
 use self::args::{BoardToolArgs, StringOrVec, resolve_auth};
-use crate::board::{
-    error::BoardError,
-    inbox::WatchKind,
-    post::PostRequest,
-    post_type::{EpistemicBasis, PostType},
-    search::{BoardSearchQuery, SearchKind, truncate_chars},
-    store::{BoardStore, BoardStoreConfig},
+use crate::{
+    board::{
+        error::BoardError,
+        inbox::WatchKind,
+        post::PostRequest,
+        post_type::{EpistemicBasis, PostType},
+        search::{BoardSearchQuery, SearchKind, truncate_chars},
+        store::{BoardStore, BoardStoreConfig},
+    },
+    tool_call::bounded_details,
 };
 
 /// Canonical tool identifier advertised by [`BoardToolExecutor`].
@@ -827,7 +830,7 @@ impl Tool for BoardToolExecutor {
         let bounded_text = truncate_chars(&text, BOARD_TOOL_TEXT_CAP);
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: bounded_text }],
-            details_json,
+            details_json: bounded_details(details_json),
             is_error: false,
             artifacts: Vec::new(),
         })

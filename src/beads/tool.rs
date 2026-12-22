@@ -13,15 +13,18 @@ use oms_contracts::{
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
-use crate::beads::{
-    claim::UpdateIssueInput,
-    error::BeadsError,
-    issue::{
-        BEADS_DETAIL_FIELD_CAP, BEADS_LIST_RESULT_CAP, BEADS_SHOW_ID_CAP, BeadsIssue,
-        BeadsIssueStatus, BeadsIssueType, BeadsShowField, CreateIssueInput, page_characters,
+use crate::{
+    beads::{
+        claim::UpdateIssueInput,
+        error::BeadsError,
+        issue::{
+            BEADS_DETAIL_FIELD_CAP, BEADS_LIST_RESULT_CAP, BEADS_SHOW_ID_CAP, BeadsIssue,
+            BeadsIssueStatus, BeadsIssueType, BeadsShowField, CreateIssueInput, page_characters,
+        },
+        render::{format_issue_detail, format_issue_line},
+        repository::BeadsRepository,
     },
-    render::{format_issue_detail, format_issue_line, truncate_preview},
-    repository::BeadsRepository,
+    tool_call::{bounded_details, truncate_preview},
 };
 
 /// Canonical tool identifier advertised by [`BeadsToolExecutor`].
@@ -670,7 +673,7 @@ impl Tool for BeadsToolExecutor {
         let bounded_text = truncate_preview(&text, BEADS_TOOL_TEXT_CAP);
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: bounded_text }],
-            details_json,
+            details_json: bounded_details(details_json),
             is_error: false,
             artifacts: Vec::new(),
         })
