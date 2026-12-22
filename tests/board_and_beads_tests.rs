@@ -2724,3 +2724,41 @@ fn an_expired_lock_stays_expired_after_the_clock_is_set_back() {
             .all(|lock| lock.stale)
     );
 }
+
+#[test]
+fn a_lock_on_one_board_does_not_replace_a_live_lock_on_another() {
+    let board = ClockedBoard::open();
+    let second_board = board
+        .store
+        .create_board(&board.alice, "two", "Two")
+        .unwrap();
+    let first = board.store.new_thread(&board.alice, "First").unwrap();
+    let second = board
+        .store
+        .new_thread_on_board(&board.bob, second_board, "Second")
+        .unwrap();
+    board
+        .store
+        .post(&board.alice, dibs_on(first.id, "path:src/a.rs", 1_000))
+        .unwrap();
+
+    assert!(matches!(
+        board
+            .store
+            .post(&board.bob, dibs_on(second.id, "path:src/a.rs", 1_000)),
+        Err(BoardError::LockConflict { .. })
+    ));
+    assert!(
+        !board
+            .store
+            .may_write(&board.bob, "path:src/a.rs")
+            .unwrap()
+            .allowed
+    );
+
+    board.now_ms.fetch_add(2_000, Ordering::SeqCst);
+    board
+        .store
+        .post(&board.bob, dibs_on(second.id, "path:src/a.rs", 1_000))
+        .unwrap();
+}

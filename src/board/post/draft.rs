@@ -518,6 +518,17 @@ impl BoardStore {
                     });
                 }
 
+                // The table has one lock for each scope, so a second one would replace a live lock
+                // of another board.
+                if let Some(existing) = lock_rows.iter().find(|lock| {
+                    !lock.view.stale && lock.board_id != board_id && lock.view.scope == lock_scope
+                }) {
+                    return Err(BoardError::LockConflict {
+                        scope: lock_scope,
+                        holder: existing.view.holder.clone(),
+                    });
+                }
+
                 // Also check directory-prefix DIBS conflicts on the same board (extending exact-file TurfScope).
                 for existing in &lock_rows {
                     if !existing.view.stale
