@@ -2975,3 +2975,47 @@ fn a_long_chain_of_replaced_claims_leads_to_the_last_one() {
     }
     assert_eq!(board.store.get_claim(first).unwrap().claim.id, last);
 }
+
+#[test]
+fn only_its_author_or_a_moderator_can_make_a_debunk_obsolete() {
+    let board = ClockedBoard::open();
+    let thread = board.store.new_thread(&board.alice, "Main").unwrap();
+    let claim_id = board
+        .store
+        .create_claim(&board.alice, "It is safe", 1, &[], &[])
+        .unwrap()
+        .id;
+    let mut debunk = PostRequest::new(thread.id, PostType::Debunk, "It is not");
+    debunk.target = Some(format!("claim:{claim_id}"));
+    debunk.crux = Some("It crashed".to_owned());
+    let debunk = board.store.post(&board.bob, debunk).unwrap();
+    let note = PostRequest::new(thread.id, PostType::Info, "Never mind");
+    let note = board.store.post(&board.alice, note).unwrap();
+    let is_contested = || {
+        board
+            .store
+            .get_claim(claim_id)
+            .unwrap()
+            .claim
+            .standing
+            .contested
+    };
+    let replace = |agent: &AgentAuth| {
+        let request = supersede(
+            thread.id,
+            PostType::Obsolete,
+            format!("post:{}", debunk.id),
+            format!("post:{}", note.id),
+        );
+        board.store.post(agent, request)
+    };
+
+    assert!(matches!(
+        replace(&board.alice),
+        Err(BoardError::PermissionDenied(_))
+    ));
+    assert!(is_contested());
+
+    replace(&board.bob).unwrap();
+    assert!(!is_contested());
+}

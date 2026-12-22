@@ -9,7 +9,7 @@ use crate::board::{
     post::{
         PostRequest,
         draft::{PostDraft, PostSite},
-        parse_typed_numeric_ref,
+        load_post_from_conn, parse_typed_numeric_ref,
     },
     post_type::PostType,
     scope::{parse_board_scope_id, scopes_overlap_on_boards},
@@ -463,6 +463,16 @@ pub(super) fn apply_post_effects(
                 ))
             })?;
             supersede(tx, kind, fid, tid)?;
+            if kind == Supersedable::Post {
+                // The standing of a claim counts only the posts that nothing replaces.
+                let replaced = load_post_from_conn(tx, fid)?;
+                let contested_claim = replaced
+                    .target_id
+                    .filter(|_| replaced.target_kind.as_deref() == Some("claim"));
+                for claim_id in replaced.claim_id.into_iter().chain(contested_claim) {
+                    recompute_claim_standing(tx, claim_id, wm)?;
+                }
+            }
         }
 
         PostType::Tldr

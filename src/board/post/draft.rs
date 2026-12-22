@@ -893,6 +893,19 @@ impl BoardStore {
                         req.post_type.as_str()
                     )));
                 }
+                if fk == "post" {
+                    // A replaced DEBUNK no longer contests its claim, the same as a dismissed one.
+                    let replaced = load_post_from_conn(tx, fid)?;
+                    if replaced.post_type == PostType::Debunk
+                        && !agent.is_moderator
+                        && replaced.author_handle != agent.handle
+                    {
+                        return Err(BoardError::PermissionDenied(format!(
+                            "only debunk author `{}` or a moderator may replace DEBUNK {fid}",
+                            replaced.author_handle
+                        )));
+                    }
+                }
                 extra_json_val = serde_json::json!({
                     "kind": fk,
                     "from": fid,
