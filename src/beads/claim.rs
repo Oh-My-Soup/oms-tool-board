@@ -333,13 +333,28 @@ impl CurrentIssue {
         })
     }
 
-    /// Decide what `claim` and `status` do to the issue. A claim takes precedence.
+    /// Decide what `claim` and `status` do to the issue. A claim sets the status itself, so another
+    /// status next to it is refused.
     fn next_state(
         &self,
         claim: Option<bool>,
         status: Option<BeadsIssueStatus>,
         actor: &str,
     ) -> Result<NextState, BeadsError> {
+        if let (Some(is_claim), Some(requested)) = (claim, status) {
+            let implied = if is_claim {
+                BeadsIssueStatus::InProgress
+            } else {
+                BeadsIssueStatus::Open
+            };
+            if requested != implied {
+                return Err(BeadsError::InvalidArgument(format!(
+                    "`claim: {is_claim}` sets the status to `{}`, so it cannot be combined with status `{}`",
+                    implied.as_str(),
+                    requested.as_str()
+                )));
+            }
+        }
         match (claim, status) {
             (Some(true), _) if actor.is_empty() => Err(BeadsError::InvalidArgument(
                 "atomic claim requires non-empty `actor`".into(),

@@ -2547,3 +2547,37 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
         "Fresh tool CAS update"
     );
 }
+
+// ============================================================================
+// Issue changes that contradict themselves or leave an issue without a holder
+// ============================================================================
+
+#[test]
+fn a_claim_with_another_status_is_refused() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+    let issue = repo.create(CreateIssueInput::new("Task", "lead")).unwrap();
+    let update = |claim: bool, status: BeadsIssueStatus| {
+        repo.update(UpdateIssueInput {
+            id: issue.id.clone(),
+            claim: Some(claim),
+            status: Some(status),
+            actor: "agent-A".to_owned(),
+            ..Default::default()
+        })
+    };
+
+    assert!(matches!(
+        update(true, BeadsIssueStatus::Closed),
+        Err(BeadsError::InvalidArgument(_))
+    ));
+    let claimed = update(true, BeadsIssueStatus::InProgress).unwrap();
+    assert_eq!(claimed.assignee.as_deref(), Some("agent-A"));
+
+    assert!(matches!(
+        update(false, BeadsIssueStatus::Deferred),
+        Err(BeadsError::InvalidArgument(_))
+    ));
+    let released = update(false, BeadsIssueStatus::Open).unwrap();
+    assert_eq!(released.status, BeadsIssueStatus::Open);
+}
