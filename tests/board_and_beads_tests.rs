@@ -3112,3 +3112,30 @@ fn a_call_that_is_cancelled_while_it_waits_for_a_thread_does_not_run() {
     assert!(matches!(output, Err(SdkError::Cancelled(_))), "{output:?}");
     assert_eq!(repo.stats().unwrap().total, 0);
 }
+
+#[test]
+fn debug_output_of_agent_auth_redacts_secrets() {
+    let seed_auth = AgentAuth::Seed {
+        name: "alice".to_owned(),
+        seed: "top-secret-tripcode-seed-999".to_owned(),
+        claimed_handle: None,
+        clade: None,
+    };
+    let seed_dbg = format!("{seed_auth:?}");
+    assert!(
+        !seed_dbg.contains("top-secret-tripcode-seed-999"),
+        "{seed_dbg}"
+    );
+    assert!(seed_dbg.contains("[REDACTED]"), "{seed_dbg}");
+
+    let sk_auth = AgentAuth::SecretKey {
+        name: "alice".to_owned(),
+        secret_key_hex: "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+        claimed_handle: None,
+        clade: None,
+    };
+    let sk_dbg = format!("{sk_auth:?}");
+    assert!(!sk_dbg.contains("deadbeefcafebabe"), "{sk_dbg}");
+    assert!(sk_dbg.contains("[REDACTED]"), "{sk_dbg}");
+}

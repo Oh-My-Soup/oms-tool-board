@@ -186,7 +186,7 @@ impl AgentCredentials {
 }
 
 /// Authentication proof presented on every [`BoardStore`](super::BoardStore) operation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[expect(
     clippy::large_enum_variant,
     reason = "public enum; boxing a variant would change its API"
@@ -219,6 +219,56 @@ pub enum AgentAuth {
     },
     /// Unauthenticated raw handle attempt — ALWAYS rejected fail-closed to prevent spoofing.
     UnauthenticatedHandle { claimed_handle: String },
+}
+
+impl std::fmt::Debug for AgentAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Credentials(creds) => f.debug_tuple("Credentials").field(creds).finish(),
+            Self::Seed {
+                name,
+                claimed_handle,
+                clade,
+                ..
+            } => f
+                .debug_struct("Seed")
+                .field("name", name)
+                .field("seed", &"[REDACTED]")
+                .field("claimed_handle", claimed_handle)
+                .field("clade", clade)
+                .finish(),
+            Self::SecretKey {
+                name,
+                claimed_handle,
+                clade,
+                ..
+            } => f
+                .debug_struct("SecretKey")
+                .field("name", name)
+                .field("secret_key_hex", &"[REDACTED]")
+                .field("claimed_handle", claimed_handle)
+                .field("clade", clade)
+                .finish(),
+            Self::Signed {
+                name,
+                public_key_hex,
+                claimed_handle,
+                clade,
+                ..
+            } => f
+                .debug_struct("Signed")
+                .field("name", name)
+                .field("public_key_hex", public_key_hex)
+                .field("signature_hex", &"[REDACTED]")
+                .field("claimed_handle", claimed_handle)
+                .field("clade", clade)
+                .finish_non_exhaustive(),
+            Self::UnauthenticatedHandle { claimed_handle } => f
+                .debug_struct("UnauthenticatedHandle")
+                .field("claimed_handle", claimed_handle)
+                .finish(),
+        }
+    }
 }
 
 impl From<&AgentCredentials> for AgentAuth {

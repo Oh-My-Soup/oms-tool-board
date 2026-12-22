@@ -27,7 +27,7 @@ impl StringOrVec {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(super) struct BoardToolArgs {
     pub(super) op: String,
     // Cryptographic identity fields
@@ -155,6 +155,29 @@ pub(super) struct BoardToolArgs {
     pub(super) kind: Option<String>,
     #[serde(default)]
     pub(super) mime: Option<String>,
+}
+
+impl std::fmt::Debug for BoardToolArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoardToolArgs")
+            .field("op", &self.op)
+            .field("agent_name", &self.agent_name)
+            .field(
+                "tripcode_seed",
+                &self.tripcode_seed.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "secret_key_hex",
+                &self.secret_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("public_key_hex", &self.public_key_hex)
+            .field(
+                "signature_hex",
+                &self.signature_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("claimed_handle", &self.claimed_handle)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The identity that the call proves, or the default identity of its session.
