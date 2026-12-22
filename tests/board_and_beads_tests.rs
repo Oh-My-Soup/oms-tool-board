@@ -919,7 +919,7 @@ fn test_6_beads_lifecycle_ready_vs_blocked_auto_promotion_memory_and_paging() {
 
     // Check `ready` vs `blocked` frontier:
     // Epic (bd-1, P1, eff P1) and Task 1 (bd-2, P2, eff P0 via blocking P0 bd-3) have no unclosed blockers -> READY.
-    // Under verified critical-path priority inheritance (M23), bd-2 sorts AHEAD of bd-1!
+    // Under verified critical-path priority inheritance, bd-2 sorts AHEAD of bd-1!
     // Task 2 (bd-3, P0) and Task 3 (bd-4, P1) have unclosed blockers -> BLOCKED (ordered P0, P1).
     let ready_initial = repo.ready(50, 0).unwrap();
     let ready_ids: Vec<&str> = ready_initial.iter().map(|i| i.id.as_str()).collect();
@@ -1583,7 +1583,7 @@ async fn test_11_zero_capability_landlock_seccomp_handshake_succeeds() {
 }
 
 // ============================================================================
-// Test 12: H11 Board Kernel — Board-Scoped HALT Isolation & HALT on DIBS/DROP
+// Test 12: Board-Scoped HALT Isolation & HALT on DIBS/DROP
 // ============================================================================
 
 #[test]
@@ -1748,7 +1748,7 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
 }
 
 // ============================================================================
-// Test 13: H11 Board Kernel — Moderator DROP-DIBS, Stale EXTEND-DIBS & Rollup Causal Check
+// Test 13: Moderator DROP-DIBS, Stale EXTEND-DIBS & Rollup Causal Check
 // ============================================================================
 
 #[test]
@@ -1890,7 +1890,7 @@ fn test_13_board_moderator_drop_dibs_stale_extend_rejection_and_rollup_kernel() 
 }
 
 // ============================================================================
-// Test 14: H11 Beads Kernel — Foreign Claim Hijacking Prevention & Legacy v4 `rev` Migration
+// Test 14: Foreign Claim Hijacking Prevention & Legacy v4 `rev` Migration
 // ============================================================================
 
 #[test]
@@ -2060,7 +2060,7 @@ fn test_14_beads_prevents_foreign_claim_hijacking_and_auto_migrates_rev() {
 }
 
 // ============================================================================
-// Test 15: H11 Beads Kernel — Verus DAG Cycle Check, Ready/Blocked Partition & Paging Bounds
+// Test 15: Verus DAG Cycle Check, Ready/Blocked Partition & Paging Bounds
 // ============================================================================
 
 #[test]
@@ -2238,11 +2238,11 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
 }
 
 // ============================================================================
-// Test 16: M23 — Ready Frontier Sorted by Verified `compute_effective_priorities()`
+// Test 16: Ready Frontier Sorted by Verified `compute_effective_priorities()`
 // ============================================================================
 
 #[test]
-fn m23_ready_frontier_orders_by_verified_effective_priority() {
+fn ready_frontier_orders_by_verified_effective_priority() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
 
@@ -2338,11 +2338,11 @@ fn m23_ready_frontier_orders_by_verified_effective_priority() {
 }
 
 // ============================================================================
-// Test 17: M24 — Caller-Visible Optimistic CAS (`expected_rev`)
+// Test 17: Caller-Visible Optimistic CAS (`expected_rev`)
 // ============================================================================
 
 #[tokio::test]
-async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
+async fn optimistic_cas_rejects_stale_caller_expected_rev() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
 
