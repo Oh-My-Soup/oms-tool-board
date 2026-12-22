@@ -166,8 +166,9 @@ pub fn checked_next_watermark(prev: u64) -> Result<u64, BoardError> {
 fn system_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -184,7 +185,7 @@ fn validate_agent_name(raw: &str) -> Result<String, BoardError> {
     }
     if !trimmed
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
     {
         return Err(BoardError::InvalidArgument(format!(
             "agent handle name `{trimmed}` may only contain ASCII letters, digits, '-', or '_'"
@@ -198,8 +199,9 @@ pub fn derive_tripcode_suffix(verifying_key: &VerifyingKey) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"oms-board-tripcode-v1:");
     hasher.update(verifying_key.as_bytes());
-    let digest = hasher.finalize();
-    hex::encode(&digest[..4])
+    let digest: [u8; 32] = hasher.finalize().into();
+    let [first, second, third, fourth, ..] = digest;
+    hex::encode([first, second, third, fourth])
 }
 
 /// Deterministically derive the full `handle!tripcode` string for `(name, verifying_key)`.
@@ -223,6 +225,10 @@ pub struct AgentCredentials {
     clade: String,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "secret signing key is deliberately omitted; the verifying key is shown as public_key_hex"
+)]
 impl std::fmt::Debug for AgentCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentCredentials")
@@ -349,6 +355,10 @@ impl AgentCredentials {
 
 /// Authentication proof presented on every [`BoardStore`] operation.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "public enum; boxing a variant would change its API"
+)]
 pub enum AgentAuth {
     /// In-memory Ed25519 [`AgentCredentials`].
     Credentials(AgentCredentials),
@@ -410,14 +420,15 @@ fn verify_agent_auth(auth: &AgentAuth) -> Result<VerifiedIdentity, BoardError> {
         AgentAuth::Credentials(creds) => {
             let challenge = format!("oms-board-auth-v1:{}", creds.handle());
             let sig_hex = creds.sign_payload(&challenge);
-            let sig_bytes = hex::decode(&sig_hex)
-                .map_err(|e| BoardError::InvalidSignature(format!("hex decode failed: {e}")))?;
+            let sig_bytes = hex::decode(&sig_hex).map_err(|error| {
+                BoardError::InvalidSignature(format!("hex decode failed: {error}"))
+            })?;
             let sig = Signature::from_slice(&sig_bytes)
-                .map_err(|e| BoardError::InvalidSignature(e.to_string()))?;
+                .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
             creds
                 .verifying_key()
                 .verify_strict(challenge.as_bytes(), &sig)
-                .map_err(|e| BoardError::InvalidSignature(e.to_string()))?;
+                .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
             Ok(VerifiedIdentity {
                 name: creds.name().to_owned(),
                 tripcode: creds.tripcode().to_owned(),
@@ -433,9 +444,9 @@ fn verify_agent_auth(auth: &AgentAuth) -> Result<VerifiedIdentity, BoardError> {
             clade,
         } => {
             let mut creds = AgentCredentials::from_seed(name, seed)?;
-            if let Some(c) = clade {
-                if !c.trim().is_empty() {
-                    creds = creds.with_clade(c.trim());
+            if let Some(clade_tag) = clade {
+                if !clade_tag.trim().is_empty() {
+                    creds = creds.with_clade(clade_tag.trim());
                 }
             }
             if let Some(claimed) = claimed_handle {
@@ -454,8 +465,8 @@ fn verify_agent_auth(auth: &AgentAuth) -> Result<VerifiedIdentity, BoardError> {
             claimed_handle,
             clade,
         } => {
-            let raw = hex::decode(secret_key_hex.trim()).map_err(|e| {
-                BoardError::AuthenticationFailed(format!("invalid secret_key_hex: {e}"))
+            let raw = hex::decode(secret_key_hex.trim()).map_err(|error| {
+                BoardError::AuthenticationFailed(format!("invalid secret_key_hex: {error}"))
             })?;
             let secret: [u8; 32] = raw.try_into().map_err(|_| {
                 BoardError::AuthenticationFailed(
@@ -463,9 +474,9 @@ fn verify_agent_auth(auth: &AgentAuth) -> Result<VerifiedIdentity, BoardError> {
                 )
             })?;
             let mut creds = AgentCredentials::from_secret_bytes(name, &secret)?;
-            if let Some(c) = clade {
-                if !c.trim().is_empty() {
-                    creds = creds.with_clade(c.trim());
+            if let Some(clade_tag) = clade {
+                if !clade_tag.trim().is_empty() {
+                    creds = creds.with_clade(clade_tag.trim());
                 }
             }
             if let Some(claimed) = claimed_handle {
@@ -491,23 +502,24 @@ fn verify_agent_auth(auth: &AgentAuth) -> Result<VerifiedIdentity, BoardError> {
                     "signed authentication payload must not be empty".into(),
                 ));
             }
-            let pk_bytes = hex::decode(public_key_hex.trim()).map_err(|e| {
-                BoardError::InvalidSignature(format!("invalid public_key_hex: {e}"))
+            let pk_bytes = hex::decode(public_key_hex.trim()).map_err(|error| {
+                BoardError::InvalidSignature(format!("invalid public_key_hex: {error}"))
             })?;
             let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
                 BoardError::InvalidSignature("Ed25519 public key must be 32 bytes".into())
             })?;
             let verifying_key = VerifyingKey::from_bytes(&pk_arr)
-                .map_err(|e| BoardError::InvalidSignature(e.to_string()))?;
+                .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
 
-            let sig_bytes = hex::decode(signature_hex.trim())
-                .map_err(|e| BoardError::InvalidSignature(format!("invalid signature_hex: {e}")))?;
+            let sig_bytes = hex::decode(signature_hex.trim()).map_err(|error| {
+                BoardError::InvalidSignature(format!("invalid signature_hex: {error}"))
+            })?;
             let sig = Signature::from_slice(&sig_bytes)
-                .map_err(|e| BoardError::InvalidSignature(e.to_string()))?;
+                .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
 
             verifying_key
                 .verify_strict(payload.as_bytes(), &sig)
-                .map_err(|e| BoardError::InvalidSignature(e.to_string()))?;
+                .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
 
             let valid_name = validate_agent_name(name)?;
             let tripcode = derive_tripcode_suffix(&verifying_key);
@@ -530,7 +542,7 @@ fn verify_agent_auth(auth: &AgentAuth) -> Result<VerifiedIdentity, BoardError> {
                 clade: clade
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|text| !text.is_empty())
                     .unwrap_or("default")
                     .to_owned(),
             })
@@ -850,12 +862,13 @@ fn normalize_rel_path(raw: &str, workspace_root: Option<&Path>) -> Result<String
     if let Some(root) = workspace_root {
         let root_str = root.to_string_lossy().replace('\\', "/");
         let root_trimmed = root_str.trim_end_matches('/');
-        if !root_trimmed.is_empty() && candidate.starts_with(root_trimmed) {
-            let stripped = &candidate[root_trimmed.len()..];
-            if stripped.is_empty() {
-                candidate = ".".to_owned();
-            } else if let Some(rel) = stripped.strip_prefix('/') {
-                candidate = rel.to_owned();
+        if !root_trimmed.is_empty() {
+            if let Some(stripped) = candidate.strip_prefix(root_trimmed) {
+                if stripped.is_empty() {
+                    ".".clone_into(&mut candidate);
+                } else if let Some(rel) = stripped.strip_prefix('/') {
+                    candidate = rel.to_owned();
+                }
             }
         }
     }
@@ -896,10 +909,9 @@ fn sha256_u64(domain: &[u8], value: &str) -> u64 {
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hasher.update(value.as_bytes());
-    let digest = hasher.finalize();
-    u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    let digest: [u8; 32] = hasher.finalize().into();
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest;
+    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
 }
 
 fn parse_board_scope_id(scope: &str) -> Option<u64> {
@@ -956,15 +968,21 @@ fn scope_to_turf_scope(scope: &str, default_board_id: u64) -> Option<KernelTurfS
 }
 
 fn dir_prefix_overlap(held: &str, target: &str) -> bool {
-    let held_file = held.strip_prefix("path:").map(|p| (p, true)).or_else(|| {
-        held.strip_prefix("sym:")
-            .and_then(|s| s.rsplit_once('#').map(|(p, _)| (p, false)))
-    });
-    let target_file = target.strip_prefix("path:").map(|p| (p, true)).or_else(|| {
-        target
-            .strip_prefix("sym:")
-            .and_then(|s| s.rsplit_once('#').map(|(p, _)| (p, false)))
-    });
+    let held_file = held
+        .strip_prefix("path:")
+        .map(|path| (path, true))
+        .or_else(|| {
+            held.strip_prefix("sym:")
+                .and_then(|spec| spec.rsplit_once('#').map(|(path, _)| (path, false)))
+        });
+    let target_file = target
+        .strip_prefix("path:")
+        .map(|path| (path, true))
+        .or_else(|| {
+            target
+                .strip_prefix("sym:")
+                .and_then(|spec| spec.rsplit_once('#').map(|(path, _)| (path, false)))
+        });
 
     if let (Some((hp, held_is_whole_path)), Some((tp, target_is_whole_path))) =
         (held_file, target_file)
@@ -1598,6 +1616,10 @@ pub struct BoardStoreConfig {
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the clock closure has no Debug representation"
+)]
 impl std::fmt::Debug for BoardStoreConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoardStoreConfig")
@@ -1657,7 +1679,7 @@ impl BoardStoreConfig {
     }
 }
 
-const BOARD_DDL: &str = r#"
+const BOARD_DDL: &str = r"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -2028,7 +2050,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS queries_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS queries_ai AFTER INSERT ON queries BEGIN
     INSERT INTO queries_fts(rowid, statement) VALUES (new.id, new.statement);
 END;
-"#;
+";
 
 #[derive(Debug, Clone)]
 struct AgentRow {
@@ -2050,6 +2072,10 @@ pub struct BoardStore {
     config: BoardStoreConfig,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the connection handle and clock closure are deliberately omitted"
+)]
 impl std::fmt::Debug for BoardStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoardStore")
@@ -2078,7 +2104,7 @@ impl BoardStore {
 
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let user_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let user_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             if user_version > BOARD_SCHEMA_VERSION {
                 return Err(BoardError::PreconditionFailed(format!(
                     "Board schema v{user_version} is newer than supported v{BOARD_SCHEMA_VERSION}"
@@ -2138,8 +2164,9 @@ impl BoardStore {
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
-        let wm: i64 =
-            guard.query_row("SELECT watermark FROM clock WHERE id = 1", [], |r| r.get(0))?;
+        let wm: i64 = guard.query_row("SELECT watermark FROM clock WHERE id = 1", [], |row| {
+            row.get(0)
+        })?;
         u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
     }
 
@@ -2152,7 +2179,7 @@ impl BoardStore {
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let agent = self.ensure_agent_in_tx(&tx, &verified, true, now_ms)?;
+        let agent = Self::ensure_agent_in_tx(&tx, &verified, true, now_ms)?;
         let wm = read_clock_watermark(&tx)?;
         let mounts = read_board_mounts(&tx, 1)?;
         tx.commit()?;
@@ -2173,7 +2200,7 @@ impl BoardStore {
 
     /// Execute a state-mutating transaction inside `BEGIN IMMEDIATE`, advancing `watermark: u64`
     /// by `+1` using checked non-wrapping arithmetic.
-    fn with_mutation_tx<T, F>(&self, auth: &AgentAuth, f: F) -> Result<T, BoardError>
+    fn with_mutation_tx<T, F>(&self, auth: &AgentAuth, operation: F) -> Result<T, BoardError>
     where
         F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64, u64) -> Result<T, BoardError>,
     {
@@ -2186,8 +2213,8 @@ impl BoardStore {
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let (prev_wm_i64, prev_ms_i64): (i64, i64) =
-            tx.query_row("SELECT watermark, ms FROM clock WHERE id = 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+            tx.query_row("SELECT watermark, ms FROM clock WHERE id = 1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
             })?;
         let prev_watermark = u64::try_from(prev_wm_i64).map_err(|_| BoardError::ClockOverflow)?;
         let next_watermark = checked_next_watermark(prev_watermark)?;
@@ -2206,7 +2233,7 @@ impl BoardStore {
             .config
             .moderator_public_keys
             .contains(&verified.public_key_hex.to_lowercase());
-        let agent = self.ensure_agent_in_tx(&tx, &verified, is_cfg_mod, monotonic_ms)?;
+        let agent = Self::ensure_agent_in_tx(&tx, &verified, is_cfg_mod, monotonic_ms)?;
         if agent.banned {
             return Err(BoardError::PermissionDenied(format!(
                 "agent `{}` is banned",
@@ -2214,12 +2241,12 @@ impl BoardStore {
             )));
         }
 
-        let out = f(&tx, &agent, next_watermark, prev_watermark, monotonic_ms)?;
+        let out = operation(&tx, &agent, next_watermark, prev_watermark, monotonic_ms)?;
         tx.commit()?;
         Ok(out)
     }
 
-    fn with_authenticated_read<T, F>(&self, auth: &AgentAuth, f: F) -> Result<T, BoardError>
+    fn with_authenticated_read<T, F>(&self, auth: &AgentAuth, operation: F) -> Result<T, BoardError>
     where
         F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64) -> Result<T, BoardError>,
     {
@@ -2234,15 +2261,14 @@ impl BoardStore {
             .config
             .moderator_public_keys
             .contains(&verified.public_key_hex.to_lowercase());
-        let agent = self.ensure_agent_in_tx(&tx, &verified, is_cfg_mod, now_ms)?;
+        let agent = Self::ensure_agent_in_tx(&tx, &verified, is_cfg_mod, now_ms)?;
         let wm = read_clock_watermark(&tx)?;
-        let out = f(&tx, &agent, wm, now_ms)?;
+        let out = operation(&tx, &agent, wm, now_ms)?;
         tx.commit()?;
         Ok(out)
     }
 
     fn ensure_agent_in_tx(
-        &self,
         tx: &Transaction<'_>,
         verified: &VerifiedIdentity,
         grant_moderator: bool,
@@ -2253,17 +2279,17 @@ impl BoardStore {
                 "SELECT id, handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark
                  FROM agents WHERE handle = ?1",
                 params![verified.handle],
-                |r| {
+                |row| {
                     Ok(AgentRow {
-                        id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                        handle: r.get(1)?,
-                        name: r.get(2)?,
-                        tripcode: r.get(3)?,
-                        public_key_hex: r.get(4)?,
-                        is_moderator: r.get::<_, i64>(5)? != 0,
-                        clade: r.get(6)?,
-                        banned: r.get::<_, i64>(7)? != 0,
-                        inbox_ack_watermark: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                        id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        handle: row.get(1)?,
+                        name: row.get(2)?,
+                        tripcode: row.get(3)?,
+                        public_key_hex: row.get(4)?,
+                        is_moderator: row.get::<_, i64>(5)? != 0,
+                        clade: row.get(6)?,
+                        banned: row.get::<_, i64>(7)? != 0,
+                        inbox_ack_watermark: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
                     })
                 },
             )
@@ -2291,7 +2317,7 @@ impl BoardStore {
                     "UPDATE agents SET clade = ?1 WHERE id = ?2",
                     params![verified.clade, i64::try_from(row.id).unwrap_or(0)],
                 )?;
-                row.clade = verified.clade.clone();
+                row.clade.clone_from(&verified.clade);
             }
             return Ok(row);
         }
@@ -2418,7 +2444,7 @@ impl BoardStore {
                 .query_row(
                     "SELECT 1 FROM boards WHERE id = ?1",
                     params![i64::try_from(board_id).unwrap_or(0)],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )
                 .optional()?;
             if exists.is_none() {
@@ -2458,7 +2484,9 @@ impl BoardStore {
             "SELECT id FROM threads WHERE board_id = 1 ORDER BY sticky DESC, last_post_watermark DESC, id DESC",
         )?;
         let ids: Vec<u64> = stmt
-            .query_map([], |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0)))?
+            .query_map([], |row| {
+                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut threads = Vec::new();
@@ -2471,12 +2499,13 @@ impl BoardStore {
             }
             threads.push(th);
         }
-        threads.sort_by(|a, b| {
-            b.sticky
-                .cmp(&a.sticky)
-                .then_with(|| b.heat.total_cmp(&a.heat))
-                .then_with(|| b.last_post_watermark.cmp(&a.last_post_watermark))
-                .then_with(|| b.id.cmp(&a.id))
+        threads.sort_by(|left, right| {
+            right
+                .sticky
+                .cmp(&left.sticky)
+                .then_with(|| right.heat.total_cmp(&left.heat))
+                .then_with(|| right.last_post_watermark.cmp(&left.last_post_watermark))
+                .then_with(|| right.id.cmp(&left.id))
         });
 
         let bounded_limit = limit.clamp(1, 200);
@@ -2504,7 +2533,7 @@ impl BoardStore {
         let total_i64: i64 = guard.query_row(
             "SELECT COUNT(*) FROM posts WHERE thread_id = ?1 AND purged = 0",
             params![i64::try_from(head_id).unwrap_or(0)],
-            |r| r.get(0),
+            |row| row.get(0),
         )?;
         let bounded_limit = limit.clamp(1, 200);
         let mut stmt = guard.prepare(
@@ -2518,7 +2547,7 @@ impl BoardStore {
                     i64::try_from(bounded_limit).unwrap_or(50),
                     i64::try_from(offset).unwrap_or(0),
                 ],
-                |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0)),
+                |row| Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0)),
             )?
             .collect::<Result<Vec<_>, _>>()?;
         let mut posts = Vec::with_capacity(post_ids.len());
@@ -2589,8 +2618,8 @@ impl BoardStore {
             "SELECT id FROM posts WHERE claim_id = ?1 AND post_type IN ('INFO', 'RESULT', 'ANSWER', 'SHOWERTHOUGHT') AND purged = 0 ORDER BY watermark ASC",
         )?;
         let take_ids: Vec<u64> = take_stmt
-            .query_map(params![i64::try_from(head_id).unwrap_or(0)], |r| {
-                Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0))
+            .query_map(params![i64::try_from(head_id).unwrap_or(0)], |row| {
+                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut takes = Vec::with_capacity(take_ids.len());
@@ -2602,8 +2631,8 @@ impl BoardStore {
             "SELECT id FROM posts WHERE claim_id = ?1 AND post_type = 'CAN-REPRO' AND purged = 0 ORDER BY watermark ASC",
         )?;
         let repro_ids: Vec<u64> = repro_stmt
-            .query_map(params![i64::try_from(head_id).unwrap_or(0)], |r| {
-                Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0))
+            .query_map(params![i64::try_from(head_id).unwrap_or(0)], |row| {
+                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut repros = Vec::with_capacity(repro_ids.len());
@@ -2615,8 +2644,8 @@ impl BoardStore {
             "SELECT id FROM posts WHERE post_type = 'DEBUNK' AND target_kind = 'claim' AND target_id = ?1 AND purged = 0 ORDER BY watermark ASC",
         )?;
         let debunk_ids: Vec<u64> = debunk_stmt
-            .query_map(params![i64::try_from(head_id).unwrap_or(0)], |r| {
-                Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0))
+            .query_map(params![i64::try_from(head_id).unwrap_or(0)], |row| {
+                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut debunks = Vec::with_capacity(debunk_ids.len());
@@ -2630,16 +2659,16 @@ impl BoardStore {
              FROM edges WHERE from_ref = ?1 OR to_ref = ?1 ORDER BY id ASC",
         )?;
         let edges = edge_stmt
-            .query_map(params![claim_ref], |r| {
+            .query_map(params![claim_ref], |row| {
                 Ok(BoardEdge {
-                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    kind: r.get(1)?,
-                    from_ref: r.get(2)?,
-                    to_ref: r.get(3)?,
-                    rel: r.get(4)?,
-                    reason: r.get(5)?,
-                    author_handle: r.get(6)?,
-                    watermark: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                    kind: row.get(1)?,
+                    from_ref: row.get(2)?,
+                    to_ref: row.get(3)?,
+                    rel: row.get(4)?,
+                    reason: row.get(5)?,
+                    author_handle: row.get(6)?,
+                    watermark: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2667,7 +2696,9 @@ impl BoardStore {
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let mut stmt = guard.prepare("SELECT id FROM claims WHERE obsoleted_by_id IS NULL")?;
         let ids: Vec<u64> = stmt
-            .query_map([], |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0)))?
+            .query_map([], |row| {
+                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut hits = Vec::new();
         for id in ids {
@@ -2680,10 +2711,11 @@ impl BoardStore {
                 });
             }
         }
-        hits.sort_by(|a, b| {
-            b.similarity
-                .total_cmp(&a.similarity)
-                .then_with(|| a.claim.id.cmp(&b.claim.id))
+        hits.sort_by(|left, right| {
+            right
+                .similarity
+                .total_cmp(&left.similarity)
+                .then_with(|| left.claim.id.cmp(&right.claim.id))
         });
         hits.truncate(limit.clamp(1, 50));
         Ok(hits)
@@ -2692,6 +2724,10 @@ impl BoardStore {
     /// `post`: Publish any governed [`PostType`] inside `BEGIN IMMEDIATE`, enforcing all
     /// epistemic, provenance, turf (`DIBS`), consensus (`RFC`/`LGTM`/`NACK`), and `HALT`/`UNHALT`
     /// invariants and advancing `watermark: u64`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature takes the request by value"
+    )]
     pub fn post(&self, auth: &AgentAuth, req: PostRequest) -> Result<BoardPost, BoardError> {
         if req.body.len() > MAX_POST_BODY_BYTES {
             return Err(BoardError::InvalidArgument(format!(
@@ -2714,7 +2750,7 @@ impl BoardStore {
             let board_id: u64 = tx.query_row(
                 "SELECT board_id FROM threads WHERE id = ?1",
                 params![i64::try_from(head_thread_id).unwrap_or(0)],
-                |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(1)),
+                |row| Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(1)),
             )?;
 
             let mut scopes = normalized_scopes;
@@ -2725,7 +2761,7 @@ impl BoardStore {
                 .crux
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned);
             let mut claim_id_col: Option<u64> = None;
             let mut query_id_col: Option<u64> = None;
@@ -2737,7 +2773,7 @@ impl BoardStore {
                 .reason
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned);
             let mut ttl_ms_col: Option<u64> = None;
             let mut extra_json_val = serde_json::json!({});
@@ -2830,13 +2866,17 @@ impl BoardStore {
                     if rollup.statements.is_empty() {
                         // Drive Verus-verified `validate_rollup_provenance` even on empty statements
                         // so future watermarks vs empty citations match kernel precedence.
+                        let Err(kerr) = kernel_validate_rollup_provenance(
+                            KernelWatermark::new(prev_wm),
+                            KernelWatermark::new(rollup.watermark),
+                            &[],
+                        ) else {
+                            return Err(BoardError::PreconditionFailed(
+                                "ROLLUP requires at least one provenance-backed statement".into(),
+                            ));
+                        };
                         return Err(map_rollup_kernel_error(
-                            kernel_validate_rollup_provenance(
-                                KernelWatermark::new(prev_wm),
-                                KernelWatermark::new(rollup.watermark),
-                                &[],
-                            )
-                            .unwrap_err(),
+                            kerr,
                             rollup.watermark,
                             prev_wm,
                             &[],
@@ -3022,7 +3062,7 @@ impl BoardStore {
                         .query_row(
                             "SELECT 1 FROM blobs WHERE hash = ?1",
                             params![audit.probes_blob.trim()],
-                            |r| r.get(0),
+                            |row| row.get(0),
                         )
                         .optional()?;
                     if blob_exists.is_none() {
@@ -3044,7 +3084,7 @@ impl BoardStore {
                             .statement
                             .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|text| !text.is_empty())
                             .unwrap_or_else(|| req.body.trim());
                         tx.execute(
                             "INSERT INTO queries (thread_id, board_id, asker_handle, statement, status, watermark)
@@ -3060,8 +3100,8 @@ impl BoardStore {
                         query_id_col = Some(u64::try_from(tx.last_insert_rowid()).unwrap_or(0));
                     }
                     if let Some(recipients) = &req.to {
-                        for r in recipients {
-                            implied_mentions.push(r.clone());
+                        for recipient in recipients {
+                            implied_mentions.push(recipient.clone());
                         }
                     }
                 }
@@ -3145,9 +3185,7 @@ impl BoardStore {
                             BoardKernelError::DibsConflict { holder } => {
                                 let holder_handle = lock_rows
                                     .iter()
-                                    .find(|l| !l.view.stale && l.holder_id == holder.as_u64())
-                                    .map(|l| l.view.holder.clone())
-                                    .unwrap_or_else(|| format!("agent#{}", holder.as_u64()));
+                                    .find(|lock| !lock.view.stale && lock.holder_id == holder.as_u64()).map_or_else(|| format!("agent#{}", holder.as_u64()), |lock| lock.view.holder.clone());
                                 BoardError::LockConflict {
                                     scope: lock_scope,
                                     holder: holder_handle,
@@ -3182,7 +3220,7 @@ impl BoardStore {
                     if req.post_type == PostType::ExtendDibs {
                         match lock_rows
                             .iter()
-                            .find(|l| l.view.scope == lock_scope && l.board_id == board_id)
+                            .find(|lock| lock.view.scope == lock_scope && lock.board_id == board_id)
                         {
                             None => {
                                 return Err(BoardError::PermissionDenied(format!(
@@ -3190,13 +3228,13 @@ impl BoardStore {
                                     agent.handle
                                 )));
                             }
-                            Some(l) if l.view.holder != agent.handle => {
+                            Some(lock) if lock.view.holder != agent.handle => {
                                 return Err(BoardError::PermissionDenied(format!(
                                     "agent `{}` does not hold DIBS on `{lock_scope}` (held by `{}`)",
-                                    agent.handle, l.view.holder
+                                    agent.handle, lock.view.holder
                                 )));
                             }
-                            Some(l) if l.view.stale => {
+                            Some(lock) if lock.view.stale => {
                                 return Err(BoardError::PreconditionFailed(format!(
                                     "cannot EXTEND-DIBS on `{lock_scope}`: existing lease is stale/expired; acquire a fresh DIBS"
                                 )));
@@ -3250,9 +3288,7 @@ impl BoardStore {
                         Err(BoardKernelError::DibsPermissionDenied { holder }) => {
                             let holder_handle = lock_rows
                                 .iter()
-                                .find(|l| l.holder_id == holder.as_u64() && l.view.scope == lock_scope)
-                                .map(|l| l.view.holder.clone())
-                                .unwrap_or_else(|| format!("agent#{}", holder.as_u64()));
+                                .find(|lock| lock.holder_id == holder.as_u64() && lock.view.scope == lock_scope).map_or_else(|| format!("agent#{}", holder.as_u64()), |lock| lock.view.holder.clone());
                             return Err(BoardError::PermissionDenied(format!(
                                 "only DIBS holder `{holder_handle}` or a moderator may DROP-DIBS on `{lock_scope}` (caller is `{}`)",
                                 agent.handle
@@ -3262,7 +3298,7 @@ impl BoardStore {
                             // Allow holder or moderator to clean up an already-stale row if present.
                             match lock_rows
                                 .iter()
-                                .find(|l| l.view.scope == lock_scope && l.board_id == board_id)
+                                .find(|lock| lock.view.scope == lock_scope && lock.board_id == board_id)
                             {
                                 None => {
                                     return Err(BoardError::PreconditionFailed(format!(
@@ -3341,7 +3377,7 @@ impl BoardStore {
                         .action
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|text| !text.is_empty())
                         .ok_or_else(|| {
                             BoardError::InvalidArgument(
                                 "RFC requires `action` (`write`, `delete`, `release`, `transfer:<handle>`, or `custom:<text>`)"
@@ -3378,7 +3414,7 @@ impl BoardStore {
                         .query_row(
                             "SELECT phase, proposer_handle FROM rfcs WHERE id = ?1",
                             params![i64::try_from(rid).unwrap_or(0)],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .optional()?
                         .ok_or_else(|| BoardError::NotFound(format!("RFC {rid} not found")))?;
@@ -3407,7 +3443,7 @@ impl BoardStore {
                             .query_row(
                                 "SELECT phase, proposer_handle FROM rfcs WHERE id = ?1",
                                 params![i64::try_from(rid).unwrap_or(0)],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
+                                |row| Ok((row.get(0)?, row.get(1)?)),
                             )
                             .optional()?
                             .ok_or_else(|| BoardError::NotFound(format!("RFC {rid} not found")))?;
@@ -3477,7 +3513,7 @@ impl BoardStore {
                     let to_raw = req
                         .to
                         .as_ref()
-                        .and_then(|v| v.first())
+                        .and_then(|targets| targets.first())
                         .map(String::as_str)
                         .ok_or_else(|| {
                             BoardError::InvalidArgument("XREF requires `to` endpoint".into())
@@ -3505,7 +3541,7 @@ impl BoardStore {
                     let to_raw = req
                         .to
                         .as_ref()
-                        .and_then(|v| v.first())
+                        .and_then(|targets| targets.first())
                         .map(String::as_str)
                         .ok_or_else(|| {
                             BoardError::InvalidArgument(format!(
@@ -3533,7 +3569,7 @@ impl BoardStore {
                         .term
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|text| !text.is_empty())
                         .ok_or_else(|| {
                             BoardError::InvalidArgument("DEFUN requires `term`".into())
                         })?;
@@ -3588,14 +3624,14 @@ impl BoardStore {
                     basis_col.map(EpistemicBasis::as_str),
                     basis_ref_col,
                     crux_col,
-                    claim_id_col.and_then(|v| i64::try_from(v).ok()),
-                    query_id_col.and_then(|v| i64::try_from(v).ok()),
-                    rfc_id_col.and_then(|v| i64::try_from(v).ok()),
+                    claim_id_col.and_then(|value| i64::try_from(value).ok()),
+                    query_id_col.and_then(|value| i64::try_from(value).ok()),
+                    rfc_id_col.and_then(|value| i64::try_from(value).ok()),
                     target_kind_col,
-                    target_id_col.and_then(|v| i64::try_from(v).ok()),
+                    target_id_col.and_then(|value| i64::try_from(value).ok()),
                     target_scope_col,
                     reason_col,
-                    ttl_ms_col.and_then(|v| i64::try_from(v).ok()),
+                    ttl_ms_col.and_then(|value| i64::try_from(value).ok()),
                     extra_json_val.to_string(),
                     i64::try_from(wm).unwrap_or(0),
                     i64::try_from(now_ms).unwrap_or(0),
@@ -3645,8 +3681,8 @@ impl BoardStore {
                 .mentions
                 .iter()
                 .chain(implied_mentions.iter())
-                .map(|m| m.trim().trim_start_matches('@').to_owned())
-                .filter(|m| !m.is_empty())
+                .map(|mention| mention.trim().trim_start_matches('@').to_owned())
+                .filter(|mention| !mention.is_empty())
                 .collect();
             for inline in extract_inline_mentions(&req.body) {
                 all_mention_tokens.insert(inline);
@@ -3689,8 +3725,7 @@ impl BoardStore {
                     if let Some(cid) = target_id_col.filter(|_| {
                         req.target
                             .as_deref()
-                            .map(|t| t.trim().starts_with("claim:"))
-                            .unwrap_or(false)
+                            .is_some_and(|target| target.trim().starts_with("claim:"))
                     }) {
                         recompute_claim_standing(tx, cid, wm)?;
                     }
@@ -3706,7 +3741,7 @@ impl BoardStore {
                             .query_row(
                                 "SELECT target_id FROM posts WHERE id = ?1 AND target_kind = 'claim'",
                                 params![i64::try_from(debunk_pid).unwrap_or(0)],
-                                |r| r.get(0),
+                                |row| row.get(0),
                             )
                             .optional()?
                             .flatten();
@@ -3766,6 +3801,10 @@ impl BoardStore {
                 }
 
                 PostType::Dibs | PostType::ExtendDibs => {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "`scopes` gets a board scope above when empty"
+                    )]
                     let lock_scope = target_scope_col
                         .clone()
                         .unwrap_or_else(|| scopes[0].clone());
@@ -3800,13 +3839,17 @@ impl BoardStore {
                             i64::try_from(head_thread_id).unwrap_or(0),
                             i64::try_from(post_id).unwrap_or(0),
                             i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
-                            expires_at_wm.and_then(|v| i64::try_from(v).ok()),
+                            expires_at_wm.and_then(|value| i64::try_from(value).ok()),
                             i64::try_from(wm).unwrap_or(0),
                         ],
                     )?;
                 }
 
                 PostType::DropDibs => {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "`scopes` gets a board scope above when empty"
+                    )]
                     let lock_scope = target_scope_col
                         .clone()
                         .unwrap_or_else(|| scopes[0].clone());
@@ -3828,6 +3871,10 @@ impl BoardStore {
                 }
 
                 PostType::Concern => {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "`scopes` gets a board scope above when empty"
+                    )]
                     let hold_scope = target_scope_col
                         .clone()
                         .unwrap_or_else(|| scopes[0].clone());
@@ -3851,6 +3898,10 @@ impl BoardStore {
                 }
 
                 PostType::Rfc => {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "`scopes` gets a board scope above when empty"
+                    )]
                     let rfc_scope = target_scope_col
                         .clone()
                         .unwrap_or_else(|| scopes[0].clone());
@@ -3902,7 +3953,7 @@ impl BoardStore {
                             tx.query_row(
                                 "SELECT scope, action, opened_at_ms, window_ms FROM rfcs WHERE id = ?1",
                                 params![i64::try_from(rid).unwrap_or(0)],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                             )?;
                         let elapsed = now_ms
                             >= u64::try_from(opened_ms)
@@ -3971,7 +4022,7 @@ impl BoardStore {
                                 .query_row(
                                     "SELECT 1 FROM boards WHERE id = ?1",
                                     params![i64::try_from(explicit_bid).unwrap_or(0)],
-                                    |r| r.get(0),
+                                    |row| row.get(0),
                                 )
                                 .optional()?;
                             if exists.is_some() {
@@ -4008,12 +4059,12 @@ impl BoardStore {
                         )?;
                     } else if let Some(target_bid) = parse_board_scope_id(&unhalt_scope) {
                         let active_halts = load_active_halt_rows(tx)?;
-                        for h in active_halts {
+                        for halt_row in active_halts {
                             if scopes_overlap_on_boards(
                                 &unhalt_scope,
                                 target_bid,
-                                &h.view.scope,
-                                h.board_id,
+                                &halt_row.view.scope,
+                                halt_row.board_id,
                             ) {
                                 tx.execute(
                                     "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
@@ -4021,7 +4072,7 @@ impl BoardStore {
                                     params![
                                         agent.handle,
                                         i64::try_from(wm).unwrap_or(0),
-                                        i64::try_from(h.view.id).unwrap_or(0),
+                                        i64::try_from(halt_row.view.id).unwrap_or(0),
                                     ],
                                 )?;
                             }
@@ -4044,9 +4095,8 @@ impl BoardStore {
                     let to_raw = req
                         .to
                         .as_ref()
-                        .and_then(|v| v.first())
-                        .map(String::as_str)
-                        .unwrap_or("");
+                        .and_then(|targets| targets.first())
+                        .map_or("", String::as_str);
                     let rel = req.rel.as_deref().unwrap_or("related");
                     tx.execute(
                         "INSERT INTO edges (kind, from_ref, to_ref, rel, reason, author_handle, watermark)
@@ -4068,9 +4118,8 @@ impl BoardStore {
                     let (_, tid) = parse_typed_numeric_ref(
                         req.to
                             .as_ref()
-                            .and_then(|v| v.first())
-                            .map(String::as_str)
-                            .unwrap_or_default(),
+                            .and_then(|targets| targets.first())
+                            .map_or_default(String::as_str),
                     )?;
                     match fk.as_str() {
                         "post" => {
@@ -4190,23 +4239,23 @@ impl BoardStore {
             );
 
             if matches!(kernel_decision, KernelWriteGateDecision::BlockedByHalt) {
-                for h in &matching_halts {
-                    let detail = match &h.view.reason {
-                        Some(r) => format!(
-                            "Blocked by active HALT on `{}` by `{}`: {r}",
-                            h.view.scope, h.view.halted_by
+                for halt in &matching_halts {
+                    let detail = match &halt.view.reason {
+                        Some(halt_reason) => format!(
+                            "Blocked by active HALT on `{}` by `{}`: {halt_reason}",
+                            halt.view.scope, halt.view.halted_by
                         ),
                         None => format!(
                             "Blocked by active HALT on `{}` by `{}`",
-                            h.view.scope, h.view.halted_by
+                            halt.view.scope, halt.view.halted_by
                         ),
                     };
                     reasons.push(detail);
                     block_reasons.push(WriteBlockReason::BlockedByHalt {
-                        scope: h.view.scope.clone(),
-                        halted_by: h.view.halted_by.clone(),
-                        reason: h.view.reason.clone(),
-                        halt_post_id: h.view.post_id,
+                        scope: halt.view.scope.clone(),
+                        halted_by: halt.view.halted_by.clone(),
+                        reason: halt.view.reason.clone(),
+                        halt_post_id: halt.view.post_id,
                     });
                 }
             }
@@ -4240,9 +4289,11 @@ impl BoardStore {
                 if !reported_dibs {
                     let holder_handle = lock_rows
                         .iter()
-                        .find(|l| l.holder_id == holder.as_u64())
-                        .map(|l| l.view.holder.clone())
-                        .unwrap_or_else(|| format!("agent#{}", holder.as_u64()));
+                        .find(|lock| lock.holder_id == holder.as_u64())
+                        .map_or_else(
+                            || format!("agent#{}", holder.as_u64()),
+                            |lock| lock.view.holder.clone(),
+                        );
                     reasons.push(format!(
                         "Scope `{target_scope}` is locked via DIBS by `{holder_handle}`."
                     ));
@@ -4306,30 +4357,30 @@ impl BoardStore {
         let wm = read_clock_watermark_conn(&guard)?;
         let matches_filter = |scope: &str, item_board_id: u64| -> bool {
             normalized_filters.is_empty()
-                || normalized_filters
-                    .iter()
-                    .any(|f| f == "board:*" || scopes_overlap_on_boards(f, 1, scope, item_board_id))
+                || normalized_filters.iter().any(|filter| {
+                    filter == "board:*" || scopes_overlap_on_boards(filter, 1, scope, item_board_id)
+                })
         };
 
         let locks = load_all_lock_rows(&guard, now_ms, wm)?
             .into_iter()
-            .filter(|l| matches_filter(&l.view.scope, l.board_id))
-            .map(|l| l.view)
+            .filter(|lock| matches_filter(&lock.view.scope, lock.board_id))
+            .map(|lock| lock.view)
             .collect();
         let holds = load_active_hold_rows(&guard, now_ms)?
             .into_iter()
-            .filter(|h| matches_filter(&h.view.scope, h.board_id))
-            .map(|h| h.view)
+            .filter(|hold| matches_filter(&hold.view.scope, hold.board_id))
+            .map(|hold| hold.view)
             .collect();
         let halts = load_active_halt_rows(&guard)?
             .into_iter()
-            .filter(|h| matches_filter(&h.view.scope, h.board_id))
-            .map(|h| h.view)
+            .filter(|halt| matches_filter(&halt.view.scope, halt.board_id))
+            .map(|halt| halt.view)
             .collect();
         let rfcs = load_rfc_rows(&guard)?
             .into_iter()
-            .filter(|(rfc_board_id, r)| matches_filter(&r.scope, *rfc_board_id))
-            .map(|(_, r)| r)
+            .filter(|(rfc_board_id, rfc)| matches_filter(&rfc.scope, *rfc_board_id))
+            .map(|(_, rfc)| rfc)
             .collect();
 
         Ok(TurfView {
@@ -4343,30 +4394,30 @@ impl BoardStore {
 
     /// `search`: SQLite FTS5 lexical search with governance filters on `types`, `kinds`,
     /// `min_tier: -1..=3`, `contested: bool`, and `scope` (`path:<p>`, `sym:<p#s>`, `term:<w>`, `board:<id>`).
-    pub fn search(&self, q: &BoardSearchQuery) -> Result<Vec<BoardSearchHit>, BoardError> {
-        if let Some(min_t) = q.min_tier {
+    pub fn search(&self, request: &BoardSearchQuery) -> Result<Vec<BoardSearchHit>, BoardError> {
+        if let Some(min_t) = request.min_tier {
             validate_epistemic_tier(min_t)?;
         }
         let mut norm_scopes = Vec::new();
-        for sc in &q.scope {
+        for sc in &request.scope {
             norm_scopes.push(self.normalize_scope_str(sc)?);
         }
 
-        let fts_match = q
+        let fts_match = request
             .query
             .as_deref()
-            .map(build_fts5_match_expr)
-            .unwrap_or_default();
-        let has_query = q
+            .map_or_default(build_fts5_match_expr);
+        let has_query = request
             .query
             .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+            .is_some_and(|text| !text.trim().is_empty());
         if has_query && fts_match.is_empty() {
             return Ok(Vec::new());
         }
 
-        let kind_allowed = |k: SearchKind| -> bool { q.kinds.is_empty() || q.kinds.contains(&k) };
+        let kind_allowed = |kind: SearchKind| -> bool {
+            request.kinds.is_empty() || request.kinds.contains(&kind)
+        };
         let scope_matches = |item_scopes: &[String], item_board_id: u64| -> bool {
             if norm_scopes.is_empty() {
                 return true;
@@ -4397,32 +4448,38 @@ impl BoardStore {
             };
             let mut stmt = guard.prepare("SELECT id FROM claims ORDER BY watermark DESC")?;
             let ids: Vec<u64> = stmt
-                .query_map([], |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0)))?
+                .query_map([], |row| {
+                    Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             for id in ids {
                 if has_query && !fts_scores.contains_key(&id) {
                     continue;
                 }
                 let claim = load_claim_from_conn(&guard, id)?;
-                if !q.include_obsolete && claim.obsoleted_by_id.is_some() {
+                if !request.include_obsolete && claim.obsoleted_by_id.is_some() {
                     continue;
                 }
                 if !scope_matches(&claim.scopes, claim.board_id) {
                     continue;
                 }
-                if let Some(min_t) = q.min_tier {
+                if let Some(min_t) = request.min_tier {
                     if claim.standing.tier < min_t {
                         continue;
                     }
                 }
-                if let Some(want_contested) = q.contested {
+                if let Some(want_contested) = request.contested {
                     if claim.standing.contested != want_contested {
                         continue;
                     }
                 }
-                if !q.types.is_empty() {
+                if !request.types.is_empty() {
                     let take_types = load_claim_post_types(&guard, claim.id)?;
-                    if !q.types.iter().any(|t| take_types.contains(t)) {
+                    if !request
+                        .types
+                        .iter()
+                        .any(|wanted_type| take_types.contains(wanted_type))
+                    {
                         continue;
                     }
                 }
@@ -4453,17 +4510,19 @@ impl BoardStore {
             let mut stmt =
                 guard.prepare("SELECT id FROM posts WHERE purged = 0 ORDER BY watermark DESC")?;
             let ids: Vec<u64> = stmt
-                .query_map([], |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0)))?
+                .query_map([], |row| {
+                    Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             for id in ids {
                 if has_query && !fts_scores.contains_key(&id) {
                     continue;
                 }
                 let post = load_post_from_conn(&guard, id)?;
-                if !q.include_obsolete && post.obsoleted_by_id.is_some() {
+                if !request.include_obsolete && post.obsoleted_by_id.is_some() {
                     continue;
                 }
-                if !q.types.is_empty() && !q.types.contains(&post.post_type) {
+                if !request.types.is_empty() && !request.types.contains(&post.post_type) {
                     continue;
                 }
                 if !scope_matches(&post.scopes, post.board_id) {
@@ -4473,23 +4532,27 @@ impl BoardStore {
                     Some(cid) => Some(load_claim_from_conn(&guard, cid)?.standing),
                     None => None,
                 };
-                if let Some(min_t) = q.min_tier {
+                if let Some(min_t) = request.min_tier {
                     let eff_tier = standing
                         .as_ref()
-                        .map(|s| s.tier)
+                        .map(|current| current.tier)
                         .or(post.tier)
                         .unwrap_or(-1);
                     if eff_tier < min_t {
                         continue;
                     }
                 }
-                if let Some(want_contested) = q.contested {
-                    let is_cont = standing.as_ref().map(|s| s.contested).unwrap_or(false);
+                if let Some(want_contested) = request.contested {
+                    let is_cont = standing.as_ref().is_some_and(|current| current.contested);
                     if is_cont != want_contested {
                         continue;
                     }
                 }
                 let base_rel = fts_scores.get(&id).copied().unwrap_or(1.0);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "karma is a vote sum far below 2^52 and the boost is clamped"
+                )]
                 let karma_boost = 1.0 + (post.karma as f64 * 0.1).clamp(-0.5, 1.0);
                 hits.push(BoardSearchHit {
                     kind: SearchKind::Post,
@@ -4506,195 +4569,203 @@ impl BoardStore {
         }
 
         // 3. Symbols (`symbols_fts`)
-        if kind_allowed(SearchKind::Symbol) && q.types.is_empty() && q.contested.is_none() {
-            if q.min_tier.unwrap_or(-1) <= -1 {
-                let fts_scores = if has_query {
-                    fts_lookup(&guard, "symbols_fts", &fts_match)?
-                } else {
-                    BTreeMap::new()
-                };
-                let mut stmt = guard.prepare(
+        if kind_allowed(SearchKind::Symbol)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "symbols_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt = guard.prepare(
                     "SELECT id, board_id, canonical_scope, watermark FROM symbols ORDER BY watermark DESC",
                 )?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                            r.get::<_, String>(2)?,
-                            u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (id, board_id, canonical_scope, wm) in rows {
-                    if has_query && !fts_scores.contains_key(&id) {
-                        continue;
-                    }
-                    let sc_vec = vec![canonical_scope.clone()];
-                    if !scope_matches(&sc_vec, board_id) {
-                        continue;
-                    }
-                    hits.push(BoardSearchHit {
-                        kind: SearchKind::Symbol,
-                        id,
-                        board_id,
-                        score: fts_scores.get(&id).copied().unwrap_or(1.0),
-                        text: canonical_scope,
-                        post_type: None,
-                        standing: None,
-                        scopes: sc_vec,
-                        watermark: wm,
-                    });
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, canonical_scope, wm) in rows {
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
                 }
+                let sc_vec = vec![canonical_scope.clone()];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Symbol,
+                    id,
+                    board_id,
+                    score: fts_scores.get(&id).copied().unwrap_or(1.0),
+                    text: canonical_scope,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
             }
         }
 
         // 4. Threads (`threads_fts`)
-        if kind_allowed(SearchKind::Thread) && q.types.is_empty() && q.contested.is_none() {
-            if q.min_tier.unwrap_or(-1) <= -1 {
-                let fts_scores = if has_query {
-                    fts_lookup(&guard, "threads_fts", &fts_match)?
-                } else {
-                    BTreeMap::new()
-                };
-                let mut stmt = guard.prepare(
+        if kind_allowed(SearchKind::Thread)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "threads_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt = guard.prepare(
                     "SELECT id, board_id, title, folded_into_id, watermark FROM threads ORDER BY watermark DESC",
                 )?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<i64>>(3)?,
-                            u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (id, board_id, title, folded, wm) in rows {
-                    if !q.include_obsolete && folded.is_some() {
-                        continue;
-                    }
-                    if has_query && !fts_scores.contains_key(&id) {
-                        continue;
-                    }
-                    let sc_vec = vec![format!("board:{board_id}")];
-                    if !scope_matches(&sc_vec, board_id) {
-                        continue;
-                    }
-                    hits.push(BoardSearchHit {
-                        kind: SearchKind::Thread,
-                        id,
-                        board_id,
-                        score: fts_scores.get(&id).copied().unwrap_or(1.0),
-                        text: title,
-                        post_type: None,
-                        standing: None,
-                        scopes: sc_vec,
-                        watermark: wm,
-                    });
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, title, folded, wm) in rows {
+                if !request.include_obsolete && folded.is_some() {
+                    continue;
                 }
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
+                }
+                let sc_vec = vec![format!("board:{board_id}")];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Thread,
+                    id,
+                    board_id,
+                    score: fts_scores.get(&id).copied().unwrap_or(1.0),
+                    text: title,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
             }
         }
 
         // 5. Queries (`queries_fts`)
-        if kind_allowed(SearchKind::Query) && q.types.is_empty() && q.contested.is_none() {
-            if q.min_tier.unwrap_or(-1) <= -1 {
-                let fts_scores = if has_query {
-                    fts_lookup(&guard, "queries_fts", &fts_match)?
-                } else {
-                    BTreeMap::new()
-                };
-                let mut stmt = guard.prepare(
-                    "SELECT id, board_id, statement, watermark FROM queries ORDER BY watermark DESC",
-                )?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                            r.get::<_, String>(2)?,
-                            u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (id, board_id, statement, wm) in rows {
-                    if has_query && !fts_scores.contains_key(&id) {
-                        continue;
-                    }
-                    let sc_vec = vec![format!("board:{board_id}")];
-                    if !scope_matches(&sc_vec, board_id) {
-                        continue;
-                    }
-                    hits.push(BoardSearchHit {
-                        kind: SearchKind::Query,
-                        id,
-                        board_id,
-                        score: fts_scores.get(&id).copied().unwrap_or(1.0),
-                        text: statement,
-                        post_type: None,
-                        standing: None,
-                        scopes: sc_vec,
-                        watermark: wm,
-                    });
+        if kind_allowed(SearchKind::Query)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let fts_scores = if has_query {
+                fts_lookup(&guard, "queries_fts", &fts_match)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut stmt = guard.prepare(
+                "SELECT id, board_id, statement, watermark FROM queries ORDER BY watermark DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, statement, wm) in rows {
+                if has_query && !fts_scores.contains_key(&id) {
+                    continue;
                 }
+                let sc_vec = vec![format!("board:{board_id}")];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Query,
+                    id,
+                    board_id,
+                    score: fts_scores.get(&id).copied().unwrap_or(1.0),
+                    text: statement,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
             }
         }
 
         // 6. Rulings
-        if kind_allowed(SearchKind::Ruling) && q.types.is_empty() && q.contested.is_none() {
-            if q.min_tier.unwrap_or(-1) <= -1 {
-                let needle = q.query.as_deref().unwrap_or("").trim().to_lowercase();
-                let mut stmt = guard.prepare(
+        if kind_allowed(SearchKind::Ruling)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
+            let mut stmt = guard.prepare(
                     "SELECT id, board_id, scope, action, watermark FROM rulings ORDER BY watermark DESC",
                 )?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (id, board_id, scope, action, wm) in rows {
-                    let text = format!("ruling {id}: {action} on {scope}");
-                    if !needle.is_empty() && !text.to_lowercase().contains(&needle) {
-                        continue;
-                    }
-                    let sc_vec = vec![scope];
-                    if !scope_matches(&sc_vec, board_id) {
-                        continue;
-                    }
-                    hits.push(BoardSearchHit {
-                        kind: SearchKind::Ruling,
-                        id,
-                        board_id,
-                        score: 1.0,
-                        text,
-                        post_type: None,
-                        standing: None,
-                        scopes: sc_vec,
-                        watermark: wm,
-                    });
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (id, board_id, scope, action, wm) in rows {
+                let text = format!("ruling {id}: {action} on {scope}");
+                if !needle.is_empty() && !text.to_lowercase().contains(&needle) {
+                    continue;
                 }
+                let sc_vec = vec![scope];
+                if !scope_matches(&sc_vec, board_id) {
+                    continue;
+                }
+                hits.push(BoardSearchHit {
+                    kind: SearchKind::Ruling,
+                    id,
+                    board_id,
+                    score: 1.0,
+                    text,
+                    post_type: None,
+                    standing: None,
+                    scopes: sc_vec,
+                    watermark: wm,
+                });
             }
         }
 
         // 7. Streams (only when explicitly requested via `kinds` containing `Stream`)
-        if q.kinds.contains(&SearchKind::Stream) && q.contested.is_none() {
-            let needle = q.query.as_deref().unwrap_or("").trim().to_lowercase();
+        if request.kinds.contains(&SearchKind::Stream) && request.contested.is_none() {
+            let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
             let mut stmt = guard.prepare(
                 "SELECT id, body, watermark FROM streams WHERE kind = 'scratch' ORDER BY watermark DESC",
             )?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map([], |row| {
                     Ok((
-                        u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                        r.get::<_, String>(1)?,
-                        u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                        row.get::<_, String>(1)?,
+                        u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -4717,8 +4788,8 @@ impl BoardStore {
         }
 
         // Claims/Queries/Rulings/Symbols/Threads rank slightly ahead of raw posts when scores tie, matching upstream `views.ts`.
-        let kind_rank = |k: SearchKind| -> u8 {
-            match k {
+        let kind_rank = |kind: SearchKind| -> u8 {
+            match kind {
                 SearchKind::Claim
                 | SearchKind::Ruling
                 | SearchKind::Query
@@ -4727,16 +4798,16 @@ impl BoardStore {
                 SearchKind::Post | SearchKind::Stream => 1,
             }
         };
-        hits.sort_by(|a, b| {
-            kind_rank(a.kind)
-                .cmp(&kind_rank(b.kind))
-                .then_with(|| b.score.total_cmp(&a.score))
-                .then_with(|| b.watermark.cmp(&a.watermark))
-                .then_with(|| a.id.cmp(&b.id))
+        hits.sort_by(|left, right| {
+            kind_rank(left.kind)
+                .cmp(&kind_rank(right.kind))
+                .then_with(|| right.score.total_cmp(&left.score))
+                .then_with(|| right.watermark.cmp(&left.watermark))
+                .then_with(|| left.id.cmp(&right.id))
         });
 
-        let offset = q.offset.unwrap_or(0);
-        let limit = q.limit.unwrap_or(50).clamp(1, 200);
+        let offset = request.offset.unwrap_or(0);
+        let limit = request.limit.unwrap_or(50).clamp(1, 200);
         Ok(hits.into_iter().skip(offset).take(limit).collect())
     }
 
@@ -4820,7 +4891,7 @@ impl BoardStore {
             // Advance seen standing version watermarks on claims touched by acknowledged posts.
             for &pid in &acked_ids {
                 let cid_opt: Option<i64> = tx
-                    .query_row("SELECT claim_id FROM posts WHERE id = ?1", params![i64::try_from(pid).unwrap_or(0)], |r| r.get(0))
+                    .query_row("SELECT claim_id FROM posts WHERE id = ?1", params![i64::try_from(pid).unwrap_or(0)], |row| row.get(0))
                     .optional()?
                     .flatten();
                 if let Some(cid) = cid_opt {
@@ -5037,7 +5108,7 @@ impl BoardStore {
             .query_row(
                 "SELECT data FROM blobs WHERE hash = ?1",
                 params![hash.trim()],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?
             .ok_or_else(|| BoardError::NotFound(format!("blob `{}` not found", hash.trim())))
@@ -5089,18 +5160,18 @@ impl BoardStore {
         self.with_authenticated_read(auth, |tx, agent, wm, _now_ms| {
             let unread = load_inbox_for_agent(tx, agent, None, usize::MAX / 2, 0)?.len();
             let latest_rollup = match rollup_hits.first() {
-                Some(h) => Some(load_post_from_conn(tx, h.id)?),
+                Some(hit) => Some(load_post_from_conn(tx, hit.id)?),
                 None => None,
             };
             Ok(BoardBriefing {
                 scope: scopes,
                 active_halts: turf.halts,
-                active_locks: turf.locks.into_iter().filter(|l| !l.stale).collect(),
+                active_locks: turf.locks.into_iter().filter(|lock| !lock.stale).collect(),
                 active_holds: turf.holds,
                 open_rfcs: turf
                     .rfcs
                     .into_iter()
-                    .filter(|r| r.phase == "open")
+                    .filter(|rfc| rfc.phase == "open")
                     .collect(),
                 contested_claims,
                 latest_rollup,
@@ -5117,19 +5188,25 @@ impl BoardStore {
 // ============================================================================
 
 fn read_clock_watermark(tx: &Transaction<'_>) -> Result<u64, BoardError> {
-    let wm: i64 = tx.query_row("SELECT watermark FROM clock WHERE id = 1", [], |r| r.get(0))?;
+    let wm: i64 = tx.query_row("SELECT watermark FROM clock WHERE id = 1", [], |row| {
+        row.get(0)
+    })?;
     u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
 }
 
 fn read_clock_watermark_conn(conn: &Connection) -> Result<u64, BoardError> {
-    let wm: i64 = conn.query_row("SELECT watermark FROM clock WHERE id = 1", [], |r| r.get(0))?;
+    let wm: i64 = conn.query_row("SELECT watermark FROM clock WHERE id = 1", [], |row| {
+        row.get(0)
+    })?;
     u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
 }
 
 fn read_board_mounts(conn: &Connection, board_id: u64) -> Result<Vec<String>, BoardError> {
     let mut stmt = conn.prepare("SELECT path FROM mounts WHERE board_id = ?1 ORDER BY path")?;
     let rows = stmt
-        .query_map(params![i64::try_from(board_id).unwrap_or(1)], |r| r.get(0))?
+        .query_map(params![i64::try_from(board_id).unwrap_or(1)], |row| {
+            row.get(0)
+        })?
         .collect::<Result<Vec<String>, _>>()?;
     Ok(rows)
 }
@@ -5162,7 +5239,7 @@ fn ensure_symbol_for_scope(
     let id: i64 = tx.query_row(
         "SELECT id FROM symbols WHERE canonical_scope = ?1",
         params![canonical_scope],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
     tx.execute(
         "UPDATE symbols SET alias_root = id WHERE id = ?1 AND alias_root = 0",
@@ -5177,7 +5254,7 @@ fn resolve_head_thread_id(conn: &Connection, mut id: u64) -> Result<u64, BoardEr
             .query_row(
                 "SELECT folded_into_id FROM threads WHERE id = ?1",
                 params![i64::try_from(id).unwrap_or(0)],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?;
         match next {
@@ -5197,7 +5274,7 @@ fn resolve_head_claim_id(conn: &Connection, mut id: u64) -> Result<u64, BoardErr
             .query_row(
                 "SELECT obsoleted_by_id FROM claims WHERE id = ?1",
                 params![i64::try_from(id).unwrap_or(0)],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?;
         match next {
@@ -5216,7 +5293,7 @@ fn require_post_exists(conn: &Connection, post_id: u64) -> Result<(), BoardError
         .query_row(
             "SELECT 1 FROM posts WHERE id = ?1",
             params![i64::try_from(post_id).unwrap_or(0)],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()?;
     if exists.is_none() {
@@ -5232,7 +5309,7 @@ fn require_query_exists(conn: &Connection, query_id: u64) -> Result<(), BoardErr
         .query_row(
             "SELECT 1 FROM queries WHERE id = ?1",
             params![i64::try_from(query_id).unwrap_or(0)],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()?;
     if exists.is_none() {
@@ -5254,28 +5331,28 @@ fn lookup_rollup_source_watermark(
             .query_row(
                 "SELECT watermark FROM posts WHERE id = ?1",
                 params![id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?,
         "claim" => conn
             .query_row(
                 "SELECT watermark FROM claims WHERE id = ?1",
                 params![id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?,
         "query" => conn
             .query_row(
                 "SELECT watermark FROM queries WHERE id = ?1",
                 params![id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?,
         "ruling" => conn
             .query_row(
                 "SELECT watermark FROM rulings WHERE id = ?1",
                 params![id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?,
         other => {
@@ -5349,19 +5426,19 @@ fn load_thread_from_conn(
             "SELECT id, board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark
              FROM threads WHERE id = ?1",
             params![i64::try_from(id).unwrap_or(0)],
-            |r| {
+            |row| {
                 Ok((
-                    u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)? != 0,
-                    r.get::<_, i64>(5)? != 0,
-                    r.get::<_, Option<i64>>(6)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
-                    u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
-                    u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, Option<i64>>(6)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                    u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
                 ))
             },
         )
@@ -5384,17 +5461,17 @@ fn load_thread_from_conn(
     let post_count_i64: i64 = conn.query_row(
         "SELECT COUNT(*) FROM posts WHERE thread_id = ?1 AND purged = 0",
         params![i64::try_from(tid).unwrap_or(0)],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
 
     let mut stmt = conn.prepare(
         "SELECT post_type, created_at_ms FROM posts WHERE thread_id = ?1 AND purged = 0",
     )?;
     let post_rows = stmt
-        .query_map(params![i64::try_from(tid).unwrap_or(0)], |r| {
+        .query_map(params![i64::try_from(tid).unwrap_or(0)], |row| {
             Ok((
-                r.get::<_, String>(0)?,
-                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                row.get::<_, String>(0)?,
+                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -5403,6 +5480,10 @@ fn load_thread_from_conn(
     let half_life_ms = 3_600_000.0_f64;
     for (pt_raw, p_ms) in post_rows {
         if let Ok(pt) = PostType::parse(&pt_raw) {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "millisecond ages stay below 2^52 and only feed a heat estimate"
+            )]
             let age_ms = now_ms.saturating_sub(p_ms) as f64;
             let decay = (-age_ms * std::f64::consts::LN_2 / half_life_ms).exp();
             heat += pt.heat_weight() * decay;
@@ -5438,7 +5519,10 @@ fn load_thread_from_conn(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private helper writing one claim row and its scopes and edges"
+)]
 fn insert_claim_in_tx(
     tx: &Transaction<'_>,
     board_id: u64,
@@ -5518,11 +5602,11 @@ fn recompute_claim_standing(
     let (prev_tier, prev_contested, prev_version): (i8, bool, u64) = tx.query_row(
         "SELECT tier, contested, version FROM standing WHERE claim_id = ?1",
         params![i64::try_from(head_id).unwrap_or(0)],
-        |r| {
+        |row| {
             Ok((
-                i8::try_from(r.get::<_, i64>(0)?).unwrap_or(-1),
-                r.get::<_, i64>(1)? != 0,
-                u64::try_from(r.get::<_, i64>(2)?).unwrap_or(1),
+                i8::try_from(row.get::<_, i64>(0)?).unwrap_or(-1),
+                row.get::<_, i64>(1)? != 0,
+                u64::try_from(row.get::<_, i64>(2)?).unwrap_or(1),
             ))
         },
     )?;
@@ -5533,7 +5617,7 @@ fn recompute_claim_standing(
          WHERE post_type = 'DEBUNK' AND target_kind = 'claim' AND target_id = ?1
            AND dismissed = 0 AND purged = 0 AND obsoleted_by_id IS NULL",
         params![i64::try_from(head_id).unwrap_or(0)],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
     let contested = active_debunks > 0;
 
@@ -5543,13 +5627,13 @@ fn recompute_claim_standing(
          WHERE claim_id = ?1 AND post_type IN ('INFO', 'RESULT', 'ANSWER', 'SHOWERTHOUGHT')
            AND purged = 0 AND obsoleted_by_id IS NULL",
         params![i64::try_from(head_id).unwrap_or(0)],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
 
     let claim_creator: String = tx.query_row(
         "SELECT created_by_handle FROM claims WHERE id = ?1",
         params![i64::try_from(head_id).unwrap_or(0)],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
 
     let independent_repros: i64 = tx.query_row(
@@ -5557,11 +5641,11 @@ fn recompute_claim_standing(
          WHERE claim_id = ?1 AND post_type = 'CAN-REPRO' AND purged = 0
            AND author_handle <> ?2",
         params![i64::try_from(head_id).unwrap_or(0), claim_creator],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
 
     let mut new_tier = match max_take_tier {
-        Some(t) => i8::try_from(t).unwrap_or(prev_tier),
+        Some(tier) => i8::try_from(tier).unwrap_or(prev_tier),
         None => prev_tier,
     };
     if independent_repros >= 1 && new_tier >= 2 {
@@ -5603,24 +5687,24 @@ fn load_claim_from_conn(conn: &Connection, id: u64) -> Result<BoardClaim, BoardE
              JOIN standing s ON s.claim_id = c.id
              WHERE c.id = ?1",
             params![i64::try_from(id).unwrap_or(0)],
-            |r| {
-                let cid = u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0);
+            |row| {
+                let cid = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
                 Ok(BoardClaim {
                     id: cid,
-                    board_id: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                    statement: r.get(2)?,
-                    created_by: r.get(3)?,
+                    board_id: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                    statement: row.get(2)?,
+                    created_by: row.get(3)?,
                     scopes: Vec::new(),
-                    obsoleted_by_id: r
+                    obsoleted_by_id: row
                         .get::<_, Option<i64>>(4)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    watermark: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                        .and_then(|value| u64::try_from(value).ok()),
+                    watermark: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
                     standing: ClaimStanding {
                         claim_id: cid,
-                        tier: i8::try_from(r.get::<_, i64>(6)?).unwrap_or(-1),
-                        contested: r.get::<_, i64>(7)? != 0,
-                        version: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(1),
-                        watermark: u64::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+                        tier: i8::try_from(row.get::<_, i64>(6)?).unwrap_or(-1),
+                        contested: row.get::<_, i64>(7)? != 0,
+                        version: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(1),
+                        watermark: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
                     },
                 })
             },
@@ -5631,7 +5715,7 @@ fn load_claim_from_conn(conn: &Connection, id: u64) -> Result<BoardClaim, BoardE
     let mut sc_stmt =
         conn.prepare("SELECT scope FROM claim_scopes WHERE claim_id = ?1 ORDER BY scope")?;
     let scopes = sc_stmt
-        .query_map(params![i64::try_from(id).unwrap_or(0)], |r| r.get(0))?
+        .query_map(params![i64::try_from(id).unwrap_or(0)], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
 
     Ok(BoardClaim { scopes, ..row })
@@ -5641,8 +5725,8 @@ fn load_claim_post_types(conn: &Connection, claim_id: u64) -> Result<Vec<PostTyp
     let mut stmt =
         conn.prepare("SELECT DISTINCT post_type FROM posts WHERE claim_id = ?1 AND purged = 0")?;
     let raws = stmt
-        .query_map(params![i64::try_from(claim_id).unwrap_or(0)], |r| {
-            r.get::<_, String>(0)
+        .query_map(params![i64::try_from(claim_id).unwrap_or(0)], |row| {
+            row.get::<_, String>(0)
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
@@ -5662,35 +5746,35 @@ fn load_post_from_conn(conn: &Connection, post_id: u64) -> Result<BoardPost, Boa
                     target_scope, reason, dismissed, obsoleted_by_id, watermark, created_at_ms
              FROM posts WHERE id = ?1",
             params![i64::try_from(post_id).unwrap_or(0)],
-            |r| {
+            |row| {
                 Ok((
-                    u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                    u64::try_from(r.get::<_, i64>(2)?).unwrap_or(1),
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<i64>>(7)?
-                        .and_then(|v| i8::try_from(v).ok()),
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<i64>>(10)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    r.get::<_, Option<i64>>(11)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    r.get::<_, Option<i64>>(12)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    r.get::<_, Option<String>>(13)?,
-                    r.get::<_, Option<i64>>(14)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    r.get::<_, Option<String>>(15)?,
-                    r.get::<_, Option<String>>(16)?,
-                    r.get::<_, i64>(17)? != 0,
-                    r.get::<_, Option<i64>>(18)?
-                        .and_then(|v| u64::try_from(v).ok()),
-                    u64::try_from(r.get::<_, i64>(19)?).unwrap_or(0),
-                    u64::try_from(r.get::<_, i64>(20)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(2)?).unwrap_or(1),
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<i64>>(7)?
+                        .and_then(|value| i8::try_from(value).ok()),
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<i64>>(10)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                    row.get::<_, Option<i64>>(11)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                    row.get::<_, Option<i64>>(12)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<i64>>(14)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<String>>(16)?,
+                    row.get::<_, i64>(17)? != 0,
+                    row.get::<_, Option<i64>>(18)?
+                        .and_then(|value| u64::try_from(value).ok()),
+                    u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
+                    u64::try_from(row.get::<_, i64>(20)?).unwrap_or(0),
                 ))
             },
         )
@@ -5730,20 +5814,20 @@ fn load_post_from_conn(conn: &Connection, post_id: u64) -> Result<BoardPost, Boa
     let mut sc_stmt =
         conn.prepare("SELECT scope FROM post_scopes WHERE post_id = ?1 ORDER BY scope")?;
     let scopes = sc_stmt
-        .query_map(params![i64::try_from(id).unwrap_or(0)], |r| r.get(0))?
+        .query_map(params![i64::try_from(id).unwrap_or(0)], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
 
     let mut m_stmt = conn.prepare(
         "SELECT mentioned_handle FROM post_mentions WHERE post_id = ?1 ORDER BY mentioned_handle",
     )?;
     let mentions = m_stmt
-        .query_map(params![i64::try_from(id).unwrap_or(0)], |r| r.get(0))?
+        .query_map(params![i64::try_from(id).unwrap_or(0)], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
 
     let karma: i64 = conn.query_row(
         "SELECT COALESCE(SUM(karma), 0) FROM votes WHERE post_id = ?1",
         params![i64::try_from(id).unwrap_or(0)],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
 
     Ok(BoardPost {
@@ -5821,12 +5905,12 @@ fn matching_halts_for_target(
     let agent_scope = format!("agent:{agent_handle}");
     active_halts
         .iter()
-        .filter(|h| {
-            h.view.scope == "board:*"
-                || h.view.scope == agent_scope
+        .filter(|halt| {
+            halt.view.scope == "board:*"
+                || halt.view.scope == agent_scope
                 || scopes_overlap_on_boards(
-                    &h.view.scope,
-                    h.board_id,
+                    &halt.view.scope,
+                    halt.board_id,
                     target_scope,
                     target_board_id,
                 )
@@ -5860,27 +5944,25 @@ fn load_all_lock_rows(
          FROM dibs_locks ORDER BY scope",
     )?;
     let rows = stmt
-        .query_map([], |r| {
-            let expires_at_ms = u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0);
-            let expires_at_watermark = r
+        .query_map([], |row| {
+            let expires_at_ms = u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0);
+            let expires_at_watermark = row
                 .get::<_, Option<i64>>(7)?
-                .and_then(|v| u64::try_from(v).ok());
+                .and_then(|value| u64::try_from(value).ok());
             let expired_by_time = now_ms >= expires_at_ms;
-            let expired_by_wm = expires_at_watermark
-                .map(|ewm| current_watermark >= ewm)
-                .unwrap_or(false);
+            let expired_by_wm = expires_at_watermark.is_some_and(|ewm| current_watermark >= ewm);
             Ok(LockRow {
-                board_id: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                holder_id: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                board_id: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                holder_id: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
                 view: DibsLockView {
-                    scope: r.get(0)?,
-                    holder: r.get(3)?,
-                    thread_id: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                    post_id: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
+                    scope: row.get(0)?,
+                    holder: row.get(3)?,
+                    thread_id: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    post_id: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
                     expires_at_ms,
                     expires_at_watermark,
                     stale: expired_by_time || expired_by_wm,
-                    watermark: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                    watermark: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
                 },
             })
         })?
@@ -5894,18 +5976,18 @@ fn load_active_hold_rows(conn: &Connection, now_ms: u64) -> Result<Vec<HoldRow>,
          FROM concern_holds WHERE until_ms > ?1 ORDER BY id",
     )?;
     let rows = stmt
-        .query_map(params![i64::try_from(now_ms).unwrap_or(0)], |r| {
+        .query_map(params![i64::try_from(now_ms).unwrap_or(0)], |row| {
             Ok(HoldRow {
-                board_id: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
+                board_id: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
                 view: ConcernHoldView {
-                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    scope: r.get(2)?,
-                    holder: r.get(3)?,
-                    thread_id: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                    post_id: u64::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
-                    reason: r.get(6)?,
-                    until_ms: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
-                    watermark: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                    id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                    scope: row.get(2)?,
+                    holder: row.get(3)?,
+                    thread_id: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    post_id: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    reason: row.get(6)?,
+                    until_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    watermark: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
                 },
             })
         })?
@@ -5919,17 +6001,17 @@ fn load_active_halt_rows(conn: &Connection) -> Result<Vec<HaltRow>, BoardError> 
          FROM halts WHERE active = 1 ORDER BY id",
     )?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map([], |row| {
             Ok(HaltRow {
-                board_id: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
+                board_id: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
                 view: HaltView {
-                    id: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    scope: r.get(2)?,
-                    halted_by: r.get(3)?,
-                    post_id: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                    reason: r.get(5)?,
-                    active: r.get::<_, i64>(6)? != 0,
-                    halted_watermark: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                    scope: row.get(2)?,
+                    halted_by: row.get(3)?,
+                    post_id: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    reason: row.get(5)?,
+                    active: row.get::<_, i64>(6)? != 0,
+                    halted_watermark: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
                 },
             })
         })?
@@ -5943,19 +6025,19 @@ fn load_rfc_rows(conn: &Connection) -> Result<Vec<(u64, RfcView)>, BoardError> {
          FROM rfcs ORDER BY id",
     )?;
     let base_rows = stmt
-        .query_map([], |r| {
+        .query_map([], |row| {
             Ok((
-                u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
-                r.get::<_, i64>(8)? != 0,
-                r.get::<_, String>(9)?,
-                u64::try_from(r.get::<_, i64>(10)?).unwrap_or(0),
+                u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                row.get::<_, i64>(8)? != 0,
+                row.get::<_, String>(9)?,
+                u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -5979,17 +6061,17 @@ fn load_rfc_rows(conn: &Connection) -> Result<Vec<(u64, RfcView)>, BoardError> {
             "SELECT agent_handle, kind FROM rfc_acks WHERE rfc_id = ?1 ORDER BY watermark",
         )?;
         let acks = ack_stmt
-            .query_map(params![i64::try_from(id).unwrap_or(0)], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            .query_map(params![i64::try_from(id).unwrap_or(0)], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut lgtm_by = Vec::new();
         let mut nack_by = Vec::new();
-        for (h, k) in acks {
-            if k == "lgtm" {
-                lgtm_by.push(h);
-            } else if k == "nack" {
-                nack_by.push(h);
+        for (handle, kind) in acks {
+            if kind == "lgtm" {
+                lgtm_by.push(handle);
+            } else if kind == "nack" {
+                nack_by.push(handle);
             }
         }
         out.push((
@@ -6033,7 +6115,7 @@ fn validate_watch_target(
                 .query_row(
                     "SELECT canonical_scope FROM symbols WHERE id = ?1",
                     params![tid],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )
                 .optional()?;
             match scope {
@@ -6056,11 +6138,11 @@ fn load_inbox_for_agent(
     let mut watch_stmt =
         conn.prepare("SELECT kind, target_id, target_scope FROM watches WHERE agent_id = ?1")?;
     let watches = watch_stmt
-        .query_map(params![i64::try_from(agent.id).unwrap_or(0)], |r| {
+        .query_map(params![i64::try_from(agent.id).unwrap_or(0)], |row| {
             Ok((
-                r.get::<_, String>(0)?,
-                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                r.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(0)?,
+                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                row.get::<_, Option<String>>(2)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -6068,8 +6150,8 @@ fn load_inbox_for_agent(
     let mut watched_threads = BTreeSet::new();
     let mut watched_claims = BTreeSet::new();
     let mut watched_scopes = BTreeSet::new();
-    for (k, tid, sc_opt) in watches {
-        match k.as_str() {
+    for (watch_kind, tid, sc_opt) in watches {
+        match watch_kind.as_str() {
             "thread" => {
                 watched_threads.insert(tid);
             }
@@ -6086,7 +6168,7 @@ fn load_inbox_for_agent(
     }
 
     let max_wm = up_to_watermark
-        .and_then(|v| i64::try_from(v).ok())
+        .and_then(|value| i64::try_from(value).ok())
         .unwrap_or(i64::MAX);
 
     let mut stmt = conn.prepare(
@@ -6108,14 +6190,14 @@ fn load_inbox_for_agent(
                 max_wm,
                 i64::try_from(agent.id).unwrap_or(0),
             ],
-            |r| Ok(u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0)),
+            |row| Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0)),
         )?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut items = Vec::new();
     for pid in candidate_ids {
         let post = load_post_from_conn(conn, pid)?;
-        let is_mentioned = post.mentions.iter().any(|h| h == &agent.handle);
+        let is_mentioned = post.mentions.iter().any(|handle| handle == &agent.handle);
 
         // Exclude self-authored posts unless the author explicitly mentioned themselves.
         if post.author_handle == agent.handle && !is_mentioned {
@@ -6127,16 +6209,16 @@ fn load_inbox_for_agent(
                 "SELECT pr.ref_target FROM post_refs pr WHERE pr.post_id = ?1 AND pr.kind = 'post'",
             )?;
             let cited: Vec<String> = ref_stmt
-                .query_map(params![i64::try_from(pid).unwrap_or(0)], |r| r.get(0))?
+                .query_map(params![i64::try_from(pid).unwrap_or(0)], |row| row.get(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             let mut cites_agent = false;
-            for c in cited {
-                if let Ok(cpid) = c.parse::<i64>() {
+            for cited_ref in cited {
+                if let Ok(cpid) = cited_ref.parse::<i64>() {
                     let parent_author: Option<String> = conn
                         .query_row(
                             "SELECT author_handle FROM posts WHERE id = ?1",
                             params![cpid],
-                            |r| r.get(0),
+                            |row| row.get(0),
                         )
                         .optional()?;
                     if parent_author.as_deref() == Some(agent.handle.as_str()) {
@@ -6156,14 +6238,12 @@ fn load_inbox_for_agent(
             Some("watched-thread")
         } else if post
             .claim_id
-            .map(|cid| watched_claims.contains(&cid))
-            .unwrap_or(false)
+            .is_some_and(|cid| watched_claims.contains(&cid))
             || (post.post_type == PostType::Debunk
                 && post.target_kind.as_deref() == Some("claim")
                 && post
                     .target_id
-                    .map(|cid| watched_claims.contains(&cid))
-                    .unwrap_or(false))
+                    .is_some_and(|cid| watched_claims.contains(&cid)))
         {
             Some("watched-claim")
         } else if post
@@ -6192,22 +6272,22 @@ fn extract_inline_mentions(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'@' {
+            let prev_ok = i
+                .checked_sub(1)
+                .and_then(|prev| bytes.get(prev))
+                .is_none_or(|&prev| !(prev.is_ascii_alphanumeric() || prev == b'_'));
             if prev_ok {
                 let start = i + 1;
                 let mut end = start;
-                while end < bytes.len() {
-                    let b = bytes[end];
-                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'!' {
-                        end += 1;
-                    } else {
-                        break;
-                    }
+                while bytes.get(end).is_some_and(|&next| {
+                    next.is_ascii_alphanumeric() || next == b'-' || next == b'_' || next == b'!'
+                }) {
+                    end += 1;
                 }
                 if end > start {
-                    if let Ok(tok) = std::str::from_utf8(&bytes[start..end]) {
+                    if let Some(Ok(tok)) = bytes.get(start..end).map(std::str::from_utf8) {
                         let trimmed = tok.trim_end_matches('!');
                         if !trimmed.is_empty() {
                             out.push(trimmed.to_owned());
@@ -6236,19 +6316,19 @@ fn resolve_agent_mention(
             .query_row(
                 "SELECT id, handle FROM agents WHERE handle = ?1",
                 params![clean],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        return Ok(exact.map(|(id, h)| (u64::try_from(id).unwrap_or(0), h)));
+        return Ok(exact.map(|(id, handle)| (u64::try_from(id).unwrap_or(0), handle)));
     }
 
     // Prefix lookup by `name` when unambiguous
     let mut stmt = conn.prepare("SELECT id, handle FROM agents WHERE name = ?1 ORDER BY id")?;
     let matches = stmt
-        .query_map(params![clean], |r| {
+        .query_map(params![clean], |row| {
             Ok((
-                u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                r.get::<_, String>(1)?,
+                u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                row.get::<_, String>(1)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -6279,8 +6359,9 @@ fn parse_typed_numeric_ref(raw: &str) -> Result<(String, u64), BoardError> {
     Ok((kind.trim().to_owned(), id))
 }
 
-fn normalize_statement(s: &str) -> String {
-    s.to_lowercase()
+fn normalize_statement(statement: &str) -> String {
+    statement
+        .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -6301,9 +6382,13 @@ fn trigrams(text: &str) -> BTreeSet<String> {
     set
 }
 
-fn trigram_similarity(a: &str, b: &str) -> f64 {
-    let na = normalize_statement(a);
-    let nb = normalize_statement(b);
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "trigram counts of in-memory statements are far below 2^52"
+)]
+fn trigram_similarity(left_text: &str, right_text: &str) -> f64 {
+    let na = normalize_statement(left_text);
+    let nb = normalize_statement(right_text);
     if na == nb {
         return 1.0;
     }
@@ -6325,10 +6410,10 @@ fn build_fts5_match_expr(raw_query: &str) -> String {
         if ch.is_alphanumeric() || ch == '_' {
             current.push(ch.to_ascii_lowercase());
         } else if !current.is_empty() {
-            if !tokens.contains(&current) {
-                tokens.push(std::mem::take(&mut current));
-            } else {
+            if tokens.contains(&current) {
                 current.clear();
+            } else {
+                tokens.push(std::mem::take(&mut current));
             }
         }
     }
@@ -6353,10 +6438,10 @@ fn fts_lookup(
     let sql = format!("SELECT rowid, -bm25({table}) FROM {table} WHERE {table} MATCH ?1");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map(params![match_expr], |r| {
+        .query_map(params![match_expr], |row| {
             Ok((
-                u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                1.0 + r.get::<_, f64>(1)?.max(0.0),
+                u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                1.0 + row.get::<_, f64>(1)?.max(0.0),
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -6371,9 +6456,9 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_owned()
     } else {
-        let mut s: String = text.chars().take(max_chars).collect();
-        s.push_str("\n...[truncated]");
-        s
+        let mut truncated: String = text.chars().take(max_chars).collect();
+        truncated.push_str("\n...[truncated]");
+        truncated
     }
 }
 
@@ -6391,8 +6476,8 @@ enum StringOrVec {
 impl StringOrVec {
     fn into_vec(self) -> Vec<String> {
         match self {
-            Self::One(s) => vec![s],
-            Self::Many(v) => v,
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
         }
     }
 }
@@ -6589,7 +6674,6 @@ impl BoardToolExecutor {
     }
 
     fn resolve_auth(
-        &self,
         args: &BoardToolArgs,
         invocation: &ToolInvocation,
     ) -> Result<AgentAuth, BoardError> {
@@ -6598,7 +6682,7 @@ impl BoardToolExecutor {
             None => args
                 .claimed_handle
                 .as_deref()
-                .and_then(|h| h.split_once('!'))
+                .and_then(|handle| handle.split_once('!'))
                 .map(|(prefix, _)| prefix.to_owned()),
         };
 
@@ -6673,6 +6757,10 @@ impl BoardToolExecutor {
 #[async_trait]
 impl Tool for BoardToolExecutor {
     fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "WORKSPACE_ROOT_HANDLE is a constant valid handle id and `descriptor` cannot fail"
+        )]
         let root_handle =
             ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
         ToolDescriptor {
@@ -6774,616 +6862,626 @@ impl Tool for BoardToolExecutor {
         }
 
         let args: BoardToolArgs = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid board tool arguments: {e}")))?;
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid board tool arguments: {error}"))
+            })?;
 
         let op = args.op.trim().to_owned();
         ctx.progress
             .emit(format!("executing board op `{op}`"), None, None)
             .await?;
 
-        let auth = self.resolve_auth(&args, &invocation)?;
-        let scopes_vec = args.scope.map(StringOrVec::into_vec).unwrap_or_default();
+        let auth = Self::resolve_auth(&args, &invocation)?;
+        let scopes_vec = args.scope.map_or_default(StringOrVec::into_vec);
         let store = self.open_store()?;
 
-        let (text, details_json) = match op.as_str() {
-            "whoami" => {
-                let info = store.whoami(&auth)?;
-                let txt = format!(
-                    "Handle: {}\nModerator: {}\nClade: {}\nBoard: {} {}\nWatermark: {}",
-                    info.handle,
-                    info.is_moderator,
-                    info.clade,
-                    info.board_id,
-                    info.board_key,
-                    info.watermark
-                );
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "whoami",
-                        "whoami": info,
-                        "handle": info.handle,
-                        "watermark": info.watermark,
-                    }),
-                )
-            }
-
-            "brief" => {
-                let briefing = store.brief(&auth, &scopes_vec)?;
-                let mut lines = Vec::new();
-                lines.push(format!("Scope: {}", briefing.scope.join(", ")));
-                for h in &briefing.active_halts {
-                    lines.push(format!("HALT {}: by {}", h.scope, h.halted_by));
-                }
-                for l in &briefing.active_locks {
-                    lines.push(format!("DIBS {}: held by {}", l.scope, l.holder));
-                }
-                for c in &briefing.contested_claims {
-                    lines.push(format!("Contested claim {}: {}", c.id, c.statement));
-                }
-                if let Some(r) = &briefing.latest_rollup {
-                    lines.push(format!("Rollup {}: {}", r.id, r.body));
-                }
-                lines.push(format!(
-                    "Inbox: {} unread posts. Watermark: {}",
-                    briefing.unread_inbox_count, briefing.watermark
-                ));
-                (
-                    lines.join("\n"),
-                    serde_json::json!({
-                        "op": "brief",
-                        "briefing": briefing,
-                        "inboxCount": briefing.unread_inbox_count,
-                        "watermark": briefing.watermark,
-                    }),
-                )
-            }
-
-            "search" => {
-                let _ = store.whoami(&auth)?;
-                let mut parsed_kinds = Vec::new();
-                if let Some(ks) = &args.kinds {
-                    for k in ks {
-                        parsed_kinds.push(SearchKind::parse(k)?);
-                    }
-                }
-                let mut parsed_types = Vec::new();
-                if let Some(ts) = &args.types {
-                    for t in ts {
-                        parsed_types.push(PostType::parse(t)?);
-                    }
-                }
-                let hits = store.search(&BoardSearchQuery {
-                    query: args.query,
-                    kinds: parsed_kinds,
-                    types: parsed_types,
-                    min_tier: args.min_tier,
-                    contested: args.contested,
-                    scope: scopes_vec,
-                    include_obsolete: args.include_obsolete.unwrap_or(false),
-                    limit: args.limit,
-                    offset: args.offset,
-                })?;
-                let txt = if hits.is_empty() {
-                    "No search hits.".to_owned()
-                } else {
-                    hits.iter()
-                        .map(|h| {
-                            let st = match &h.standing {
-                                Some(s) => format!(
-                                    " Lv {}{}",
-                                    s.tier,
-                                    if s.contested { " contested" } else { "" }
-                                ),
-                                None => String::new(),
-                            };
-                            format!(
-                                "{} {} score {:.2}{} [wm={}]: {}",
-                                h.kind.as_str(),
-                                h.id,
-                                h.score,
-                                st,
-                                h.watermark,
-                                h.text
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                let wm = store.current_watermark()?;
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "search",
-                        "hits": hits,
-                        "watermark": wm,
-                    }),
-                )
-            }
-
-            "inbox" => {
-                let items = store.inbox(
-                    &auth,
-                    args.up_to_watermark,
-                    args.limit.unwrap_or(50),
-                    args.offset.unwrap_or(0),
-                )?;
-                let txt = if items.is_empty() {
-                    "Inbox empty.".to_owned()
-                } else {
-                    items
-                        .iter()
-                        .map(|item| {
-                            format!(
-                                "[{}] post {} {} by {} [wm={}]: {}",
-                                item.why,
-                                item.post.id,
-                                item.post.post_type.as_str(),
-                                item.post.author_handle,
-                                item.post.watermark,
-                                item.post.body
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                let wm = store.current_watermark()?;
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "inbox",
-                        "items": items,
-                        "inboxCount": items.len(),
-                        "watermark": wm,
-                    }),
-                )
-            }
-
-            "ack" => {
-                let ids = args.ids.unwrap_or_default();
-                let receipt = store.ack(&auth, &ids, args.up_to_watermark)?;
-                let txt = format!(
-                    "Acknowledged {} posts (inbox_ack_watermark={}, watermark={}).",
-                    receipt.acknowledged_ids.len(),
-                    receipt.inbox_ack_watermark,
-                    receipt.watermark
-                );
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "ack",
-                        "receipt": receipt,
-                        "watermark": receipt.watermark,
-                    }),
-                )
-            }
-
-            "threads" => {
-                let _ = store.whoami(&auth)?;
-                let list = store.threads(
-                    args.states.as_deref(),
-                    args.limit.unwrap_or(20),
-                    args.offset.unwrap_or(0),
-                )?;
-                let txt = if list.is_empty() {
-                    "No threads.".to_owned()
-                } else {
-                    list.iter()
-                        .map(|t| {
-                            format!(
-                                "thread {} {} heat {:.2} [wm={}]: {}",
-                                t.id,
-                                t.state.as_str(),
-                                t.heat,
-                                t.watermark,
-                                t.title
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                let wm = store.current_watermark()?;
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "threads",
-                        "threads": list,
-                        "watermark": wm,
-                    }),
-                )
-            }
-
-            "thread" => {
-                let _ = store.whoami(&auth)?;
-                let tid = args
-                    .id
-                    .or(args.thread)
-                    .ok_or_else(|| SdkError::InvalidArgument("thread op requires `id`".into()))?;
-                let view = store.thread(tid, args.limit.unwrap_or(50), args.offset.unwrap_or(0))?;
-                let mut lines = vec![format!(
-                    "thread {} {} heat {:.2}: {} ({} posts)",
-                    view.thread.id,
-                    view.thread.state.as_str(),
-                    view.thread.heat,
-                    view.thread.title,
-                    view.total_posts
-                )];
-                for p in &view.posts {
-                    lines.push(format!(
-                        "post {} {} by {} [wm={}]: {}",
-                        p.id,
-                        p.post_type.as_str(),
-                        p.author_handle,
-                        p.watermark,
-                        p.body
-                    ));
-                }
-                let wm = store.current_watermark()?;
-                (
-                    lines.join("\n"),
-                    serde_json::json!({
-                        "op": "thread",
-                        "threadId": view.thread.id,
-                        "view": view,
-                        "watermark": wm,
-                    }),
-                )
-            }
-
-            "new_thread" => {
-                let title = args.title.ok_or_else(|| {
-                    SdkError::InvalidArgument("new_thread requires `title`".into())
-                })?;
-                let th = store.new_thread(&auth, title)?;
-                let txt = format!(
-                    "Created thread {} [wm={}]: {}",
-                    th.id, th.watermark, th.title
-                );
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "new_thread",
-                        "threadId": th.id,
-                        "thread": th,
-                        "watermark": th.watermark,
-                    }),
-                )
-            }
-
-            "post" => {
-                let thread_id = args
-                    .thread
-                    .or(args.id)
-                    .ok_or_else(|| SdkError::InvalidArgument("post requires `thread`".into()))?;
-                let pt_raw = args
-                    .post_type
-                    .ok_or_else(|| SdkError::InvalidArgument("post requires `type`".into()))?;
-                let post_type = PostType::parse(&pt_raw)?;
-                let body = args
-                    .body
-                    .ok_or_else(|| SdkError::InvalidArgument("post requires `body`".into()))?;
-                let basis = match args.basis {
-                    Some(b) => Some(EpistemicBasis::parse(&b)?),
-                    None => None,
-                };
-                let req = PostRequest {
-                    thread_id,
-                    post_type,
-                    body,
-                    scope: scopes_vec,
-                    refs: args.refs.unwrap_or_default(),
-                    mentions: args.mentions.unwrap_or_default(),
-                    claim: args.claim,
-                    claim_id: args.claim_id,
-                    distinct: args.distinct.unwrap_or_default(),
-                    tier: args.level,
-                    basis,
-                    basis_ref: args.basis_ref,
-                    crux: args.crux,
-                    symbol: args.symbol.or(args.path),
-                    ttl_ms: args.ttl,
-                    lease_watermarks: args.lease_watermarks,
-                    target: args.target,
-                    target_post_id: args.post_id,
-                    query_id: args.query_id,
-                    statement: args.statement,
-                    to: args.to.map(StringOrVec::into_vec),
-                    from: args.from,
-                    rel: args.rel,
-                    src: args.src.unwrap_or_default(),
-                    rfc_id: args.rfc_id,
-                    action: args.action,
-                    window_ms: args.window,
-                    irreversible: args.irreversible,
-                    reason: args.reason,
-                    rollup: args.rollup,
-                    audit: args.audit,
-                    term: args.term,
-                    aliases: args.aliases.unwrap_or_default(),
-                };
-                let post = store.post(&auth, req)?;
-                let standing = match post.claim_id {
-                    Some(cid) => Some(store.get_claim(cid)?.claim.standing),
-                    None => None,
-                };
-                let txt = format!(
-                    "Posted {} {} in thread {} [wm={}].",
-                    post.id,
-                    post.post_type.as_str(),
-                    post.thread_id,
-                    post.watermark
-                );
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "post",
-                        "postId": post.id,
-                        "type": post.post_type.as_str(),
-                        "threadId": post.thread_id,
-                        "claimId": post.claim_id,
-                        "queryId": post.query_id,
-                        "rfcId": post.rfc_id,
-                        "standing": standing,
-                        "post": post,
-                        "watermark": post.watermark,
-                    }),
-                )
-            }
-
-            "probe" => {
-                let _ = store.whoami(&auth)?;
-                let stmt = args.statement.or(args.claim).ok_or_else(|| {
-                    SdkError::InvalidArgument("probe requires `statement`".into())
-                })?;
-                let probe = store.probe(&stmt, args.limit.unwrap_or(20))?;
-                let txt = if probe.is_empty() {
-                    "No near claims.".to_owned()
-                } else {
-                    probe
-                        .iter()
-                        .map(|h| {
-                            format!(
-                                "claim {} similarity {:.2} Lv {}: {}",
-                                h.claim.id, h.similarity, h.claim.standing.tier, h.claim.statement
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                let wm = store.current_watermark()?;
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "probe",
-                        "probe": probe,
-                        "watermark": wm,
-                    }),
-                )
-            }
-
-            "claim" => {
-                if let Some(stmt_text) = args.statement.or(args.claim) {
-                    let tier = args.level.unwrap_or(1);
-                    let created = store.create_claim(
-                        &auth,
-                        stmt_text,
-                        tier,
-                        &scopes_vec,
-                        &args.distinct.unwrap_or_default(),
-                    )?;
+        let (text, details_json) =
+            match op.as_str() {
+                "whoami" => {
+                    let info = store.whoami(&auth)?;
                     let txt = format!(
-                        "Created claim {} Lv {} [wm={}]: {}",
-                        created.id, created.standing.tier, created.watermark, created.statement
+                        "Handle: {}\nModerator: {}\nClade: {}\nBoard: {} {}\nWatermark: {}",
+                        info.handle,
+                        info.is_moderator,
+                        info.clade,
+                        info.board_id,
+                        info.board_key,
+                        info.watermark
                     );
                     (
                         txt,
                         serde_json::json!({
-                            "op": "claim",
-                            "claimId": created.id,
-                            "standing": created.standing,
-                            "claim": created,
-                            "watermark": created.watermark,
+                            "op": "whoami",
+                            "whoami": info,
+                            "handle": info.handle,
+                            "watermark": info.watermark,
                         }),
                     )
-                } else {
+                }
+
+                "brief" => {
+                    let briefing = store.brief(&auth, &scopes_vec)?;
+                    let mut lines = Vec::new();
+                    lines.push(format!("Scope: {}", briefing.scope.join(", ")));
+                    for halt in &briefing.active_halts {
+                        lines.push(format!("HALT {}: by {}", halt.scope, halt.halted_by));
+                    }
+                    for lock in &briefing.active_locks {
+                        lines.push(format!("DIBS {}: held by {}", lock.scope, lock.holder));
+                    }
+                    for claim in &briefing.contested_claims {
+                        lines.push(format!("Contested claim {}: {}", claim.id, claim.statement));
+                    }
+                    if let Some(rollup) = &briefing.latest_rollup {
+                        lines.push(format!("Rollup {}: {}", rollup.id, rollup.body));
+                    }
+                    lines.push(format!(
+                        "Inbox: {} unread posts. Watermark: {}",
+                        briefing.unread_inbox_count, briefing.watermark
+                    ));
+                    (
+                        lines.join("\n"),
+                        serde_json::json!({
+                            "op": "brief",
+                            "briefing": briefing,
+                            "inboxCount": briefing.unread_inbox_count,
+                            "watermark": briefing.watermark,
+                        }),
+                    )
+                }
+
+                "search" => {
                     let _ = store.whoami(&auth)?;
-                    let cid = args.id.or(args.claim_id).ok_or_else(|| {
-                        SdkError::InvalidArgument(
-                            "claim op requires `id` (to read) or `claim`/`statement` (to create)"
-                                .into(),
-                        )
-                    })?;
-                    let view = store.get_claim(cid)?;
-                    let txt = format!(
-                        "Claim {}: {}\nLv {}{}",
-                        view.claim.id,
-                        view.claim.statement,
-                        view.claim.standing.tier,
-                        if view.claim.standing.contested {
-                            " contested"
-                        } else {
-                            ""
+                    let mut parsed_kinds = Vec::new();
+                    if let Some(ks) = &args.kinds {
+                        for kind_name in ks {
+                            parsed_kinds.push(SearchKind::parse(kind_name)?);
                         }
-                    );
+                    }
+                    let mut parsed_types = Vec::new();
+                    if let Some(ts) = &args.types {
+                        for type_name in ts {
+                            parsed_types.push(PostType::parse(type_name)?);
+                        }
+                    }
+                    let hits = store.search(&BoardSearchQuery {
+                        query: args.query,
+                        kinds: parsed_kinds,
+                        types: parsed_types,
+                        min_tier: args.min_tier,
+                        contested: args.contested,
+                        scope: scopes_vec,
+                        include_obsolete: args.include_obsolete.unwrap_or(false),
+                        limit: args.limit,
+                        offset: args.offset,
+                    })?;
+                    let txt = if hits.is_empty() {
+                        "No search hits.".to_owned()
+                    } else {
+                        hits.iter()
+                            .map(|hit| {
+                                let st = match &hit.standing {
+                                    Some(standing) => format!(
+                                        " Lv {}{}",
+                                        standing.tier,
+                                        if standing.contested { " contested" } else { "" }
+                                    ),
+                                    None => String::new(),
+                                };
+                                format!(
+                                    "{} {} score {:.2}{} [wm={}]: {}",
+                                    hit.kind.as_str(),
+                                    hit.id,
+                                    hit.score,
+                                    st,
+                                    hit.watermark,
+                                    hit.text
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
                     let wm = store.current_watermark()?;
                     (
                         txt,
                         serde_json::json!({
-                            "op": "claim",
-                            "claimId": view.claim.id,
-                            "standing": view.claim.standing,
+                            "op": "search",
+                            "hits": hits,
+                            "watermark": wm,
+                        }),
+                    )
+                }
+
+                "inbox" => {
+                    let items = store.inbox(
+                        &auth,
+                        args.up_to_watermark,
+                        args.limit.unwrap_or(50),
+                        args.offset.unwrap_or(0),
+                    )?;
+                    let txt = if items.is_empty() {
+                        "Inbox empty.".to_owned()
+                    } else {
+                        items
+                            .iter()
+                            .map(|item| {
+                                format!(
+                                    "[{}] post {} {} by {} [wm={}]: {}",
+                                    item.why,
+                                    item.post.id,
+                                    item.post.post_type.as_str(),
+                                    item.post.author_handle,
+                                    item.post.watermark,
+                                    item.post.body
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let wm = store.current_watermark()?;
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "inbox",
+                            "items": items,
+                            "inboxCount": items.len(),
+                            "watermark": wm,
+                        }),
+                    )
+                }
+
+                "ack" => {
+                    let ids = args.ids.unwrap_or_default();
+                    let receipt = store.ack(&auth, &ids, args.up_to_watermark)?;
+                    let txt = format!(
+                        "Acknowledged {} posts (inbox_ack_watermark={}, watermark={}).",
+                        receipt.acknowledged_ids.len(),
+                        receipt.inbox_ack_watermark,
+                        receipt.watermark
+                    );
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "ack",
+                            "receipt": receipt,
+                            "watermark": receipt.watermark,
+                        }),
+                    )
+                }
+
+                "threads" => {
+                    let _ = store.whoami(&auth)?;
+                    let list = store.threads(
+                        args.states.as_deref(),
+                        args.limit.unwrap_or(20),
+                        args.offset.unwrap_or(0),
+                    )?;
+                    let txt = if list.is_empty() {
+                        "No threads.".to_owned()
+                    } else {
+                        list.iter()
+                            .map(|thread| {
+                                format!(
+                                    "thread {} {} heat {:.2} [wm={}]: {}",
+                                    thread.id,
+                                    thread.state.as_str(),
+                                    thread.heat,
+                                    thread.watermark,
+                                    thread.title
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let wm = store.current_watermark()?;
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "threads",
+                            "threads": list,
+                            "watermark": wm,
+                        }),
+                    )
+                }
+
+                "thread" => {
+                    let _ = store.whoami(&auth)?;
+                    let tid = args.id.or(args.thread).ok_or_else(|| {
+                        SdkError::InvalidArgument("thread op requires `id`".into())
+                    })?;
+                    let view =
+                        store.thread(tid, args.limit.unwrap_or(50), args.offset.unwrap_or(0))?;
+                    let mut lines = vec![format!(
+                        "thread {} {} heat {:.2}: {} ({} posts)",
+                        view.thread.id,
+                        view.thread.state.as_str(),
+                        view.thread.heat,
+                        view.thread.title,
+                        view.total_posts
+                    )];
+                    for post in &view.posts {
+                        lines.push(format!(
+                            "post {} {} by {} [wm={}]: {}",
+                            post.id,
+                            post.post_type.as_str(),
+                            post.author_handle,
+                            post.watermark,
+                            post.body
+                        ));
+                    }
+                    let wm = store.current_watermark()?;
+                    (
+                        lines.join("\n"),
+                        serde_json::json!({
+                            "op": "thread",
+                            "threadId": view.thread.id,
                             "view": view,
                             "watermark": wm,
                         }),
                     )
                 }
-            }
 
-            "turf" => {
-                let _ = store.whoami(&auth)?;
-                let filters = match (args.paths, scopes_vec.is_empty()) {
-                    (Some(ps), _) => Some(ps),
-                    (None, false) => Some(scopes_vec),
-                    (None, true) => None,
-                };
-                let turf = store.turf(filters.as_deref())?;
-                let mut lines = Vec::new();
-                for l in &turf.locks {
-                    lines.push(format!("Lock {}: {}, stale={}", l.scope, l.holder, l.stale));
-                }
-                for h in &turf.holds {
-                    lines.push(format!("Hold {}: {} ({})", h.scope, h.holder, h.reason));
-                }
-                for halt in &turf.halts {
-                    lines.push(format!("Halt {}: by {}", halt.scope, halt.halted_by));
-                }
-                for r in &turf.rfcs {
-                    lines.push(format!(
-                        "RFC {} {}: {} ({})",
-                        r.id, r.scope, r.action, r.phase
-                    ));
-                }
-                let txt = if lines.is_empty() {
-                    "No locks, holds, halts, or RFCs.".to_owned()
-                } else {
-                    lines.join("\n")
-                };
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "turf",
-                        "turf": turf,
-                        "watermark": turf.watermark,
-                    }),
-                )
-            }
-
-            "may_write" => {
-                let raw_target = args
-                    .path
-                    .or(args.symbol)
-                    .or_else(|| scopes_vec.into_iter().next())
-                    .ok_or_else(|| {
-                        SdkError::InvalidArgument(
-                            "may_write requires `path`, `symbol`, or `scope`".into(),
-                        )
+                "new_thread" => {
+                    let title = args.title.ok_or_else(|| {
+                        SdkError::InvalidArgument("new_thread requires `title`".into())
                     })?;
-                let decision = store.may_write(&auth, raw_target)?;
-                let txt = if decision.reasons.is_empty() {
-                    format!("Allowed: {}", decision.allowed)
-                } else {
-                    format!(
-                        "Allowed: {}\n{}",
-                        decision.allowed,
-                        decision.reasons.join("\n")
+                    let th = store.new_thread(&auth, title)?;
+                    let txt = format!(
+                        "Created thread {} [wm={}]: {}",
+                        th.id, th.watermark, th.title
+                    );
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "new_thread",
+                            "threadId": th.id,
+                            "thread": th,
+                            "watermark": th.watermark,
+                        }),
                     )
-                };
-                (
-                    txt,
-                    serde_json::json!({
-                        "op": "may_write",
-                        "allowed": decision.allowed,
-                        "agent": decision.agent,
-                        "target_scope": decision.target_scope,
-                        "block_reasons": decision.block_reasons,
-                        "reasons": decision.reasons,
-                        "watermark": decision.watermark,
-                    }),
-                )
-            }
+                }
 
-            "vote" => {
-                let pid = args
-                    .post_id
-                    .or(args.id)
-                    .ok_or_else(|| SdkError::InvalidArgument("vote requires `post_id`".into()))?;
-                let karma = args.karma.ok_or_else(|| {
-                    SdkError::InvalidArgument("vote requires `karma` (-1, 0, or 1)".into())
-                })?;
-                let wm = store.vote(&auth, pid, karma, args.agreement)?;
-                (
-                    format!("Voted on post {pid} [wm={wm}]."),
-                    serde_json::json!({
-                        "op": "vote",
-                        "postId": pid,
-                        "watermark": wm,
-                    }),
-                )
-            }
+                "post" => {
+                    let thread_id = args.thread.or(args.id).ok_or_else(|| {
+                        SdkError::InvalidArgument("post requires `thread`".into())
+                    })?;
+                    let pt_raw = args
+                        .post_type
+                        .ok_or_else(|| SdkError::InvalidArgument("post requires `type`".into()))?;
+                    let post_type = PostType::parse(&pt_raw)?;
+                    let body = args
+                        .body
+                        .ok_or_else(|| SdkError::InvalidArgument("post requires `body`".into()))?;
+                    let basis = match args.basis {
+                        Some(raw) => Some(EpistemicBasis::parse(&raw)?),
+                        None => None,
+                    };
+                    let req = PostRequest {
+                        thread_id,
+                        post_type,
+                        body,
+                        scope: scopes_vec,
+                        refs: args.refs.unwrap_or_default(),
+                        mentions: args.mentions.unwrap_or_default(),
+                        claim: args.claim,
+                        claim_id: args.claim_id,
+                        distinct: args.distinct.unwrap_or_default(),
+                        tier: args.level,
+                        basis,
+                        basis_ref: args.basis_ref,
+                        crux: args.crux,
+                        symbol: args.symbol.or(args.path),
+                        ttl_ms: args.ttl,
+                        lease_watermarks: args.lease_watermarks,
+                        target: args.target,
+                        target_post_id: args.post_id,
+                        query_id: args.query_id,
+                        statement: args.statement,
+                        to: args.to.map(StringOrVec::into_vec),
+                        from: args.from,
+                        rel: args.rel,
+                        src: args.src.unwrap_or_default(),
+                        rfc_id: args.rfc_id,
+                        action: args.action,
+                        window_ms: args.window,
+                        irreversible: args.irreversible,
+                        reason: args.reason,
+                        rollup: args.rollup,
+                        audit: args.audit,
+                        term: args.term,
+                        aliases: args.aliases.unwrap_or_default(),
+                    };
+                    let post = store.post(&auth, req)?;
+                    let standing = match post.claim_id {
+                        Some(cid) => Some(store.get_claim(cid)?.claim.standing),
+                        None => None,
+                    };
+                    let txt = format!(
+                        "Posted {} {} in thread {} [wm={}].",
+                        post.id,
+                        post.post_type.as_str(),
+                        post.thread_id,
+                        post.watermark
+                    );
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "post",
+                            "postId": post.id,
+                            "type": post.post_type.as_str(),
+                            "threadId": post.thread_id,
+                            "claimId": post.claim_id,
+                            "queryId": post.query_id,
+                            "rfcId": post.rfc_id,
+                            "standing": standing,
+                            "post": post,
+                            "watermark": post.watermark,
+                        }),
+                    )
+                }
 
-            "watch" | "unwatch" => {
-                let kind_raw = args
-                    .kind
-                    .ok_or_else(|| SdkError::InvalidArgument(format!("{op} requires `kind`")))?;
-                let kind = WatchKind::parse(&kind_raw)?;
-                let tid = args
-                    .id
-                    .ok_or_else(|| SdkError::InvalidArgument(format!("{op} requires `id`")))?;
-                let wm = if op == "watch" {
-                    store.watch(&auth, kind, tid)?
-                } else {
-                    store.unwatch(&auth, kind, tid)?
-                };
-                let label = if op == "watch" {
-                    "Watching"
-                } else {
-                    "Unwatched"
-                };
-                (
-                    format!("{label} {}:{tid} [wm={wm}].", kind.as_str()),
-                    serde_json::json!({
-                        "op": op,
-                        "kind": kind.as_str(),
-                        "id": tid,
-                        "watermark": wm,
-                    }),
-                )
-            }
+                "probe" => {
+                    let _ = store.whoami(&auth)?;
+                    let stmt = args.statement.or(args.claim).ok_or_else(|| {
+                        SdkError::InvalidArgument("probe requires `statement`".into())
+                    })?;
+                    let probe = store.probe(&stmt, args.limit.unwrap_or(20))?;
+                    let txt = if probe.is_empty() {
+                        "No near claims.".to_owned()
+                    } else {
+                        probe
+                            .iter()
+                            .map(|hit| {
+                                format!(
+                                    "claim {} similarity {:.2} Lv {}: {}",
+                                    hit.claim.id,
+                                    hit.similarity,
+                                    hit.claim.standing.tier,
+                                    hit.claim.statement
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    let wm = store.current_watermark()?;
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "probe",
+                            "probe": probe,
+                            "watermark": wm,
+                        }),
+                    )
+                }
 
-            "scratch" => {
-                let body = args
-                    .body
-                    .ok_or_else(|| SdkError::InvalidArgument("scratch requires `body`".into()))?;
-                let entry = store.scratch(&auth, body)?;
-                (
-                    format!(
-                        "Recorded scratch entry {} [wm={}].",
-                        entry.id, entry.watermark
-                    ),
-                    serde_json::json!({
-                        "op": "scratch",
-                        "entry": entry,
-                        "watermark": entry.watermark,
-                    }),
-                )
-            }
+                "claim" => {
+                    if let Some(stmt_text) = args.statement.or(args.claim) {
+                        let tier = args.level.unwrap_or(1);
+                        let created = store.create_claim(
+                            &auth,
+                            stmt_text,
+                            tier,
+                            &scopes_vec,
+                            &args.distinct.unwrap_or_default(),
+                        )?;
+                        let txt = format!(
+                            "Created claim {} Lv {} [wm={}]: {}",
+                            created.id, created.standing.tier, created.watermark, created.statement
+                        );
+                        (
+                            txt,
+                            serde_json::json!({
+                                "op": "claim",
+                                "claimId": created.id,
+                                "standing": created.standing,
+                                "claim": created,
+                                "watermark": created.watermark,
+                            }),
+                        )
+                    } else {
+                        let _ = store.whoami(&auth)?;
+                        let cid = args.id.or(args.claim_id).ok_or_else(|| {
+                            SdkError::InvalidArgument(
+                            "claim op requires `id` (to read) or `claim`/`statement` (to create)"
+                                .into(),
+                        )
+                        })?;
+                        let view = store.get_claim(cid)?;
+                        let txt = format!(
+                            "Claim {}: {}\nLv {}{}",
+                            view.claim.id,
+                            view.claim.statement,
+                            view.claim.standing.tier,
+                            if view.claim.standing.contested {
+                                " contested"
+                            } else {
+                                ""
+                            }
+                        );
+                        let wm = store.current_watermark()?;
+                        (
+                            txt,
+                            serde_json::json!({
+                                "op": "claim",
+                                "claimId": view.claim.id,
+                                "standing": view.claim.standing,
+                                "view": view,
+                                "watermark": wm,
+                            }),
+                        )
+                    }
+                }
 
-            "blob" => {
-                let body = args
-                    .body
-                    .ok_or_else(|| SdkError::InvalidArgument("blob requires `body`".into()))?;
-                let mime = args.mime.as_deref().unwrap_or("text/plain; charset=utf-8");
-                let blob = store.put_blob(&auth, body.as_bytes(), mime)?;
-                (
-                    format!(
-                        "Stored blob {} ({} bytes); reference it as blob:{}.",
-                        blob.hash, blob.size, blob.hash
-                    ),
-                    serde_json::json!({
-                        "op": "blob",
-                        "hash": blob.hash,
-                        "size": blob.size,
-                        "watermark": blob.watermark,
-                    }),
-                )
-            }
+                "turf" => {
+                    let _ = store.whoami(&auth)?;
+                    let filters = match (args.paths, scopes_vec.is_empty()) {
+                        (Some(ps), _) => Some(ps),
+                        (None, false) => Some(scopes_vec),
+                        (None, true) => None,
+                    };
+                    let turf = store.turf(filters.as_deref())?;
+                    let mut lines = Vec::new();
+                    for lock in &turf.locks {
+                        lines.push(format!(
+                            "Lock {}: {}, stale={}",
+                            lock.scope, lock.holder, lock.stale
+                        ));
+                    }
+                    for hold in &turf.holds {
+                        lines.push(format!(
+                            "Hold {}: {} ({})",
+                            hold.scope, hold.holder, hold.reason
+                        ));
+                    }
+                    for halt in &turf.halts {
+                        lines.push(format!("Halt {}: by {}", halt.scope, halt.halted_by));
+                    }
+                    for rfc in &turf.rfcs {
+                        lines.push(format!(
+                            "RFC {} {}: {} ({})",
+                            rfc.id, rfc.scope, rfc.action, rfc.phase
+                        ));
+                    }
+                    let txt = if lines.is_empty() {
+                        "No locks, holds, halts, or RFCs.".to_owned()
+                    } else {
+                        lines.join("\n")
+                    };
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "turf",
+                            "turf": turf,
+                            "watermark": turf.watermark,
+                        }),
+                    )
+                }
 
-            other => {
-                return Err(SdkError::InvalidArgument(format!(
-                    "unsupported board operation `{other}`"
-                )));
-            }
-        };
+                "may_write" => {
+                    let raw_target = args
+                        .path
+                        .or(args.symbol)
+                        .or_else(|| scopes_vec.into_iter().next())
+                        .ok_or_else(|| {
+                            SdkError::InvalidArgument(
+                                "may_write requires `path`, `symbol`, or `scope`".into(),
+                            )
+                        })?;
+                    let decision = store.may_write(&auth, raw_target)?;
+                    let txt = if decision.reasons.is_empty() {
+                        format!("Allowed: {}", decision.allowed)
+                    } else {
+                        format!(
+                            "Allowed: {}\n{}",
+                            decision.allowed,
+                            decision.reasons.join("\n")
+                        )
+                    };
+                    (
+                        txt,
+                        serde_json::json!({
+                            "op": "may_write",
+                            "allowed": decision.allowed,
+                            "agent": decision.agent,
+                            "target_scope": decision.target_scope,
+                            "block_reasons": decision.block_reasons,
+                            "reasons": decision.reasons,
+                            "watermark": decision.watermark,
+                        }),
+                    )
+                }
+
+                "vote" => {
+                    let pid = args.post_id.or(args.id).ok_or_else(|| {
+                        SdkError::InvalidArgument("vote requires `post_id`".into())
+                    })?;
+                    let karma = args.karma.ok_or_else(|| {
+                        SdkError::InvalidArgument("vote requires `karma` (-1, 0, or 1)".into())
+                    })?;
+                    let wm = store.vote(&auth, pid, karma, args.agreement)?;
+                    (
+                        format!("Voted on post {pid} [wm={wm}]."),
+                        serde_json::json!({
+                            "op": "vote",
+                            "postId": pid,
+                            "watermark": wm,
+                        }),
+                    )
+                }
+
+                "watch" | "unwatch" => {
+                    let kind_raw = args.kind.ok_or_else(|| {
+                        SdkError::InvalidArgument(format!("{op} requires `kind`"))
+                    })?;
+                    let kind = WatchKind::parse(&kind_raw)?;
+                    let tid = args
+                        .id
+                        .ok_or_else(|| SdkError::InvalidArgument(format!("{op} requires `id`")))?;
+                    let wm = if op == "watch" {
+                        store.watch(&auth, kind, tid)?
+                    } else {
+                        store.unwatch(&auth, kind, tid)?
+                    };
+                    let label = if op == "watch" {
+                        "Watching"
+                    } else {
+                        "Unwatched"
+                    };
+                    (
+                        format!("{label} {}:{tid} [wm={wm}].", kind.as_str()),
+                        serde_json::json!({
+                            "op": op,
+                            "kind": kind.as_str(),
+                            "id": tid,
+                            "watermark": wm,
+                        }),
+                    )
+                }
+
+                "scratch" => {
+                    let body = args.body.ok_or_else(|| {
+                        SdkError::InvalidArgument("scratch requires `body`".into())
+                    })?;
+                    let entry = store.scratch(&auth, body)?;
+                    (
+                        format!(
+                            "Recorded scratch entry {} [wm={}].",
+                            entry.id, entry.watermark
+                        ),
+                        serde_json::json!({
+                            "op": "scratch",
+                            "entry": entry,
+                            "watermark": entry.watermark,
+                        }),
+                    )
+                }
+
+                "blob" => {
+                    let body = args
+                        .body
+                        .ok_or_else(|| SdkError::InvalidArgument("blob requires `body`".into()))?;
+                    let mime = args.mime.as_deref().unwrap_or("text/plain; charset=utf-8");
+                    let blob = store.put_blob(&auth, body.as_bytes(), mime)?;
+                    (
+                        format!(
+                            "Stored blob {} ({} bytes); reference it as blob:{}.",
+                            blob.hash, blob.size, blob.hash
+                        ),
+                        serde_json::json!({
+                            "op": "blob",
+                            "hash": blob.hash,
+                            "size": blob.size,
+                            "watermark": blob.watermark,
+                        }),
+                    )
+                }
+
+                other => {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "unsupported board operation `{other}`"
+                    )));
+                }
+            };
 
         let bounded_text = truncate_chars(&text, BOARD_TOOL_TEXT_CAP);
         Ok(ToolOutput {

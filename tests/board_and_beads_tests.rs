@@ -249,15 +249,15 @@ fn test_2_board_dibs_turf_locking_and_halt_unhalt_freeze() {
         .may_write(&agent_a.clone().into(), "path:src/auth.rs")
         .unwrap();
     assert!(a_perm.allowed);
-    assert!(a_perm.block_reasons.is_empty());
+    assert_eq!(a_perm.block_reasons, [] as [WriteBlockReason; 0]);
 
     // Agent B is blocked on both `path:src/auth.rs` and sub-symbol `sym:src/auth.rs#login`
     let b_perm = store
         .may_write(&agent_b.clone().into(), "path:src/auth.rs")
         .unwrap();
     assert!(!b_perm.allowed);
-    assert!(b_perm.block_reasons.iter().any(|r| matches!(
-        r,
+    assert!(b_perm.block_reasons.iter().any(|reason| matches!(
+        reason,
         WriteBlockReason::BlockedByDibs { holder, .. } if holder == agent_a.handle()
     )));
 
@@ -304,8 +304,8 @@ fn test_2_board_dibs_turf_locking_and_halt_unhalt_freeze() {
         .may_write(&agent_b.clone().into(), "path:src/kernel.rs")
         .unwrap();
     assert!(!b_kernel.allowed);
-    assert!(b_kernel.block_reasons.iter().any(|r| matches!(
-        r,
+    assert!(b_kernel.block_reasons.iter().any(|reason| matches!(
+        reason,
         WriteBlockReason::BlockedByDibs { holder, .. } if holder == agent_a.handle()
     )));
 
@@ -333,7 +333,7 @@ fn test_2_board_dibs_turf_locking_and_halt_unhalt_freeze() {
         assert!(
             dec.block_reasons
                 .iter()
-                .any(|r| matches!(r, WriteBlockReason::BlockedByHalt { .. }))
+                .any(|reason| matches!(reason, WriteBlockReason::BlockedByHalt { .. }))
         );
     }
 
@@ -481,7 +481,10 @@ fn test_3_epistemic_claims_debunk_contested_fts5_search_and_rollup_provenance() 
             ..Default::default()
         })
         .unwrap();
-    assert!(uncontested_during_debunk.is_empty());
+    assert_eq!(
+        uncontested_during_debunk,
+        [] as [oms_tool_board::BoardSearchHit; 0]
+    );
 
     // Alice (neither debunk author nor moderator) cannot DISMISS-DEBUNK Bob's challenge
     let mut unauthorized_dismiss = PostRequest::new(
@@ -621,7 +624,7 @@ fn test_3_epistemic_claims_debunk_contested_fts5_search_and_rollup_provenance() 
         .brief(&bob.into(), &["path:src/storage.rs".to_owned()])
         .unwrap();
     assert_eq!(
-        briefing.latest_rollup.as_ref().map(|p| p.id),
+        briefing.latest_rollup.as_ref().map(|post| post.id),
         Some(rollup_post.id)
     );
 }
@@ -720,11 +723,9 @@ fn test_4_board_mentions_watched_thread_inbox_and_watermark_ack() {
     store
         .ack(&watcher.clone().into(), &[p_mention.id], None)
         .unwrap();
-    assert!(
-        store
-            .inbox(&watcher.into(), None, 50, 0)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.inbox(&watcher.into(), None, 50, 0).unwrap(),
+        [] as [oms_tool_board::InboxItem; 0]
     );
 }
 
@@ -792,7 +793,7 @@ fn test_5_board_rfc_rulings_queries_xref_and_obsolete() {
     assert!(
         turf.rfcs
             .iter()
-            .any(|r| r.id == rfc2_id && r.phase == "nacked")
+            .any(|rfc| rfc.id == rfc2_id && rfc.phase == "nacked")
     );
 
     // ASK -> VOLUNTEER -> ANSWER lifecycle
@@ -844,8 +845,12 @@ fn test_5_board_rfc_rulings_queries_xref_and_obsolete() {
             ..Default::default()
         })
         .unwrap();
-    assert!(active_posts.iter().all(|h| h.id != ans_post.id));
-    assert!(active_posts.iter().any(|h| h.id == replacement.id));
+    assert!(active_posts.iter().all(|header| header.id != ans_post.id));
+    assert!(
+        active_posts
+            .iter()
+            .any(|header| header.id == replacement.id)
+    );
 }
 
 // ============================================================================
@@ -945,7 +950,7 @@ fn test_6_beads_lifecycle_ready_vs_blocked_auto_promotion_memory_and_paging() {
     assert_eq!(blocked_initial[1].blocked_by[0].id, "bd-3");
 
     // Close blocker `bd-2` -> automatically promotes `bd-3` (P0!) to the front of `ready`!
-    repo.close(&[t1.id.clone()], Some("WAL schema verified"))
+    repo.close(std::slice::from_ref(&t1.id), Some("WAL schema verified"))
         .unwrap();
 
     let ready_after_t1 = repo.ready(50, 0).unwrap();
@@ -961,9 +966,12 @@ fn test_6_beads_lifecycle_ready_vs_blocked_auto_promotion_memory_and_paging() {
     assert_eq!(blocked_after_t1[0].id, "bd-4");
 
     // Close `bd-3` -> promotes `bd-4` into `ready`, leaving `blocked` empty!
-    repo.close(&[t2.id.clone()], Some("DFS cycle check landed"))
+    repo.close(std::slice::from_ref(&t2.id), Some("DFS cycle check landed"))
         .unwrap();
-    assert!(repo.blocked(50, 0).unwrap().is_empty());
+    assert_eq!(
+        repo.blocked(50, 0).unwrap(),
+        [] as [oms_tool_board::BeadsIssue; 0]
+    );
     let ready_after_t2: Vec<String> = repo
         .ready(50, 0)
         .unwrap()
@@ -1089,12 +1097,12 @@ fn test_7_beads_atomic_claim_contention_fails_closed_without_overwriting_assigne
     let mut winners = Vec::new();
     let mut rejections = 0_usize;
 
-    std::thread::scope(|s| {
+    std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for idx in 0..8 {
             let root = tmp.path().to_path_buf();
             let bar = Arc::clone(&barrier);
-            handles.push(s.spawn(move || {
+            handles.push(scope.spawn(move || {
                 let worker_repo = BeadsRepository::open(root).unwrap();
                 let actor = format!("worker-{idx}");
                 bar.wait();
@@ -1106,8 +1114,8 @@ fn test_7_beads_atomic_claim_contention_fails_closed_without_overwriting_assigne
                 })
             }));
         }
-        for h in handles {
-            match h.join().expect("worker thread panicked") {
+        for handle in handles {
+            match handle.join().expect("worker thread panicked") {
                 Ok(issue) => winners.push(issue.assignee.unwrap()),
                 Err(BeadsError::AlreadyClaimed { id, .. }) => {
                     assert_eq!(id, "bd-2");
@@ -1133,19 +1141,19 @@ fn test_8_beads_dag_cycle_detection_rejects_self_loops_and_cycles_fail_closed() 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
 
-    let a = repo
+    let task_a = repo
         .create(CreateIssueInput::new("Task A", "arch"))
         .unwrap();
-    let b = repo
+    let task_b = repo
         .create(CreateIssueInput::new("Task B", "arch"))
         .unwrap();
-    let c = repo
+    let task_c = repo
         .create(CreateIssueInput::new("Task C", "arch"))
         .unwrap();
 
     // Self-loop `A -> A` rejected fail-closed
     let self_loop = repo
-        .dep_add(&a.id, &a.id, "blocks", "arch")
+        .dep_add(&task_a.id, &task_a.id, "blocks", "arch")
         .expect_err("self-loop must fail closed");
     assert!(matches!(
         self_loop,
@@ -1153,12 +1161,18 @@ fn test_8_beads_dag_cycle_detection_rejects_self_loops_and_cycles_fail_closed() 
     ));
 
     // Build chain `A -> B` and `B -> C`
-    assert!(repo.dep_add(&a.id, &b.id, "blocks", "arch").unwrap());
-    assert!(repo.dep_add(&b.id, &c.id, "blocks", "arch").unwrap());
+    assert!(
+        repo.dep_add(&task_a.id, &task_b.id, "blocks", "arch")
+            .unwrap()
+    );
+    assert!(
+        repo.dep_add(&task_b.id, &task_c.id, "blocks", "arch")
+            .unwrap()
+    );
 
     // Attempting `dep_add(C -> A)` closes cycle `C -> A -> B -> C` -> rejected fail-closed!
     let cycle_err = repo
-        .dep_add(&c.id, &a.id, "blocks", "arch")
+        .dep_add(&task_c.id, &task_a.id, "blocks", "arch")
         .expect_err("3-node cycle C -> A -> B -> C must fail closed");
     match cycle_err {
         BeadsError::DependencyCycleDetected {
@@ -1166,19 +1180,27 @@ fn test_8_beads_dag_cycle_detection_rejects_self_loops_and_cycles_fail_closed() 
             blocker_id,
             cycle_path,
         } => {
-            assert_eq!(child_id, c.id);
-            assert_eq!(blocker_id, a.id);
+            assert_eq!(child_id, task_c.id);
+            assert_eq!(blocker_id, task_a.id);
             assert_eq!(
                 cycle_path,
-                vec![c.id.clone(), a.id.clone(), b.id.clone(), c.id.clone()]
+                vec![
+                    task_c.id.clone(),
+                    task_a.id.clone(),
+                    task_b.id.clone(),
+                    task_c.id.clone()
+                ]
             );
         }
         other => panic!("expected DependencyCycleDetected, got {other:?}"),
     }
 
     // Verify `C` remains completely unblocked and ready (`stats.cycles == 0`)
-    let c_hydrated = repo.show(&[c.id.clone()]).unwrap();
-    assert!(c_hydrated[0].dependencies.is_empty());
+    let c_hydrated = repo.show(std::slice::from_ref(&task_c.id)).unwrap();
+    assert_eq!(
+        c_hydrated[0].dependencies,
+        [] as [oms_tool_board::BeadsDependency; 0]
+    );
     assert_eq!(repo.stats().unwrap().cycles, 0);
 }
 
@@ -1201,13 +1223,13 @@ async fn test_9_manifest_contract_and_in_process_governance_pack_router() {
         iface
             .capabilities
             .iter()
-            .any(|c| matches!(c, CapabilitySpec::FsRead { .. }))
+            .any(|capability| matches!(capability, CapabilitySpec::FsRead { .. }))
     );
     assert!(
         iface
             .capabilities
             .iter()
-            .any(|c| matches!(c, CapabilitySpec::FsWrite { .. }))
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }))
     );
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1217,9 +1239,9 @@ async fn test_9_manifest_contract_and_in_process_governance_pack_router() {
     assert_eq!(descriptors.len(), 2);
     assert_eq!(descriptors[0].tool_id, BEADS_TOOL_ID);
     assert_eq!(descriptors[1].tool_id, BOARD_TOOL_ID);
-    for d in &descriptors {
-        assert_eq!(d.mount_mode, MountMode::TopLevel);
-        assert_eq!(d.speculation_class, SpeculationClass::None);
+    for descriptor in &descriptors {
+        assert_eq!(descriptor.mount_mode, MountMode::TopLevel);
+        assert_eq!(descriptor.speculation_class, SpeculationClass::None);
     }
 
     // Verify ToolExecutor trait objects work directly for both BoardToolExecutor and BeadsToolExecutor
@@ -1323,7 +1345,7 @@ async fn test_10_confined_protobuf_stdio_rpc_server_roundtrip_board_and_beads() 
 
     // 1. `tool.list` returns BOTH `beads` and `board`
     let tools = client.list_tools().await.expect("list_tools over RPC");
-    let tool_ids: Vec<&str> = tools.iter().map(|t| t.tool_id.as_str()).collect();
+    let tool_ids: Vec<&str> = tools.iter().map(|tool| tool.tool_id.as_str()).collect();
     assert_eq!(tool_ids, vec![BEADS_TOOL_ID, BOARD_TOOL_ID]);
 
     // 2. Execute `board` operations over confined RPC (`whoami`, `new_thread`, `DIBS`, `may_write`, `search`)
@@ -1559,7 +1581,7 @@ async fn test_11_zero_capability_landlock_seccomp_handshake_succeeds() {
 
     assert_eq!(client.peer_info().module_id, MODULE_ID);
     let tools = client.list_tools().await.expect("zero-cap tool.list");
-    let tool_ids: Vec<&str> = tools.iter().map(|t| t.tool_id.as_str()).collect();
+    let tool_ids: Vec<&str> = tools.iter().map(|tool| tool.tool_id.as_str()).collect();
     assert_eq!(tool_ids, vec![BEADS_TOOL_ID, BOARD_TOOL_ID]);
 
     client.shutdown();
@@ -1623,8 +1645,8 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
     // 1. Writes on `board:2` (whole-board AND file-level) MUST be blocked by HALT.
     let b2_whole = store.may_write(&agent_b.clone().into(), "board:2").unwrap();
     assert!(!b2_whole.allowed);
-    assert!(b2_whole.block_reasons.iter().any(|r| matches!(
-        r,
+    assert!(b2_whole.block_reasons.iter().any(|reason| matches!(
+        reason,
         WriteBlockReason::BlockedByHalt { scope, .. } if scope == "board:2"
     )));
 
@@ -1636,7 +1658,7 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
         b2_file
             .block_reasons
             .iter()
-            .any(|r| matches!(r, WriteBlockReason::BlockedByHalt { .. }))
+            .any(|reason| matches!(reason, WriteBlockReason::BlockedByHalt { .. }))
     );
 
     // 2. Writes on `board:1` (whole-board AND file-level) MUST NOT be falsely blocked!
@@ -1720,7 +1742,7 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
     assert!(b2_whole_after_unhalt
         .block_reasons
         .iter()
-        .all(|r| matches!(r, WriteBlockReason::BlockedByDibs { holder, .. } if holder == agent_a.handle())));
+        .all(|reason| matches!(reason, WriteBlockReason::BlockedByDibs { holder, .. } if holder == agent_a.handle())));
 
     let mut dibs_after_unhalt =
         PostRequest::new(t2.id, PostType::Dibs, "Acquire DIBS after board:2 unhalt");
@@ -1892,7 +1914,7 @@ fn test_14_beads_prevents_foreign_claim_hijacking_and_auto_migrates_rev() {
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            r#"
+            r"
             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO meta (key, value) VALUES ('issue_prefix', 'bd'), ('next_issue_seq', '2');
             CREATE TABLE issues (
@@ -1932,7 +1954,7 @@ fn test_14_beads_prevents_foreign_claim_hijacking_and_auto_migrates_rev() {
             INSERT INTO issues (id, title, status, priority, issue_type, created_at, created_by, updated_at)
             VALUES ('bd-1', 'Legacy v4 issue', 'open', 1, 'task', '2026-01-01T00:00:00.000Z', 'lead', '2026-01-01T00:00:00.000Z');
             PRAGMA user_version = 4;
-            "#,
+            ",
         )
         .unwrap();
     }
@@ -2057,19 +2079,19 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
 
-    let a = repo
+    let node_a = repo
         .create(CreateIssueInput::new("Node A", "arch"))
         .unwrap();
-    let b = repo
+    let node_b = repo
         .create(CreateIssueInput::new("Node B", "arch"))
         .unwrap();
-    let c = repo
+    let node_c = repo
         .create(CreateIssueInput::new("Node C", "arch"))
         .unwrap();
-    let d = repo
+    let node_d = repo
         .create(CreateIssueInput::new("Node D", "arch"))
         .unwrap();
-    let e = repo
+    let node_e = repo
         .create(CreateIssueInput::new("Node E (independent)", "arch"))
         .unwrap();
     let deferred = repo
@@ -2084,18 +2106,30 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
     .unwrap();
 
     // Build chain A -> B -> C -> D plus diamond edge A -> C (valid DAG).
-    assert!(repo.dep_add(&a.id, &b.id, "blocks", "arch").unwrap());
-    assert!(repo.dep_add(&b.id, &c.id, "blocks", "arch").unwrap());
-    assert!(repo.dep_add(&c.id, &d.id, "blocks", "arch").unwrap());
-    assert!(repo.dep_add(&a.id, &c.id, "blocks", "arch").unwrap());
+    assert!(
+        repo.dep_add(&node_a.id, &node_b.id, "blocks", "arch")
+            .unwrap()
+    );
+    assert!(
+        repo.dep_add(&node_b.id, &node_c.id, "blocks", "arch")
+            .unwrap()
+    );
+    assert!(
+        repo.dep_add(&node_c.id, &node_d.id, "blocks", "arch")
+            .unwrap()
+    );
+    assert!(
+        repo.dep_add(&node_a.id, &node_c.id, "blocks", "arch")
+            .unwrap()
+    );
 
     // Self-loop and 4-hop cycle D -> A -> B -> C -> D rejected by Verus `check_edge_would_create_cycle`.
     assert!(matches!(
-        repo.dep_add(&d.id, &d.id, "blocks", "arch"),
+        repo.dep_add(&node_d.id, &node_d.id, "blocks", "arch"),
         Err(BeadsError::DependencyCycleDetected { .. })
     ));
     let long_cycle = repo
-        .dep_add(&d.id, &a.id, "blocks", "arch")
+        .dep_add(&node_d.id, &node_a.id, "blocks", "arch")
         .expect_err("4-hop cycle D -> A must fail closed");
     match long_cycle {
         BeadsError::DependencyCycleDetected {
@@ -2103,10 +2137,10 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
             blocker_id,
             cycle_path,
         } => {
-            assert_eq!(child_id, d.id);
-            assert_eq!(blocker_id, a.id);
-            assert_eq!(cycle_path.first(), Some(&d.id));
-            assert_eq!(cycle_path.last(), Some(&d.id));
+            assert_eq!(child_id, node_d.id);
+            assert_eq!(blocker_id, node_a.id);
+            assert_eq!(cycle_path.first(), Some(&node_d.id));
+            assert_eq!(cycle_path.last(), Some(&node_d.id));
             assert!(cycle_path.len() >= 4);
         }
         other => panic!("expected DependencyCycleDetected, got {other:?}"),
@@ -2125,19 +2159,23 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
         .into_iter()
         .map(|i| i.id)
         .collect();
-    assert_eq!(ready, vec![d.id.clone(), e.id.clone()]);
-    assert_eq!(blocked, vec![a.id.clone(), b.id.clone(), c.id.clone()]);
+    assert_eq!(ready, vec![node_d.id.clone(), node_e.id.clone()]);
+    assert_eq!(
+        blocked,
+        vec![node_a.id.clone(), node_b.id.clone(), node_c.id.clone()]
+    );
     assert!(!ready.contains(&deferred.id));
     assert!(!blocked.contains(&deferred.id));
-    for r in &ready {
+    for ready_id in &ready {
         assert!(
-            !blocked.contains(r),
+            !blocked.contains(ready_id),
             "ready and blocked must be strictly disjoint"
         );
     }
 
     // Close D -> promotes C to ready, while A and B stay blocked!
-    repo.close(&[d.id.clone()], Some("done D")).unwrap();
+    repo.close(std::slice::from_ref(&node_d.id), Some("done D"))
+        .unwrap();
     let ready_2: Vec<String> = repo
         .ready(50, 0)
         .unwrap()
@@ -2150,8 +2188,8 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
         .into_iter()
         .map(|i| i.id)
         .collect();
-    assert_eq!(ready_2, vec![c.id.clone(), e.id.clone()]);
-    assert_eq!(blocked_2, vec![a.id.clone(), b.id.clone()]);
+    assert_eq!(ready_2, vec![node_c.id.clone(), node_e.id.clone()]);
+    assert_eq!(blocked_2, vec![node_a.id.clone(), node_b.id.clone()]);
 
     // Verify Verus `compute_page_bounds` end-to-end via `page_characters`, `show_field_paged`, and `memory_paged`.
     let empty_page = page_characters("empty", "", 0, 8_000).unwrap();
@@ -2175,28 +2213,28 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
 
     let big_body = "x".repeat(16_005);
     repo.update(UpdateIssueInput {
-        id: e.id.clone(),
+        id: node_e.id.clone(),
         description: Some(big_body.clone()),
         actor: "arch".to_owned(),
         ..Default::default()
     })
     .unwrap();
     let (_, p1) = repo
-        .show_field_paged(&e.id, BeadsShowField::Description, 0)
+        .show_field_paged(&node_e.id, BeadsShowField::Description, 0)
         .unwrap();
     assert_eq!(
         (p1.offset, p1.end_offset, p1.next_offset),
         (0, 8_000, Some(8_000))
     );
     let (_, p2) = repo
-        .show_field_paged(&e.id, BeadsShowField::Description, 8_000)
+        .show_field_paged(&node_e.id, BeadsShowField::Description, 8_000)
         .unwrap();
     assert_eq!(
         (p2.offset, p2.end_offset, p2.next_offset),
         (8_000, 16_000, Some(16_000))
     );
     let (_, p3) = repo
-        .show_field_paged(&e.id, BeadsShowField::Description, 16_000)
+        .show_field_paged(&node_e.id, BeadsShowField::Description, 16_000)
         .unwrap();
     assert_eq!(
         (p3.offset, p3.end_offset, p3.next_offset),
@@ -2298,7 +2336,7 @@ fn m23_ready_frontier_orders_by_verified_effective_priority() {
     assert_eq!(ready[1].priority, 4);
 
     // Ensure `show()` keeps `effective_priority: None` omitted from JSON serialization.
-    let shown = &repo.show(&[urgent_p0.id.clone()]).unwrap()[0];
+    let shown = &repo.show(std::slice::from_ref(&urgent_p0.id)).unwrap()[0];
     assert_eq!(shown.effective_priority, None);
     let shown_json = serde_json::to_value(shown).unwrap();
     assert!(shown_json.get("effective_priority").is_none());
@@ -2325,23 +2363,23 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
     assert_eq!(created.rev, 1);
 
     // Two concurrent readers both observe revision `r = 1`.
-    let reader_a = &repo.show(&[created.id.clone()]).unwrap()[0];
-    let reader_b = &repo.show(&[created.id.clone()]).unwrap()[0];
-    let r = reader_a.rev;
-    assert_eq!(r, 1);
-    assert_eq!(reader_b.rev, r);
+    let reader_a = &repo.show(std::slice::from_ref(&created.id)).unwrap()[0];
+    let reader_b = &repo.show(std::slice::from_ref(&created.id)).unwrap()[0];
+    let base_rev = reader_a.rev;
+    assert_eq!(base_rev, 1);
+    assert_eq!(reader_b.rev, base_rev);
 
     // Reader A updates title with matching `expected_rev: Some(r)` -> succeeds, rev becomes r + 1.
     let updated_a = repo
         .update(UpdateIssueInput {
             id: created.id.clone(),
             title: Some("Reader A committed update".to_owned()),
-            expected_rev: Some(r),
+            expected_rev: Some(base_rev),
             actor: "reader-A".to_owned(),
             ..Default::default()
         })
         .expect("matching expected_rev must succeed");
-    assert_eq!(updated_a.rev, r + 1);
+    assert_eq!(updated_a.rev, base_rev + 1);
     assert_eq!(updated_a.title, "Reader A committed update");
 
     // Reader B submits a field update with stale `expected_rev: Some(r)` -> rejected with StaleRevision!
@@ -2350,7 +2388,7 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
             id: created.id.clone(),
             title: Some("Stale Reader B overwrite MUST NOT persist".to_owned()),
             notes: Some("Stale note MUST NOT persist".to_owned()),
-            expected_rev: Some(r),
+            expected_rev: Some(base_rev),
             actor: "reader-B".to_owned(),
             ..Default::default()
         })
@@ -2359,14 +2397,14 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
         matches!(
             stale_field,
             BeadsError::StaleRevision { ref id, expected, actual }
-                if id == &created.id && expected == r && actual == r + 1
+                if id == &created.id && expected == base_rev && actual == base_rev + 1
         ),
         "expected StaleRevision, got {stale_field:?}"
     );
 
     // Verify DB was NOT mutated by Reader B!
-    let after_stale = &repo.show(&[created.id.clone()]).unwrap()[0];
-    assert_eq!(after_stale.rev, r + 1);
+    let after_stale = &repo.show(std::slice::from_ref(&created.id)).unwrap()[0];
+    assert_eq!(after_stale.rev, base_rev + 1);
     assert_eq!(after_stale.title, "Reader A committed update");
     assert_eq!(after_stale.notes, None);
 
@@ -2375,7 +2413,7 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
         .update(UpdateIssueInput {
             id: created.id.clone(),
             claim: Some(true),
-            expected_rev: Some(r),
+            expected_rev: Some(base_rev),
             actor: "reader-B".to_owned(),
             ..Default::default()
         })
@@ -2383,7 +2421,7 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
     assert!(matches!(
         stale_claim,
         BeadsError::StaleRevision { ref id, expected, actual }
-            if id == &created.id && expected == r && actual == r + 1
+            if id == &created.id && expected == base_rev && actual == base_rev + 1
     ));
 
     // Reader A claims with current rev `r + 1` -> succeeds (`r + 2`).
@@ -2391,12 +2429,12 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
         .update(UpdateIssueInput {
             id: created.id.clone(),
             claim: Some(true),
-            expected_rev: Some(r + 1),
+            expected_rev: Some(base_rev + 1),
             actor: "reader-A".to_owned(),
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(claimed.rev, r + 2);
+    assert_eq!(claimed.rev, base_rev + 2);
     assert_eq!(claimed.status, BeadsIssueStatus::InProgress);
 
     // Stale `expected_rev` on release (`claim: Some(false)`), close (`status: Closed`), and reopen (`status: Open`) all fail closed!
@@ -2404,28 +2442,28 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
         .update(UpdateIssueInput {
             id: created.id.clone(),
             claim: Some(false),
-            expected_rev: Some(r + 1),
+            expected_rev: Some(base_rev + 1),
             actor: "reader-A".to_owned(),
             ..Default::default()
         })
         .expect_err("stale expected_rev on release must fail closed");
     assert!(matches!(
         stale_release,
-        BeadsError::StaleRevision { expected, actual, .. } if expected == r + 1 && actual == r + 2
+        BeadsError::StaleRevision { expected, actual, .. } if expected == base_rev + 1 && actual == base_rev + 2
     ));
 
     let stale_close = repo
         .update(UpdateIssueInput {
             id: created.id.clone(),
             status: Some(BeadsIssueStatus::Closed),
-            expected_rev: Some(r + 1),
+            expected_rev: Some(base_rev + 1),
             actor: "reader-A".to_owned(),
             ..Default::default()
         })
         .expect_err("stale expected_rev on close must fail closed");
     assert!(matches!(
         stale_close,
-        BeadsError::StaleRevision { expected, actual, .. } if expected == r + 1 && actual == r + 2
+        BeadsError::StaleRevision { expected, actual, .. } if expected == base_rev + 1 && actual == base_rev + 2
     ));
 
     // Matching rev close (`r + 2 -> r + 3`) succeeds, then stale reopen (`r + 2`) fails, matching reopen (`r + 3 -> r + 4`) succeeds.
@@ -2433,38 +2471,38 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
         .update(UpdateIssueInput {
             id: created.id.clone(),
             status: Some(BeadsIssueStatus::Closed),
-            expected_rev: Some(r + 2),
+            expected_rev: Some(base_rev + 2),
             actor: "reader-A".to_owned(),
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(closed.rev, r + 3);
+    assert_eq!(closed.rev, base_rev + 3);
     assert_eq!(closed.status, BeadsIssueStatus::Closed);
 
     let stale_reopen = repo
         .update(UpdateIssueInput {
             id: created.id.clone(),
             status: Some(BeadsIssueStatus::Open),
-            expected_rev: Some(r + 2),
+            expected_rev: Some(base_rev + 2),
             actor: "reader-A".to_owned(),
             ..Default::default()
         })
         .expect_err("stale expected_rev on reopen must fail closed");
     assert!(matches!(
         stale_reopen,
-        BeadsError::StaleRevision { expected, actual, .. } if expected == r + 2 && actual == r + 3
+        BeadsError::StaleRevision { expected, actual, .. } if expected == base_rev + 2 && actual == base_rev + 3
     ));
 
     let reopened = repo
         .update(UpdateIssueInput {
             id: created.id.clone(),
             status: Some(BeadsIssueStatus::Open),
-            expected_rev: Some(r + 3),
+            expected_rev: Some(base_rev + 3),
             actor: "reader-A".to_owned(),
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(reopened.rev, r + 4);
+    assert_eq!(reopened.rev, base_rev + 4);
     assert_eq!(reopened.status, BeadsIssueStatus::Open);
 
     // Verify `BeadsToolExecutor` advertises `expected_rev` in JSON schema and returns `SdkError::FenceConflict` on stale rev!
@@ -2484,7 +2522,7 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
                     "op": "update",
                     "id": created.id,
                     "title": "Stale tool update",
-                    "expected_rev": r + 3,
+                    "expected_rev": base_rev + 3,
                     "actor": "reader-B"
                 }),
             ),
@@ -2506,7 +2544,7 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
                     "op": "update",
                     "id": created.id,
                     "title": "Fresh tool CAS update",
-                    "expected_rev": r + 4,
+                    "expected_rev": base_rev + 4,
                     "actor": "reader-B"
                 }),
             ),
@@ -2514,7 +2552,7 @@ async fn m24_optimistic_cas_rejects_stale_caller_expected_rev() {
         )
         .await
         .expect("beads tool update with matching expected_rev must succeed");
-    assert_eq!(tool_ok.details_json["issue"]["rev"], r + 5);
+    assert_eq!(tool_ok.details_json["issue"]["rev"], base_rev + 5);
     assert_eq!(
         tool_ok.details_json["issue"]["title"],
         "Fresh tool CAS update"

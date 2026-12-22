@@ -419,7 +419,7 @@ pub struct UpdateIssueInput {
     pub actor: String,
 }
 
-const BEADS_DDL: &str = r#"
+const BEADS_DDL: &str = r"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -464,7 +464,7 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-"#;
+";
 
 /// Sanitize a requested issue ID prefix (defaults to `"bd"` when empty/non-alphabetic).
 pub fn sanitize_issue_prefix(raw: &str) -> String {
@@ -487,7 +487,7 @@ pub fn sanitize_issue_prefix(raw: &str) -> String {
             break;
         }
     }
-    let trimmed = out.trim_matches(|c| c == '-' || c == '_');
+    let trimmed = out.trim_matches(|ch| ch == '-' || ch == '_');
     if trimmed.is_empty() {
         "bd".to_owned()
     } else {
@@ -498,12 +498,16 @@ pub fn sanitize_issue_prefix(raw: &str) -> String {
 fn now_iso_timestamp() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0);
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0));
     format_unix_ms_iso(millis)
 }
 
 /// Pure-Rust RFC-3339 UTC millisecond formatter (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "u64 / 1000 fits i64; day-of-era is in 0..146097 and year-of-era in 0..400"
+)]
 fn format_unix_ms_iso(unix_ms: u64) -> String {
     let secs = (unix_ms / 1000) as i64;
     let millis = unix_ms % 1000;
@@ -521,11 +525,11 @@ fn format_unix_ms_iso(unix_ms: u64) -> String {
     let y = (yoe as i64) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
 
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 fn is_blocking_dep_type(dep_type: &str) -> bool {
@@ -539,11 +543,10 @@ fn validate_dep_type(raw: &str) -> Result<String, BeadsError> {
         || !trimmed
             .chars()
             .next()
-            .map(|c| c.is_ascii_lowercase())
-            .unwrap_or(false)
+            .is_some_and(|ch| ch.is_ascii_lowercase())
         || !trimmed
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
     {
         return Err(BeadsError::InvalidArgument(format!(
             "invalid dependency type `{raw}`"
@@ -587,7 +590,7 @@ impl std::fmt::Debug for BeadsRepository {
         f.debug_struct("BeadsRepository")
             .field("root", &self.root)
             .field("db_path", &self.db_path)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -602,18 +605,22 @@ impl BeadsRepository {
         fs::create_dir_all(&beads_dir)?;
         let gitignore_path = beads_dir.join(".gitignore");
         if !gitignore_path.exists() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the .gitignore is a convenience; initialization does not depend on it"
+            )]
             let _ = fs::write(&gitignore_path, "oms-beads.sqlite*\n");
         }
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
         let derived_prefix = match prefix {
-            Some(p) => sanitize_issue_prefix(p),
+            Some(requested) => sanitize_issue_prefix(requested),
             None => "bd".to_owned(),
         };
 
         let mut conn = open_sqlite_wal(&db_path)?;
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             if version > NATIVE_BEADS_SCHEMA_VERSION {
                 return Err(BeadsError::InvalidArgument(format!(
                     "Beads schema v{version} is newer than supported v{NATIVE_BEADS_SCHEMA_VERSION}"
@@ -661,7 +668,7 @@ impl BeadsRepository {
             return Err(BeadsError::NotInitialized(root));
         }
         let mut conn = open_sqlite_wal(&db_path)?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !(MIN_SUPPORTED_BEADS_SCHEMA_VERSION..=NATIVE_BEADS_SCHEMA_VERSION).contains(&version) {
             return Err(BeadsError::NotInitialized(root));
         }
@@ -699,14 +706,14 @@ impl BeadsRepository {
     /// Configured issue ID prefix (e.g. `"bd"`).
     pub fn prefix(&self) -> Result<String, BeadsError> {
         let guard = self.lock_conn()?;
-        let p: Option<String> = guard
+        let stored: Option<String> = guard
             .query_row(
                 "SELECT value FROM meta WHERE key = 'issue_prefix'",
                 [],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?;
-        Ok(p.unwrap_or_else(|| "bd".to_owned()))
+        Ok(stored.unwrap_or_else(|| "bd".to_owned()))
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, BeadsError> {
@@ -762,11 +769,11 @@ impl BeadsRepository {
             .parent
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|parent| !parent.is_empty())
         {
-            Some(p) => {
-                require_issue_exists(&tx, p)?;
-                Some(p.to_owned())
+            Some(parent) => {
+                require_issue_exists(&tx, parent)?;
+                Some(parent.to_owned())
             }
             None => None,
         };
@@ -819,6 +826,10 @@ impl BeadsRepository {
     /// When `claim == Some(true)`, sets `assignee = actor` and `status = "in_progress"` ONLY if
     /// the issue is currently unassigned or already assigned to `actor`. Any concurrent claim
     /// by another actor is rejected fail-closed with [`BeadsError::AlreadyClaimed`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature used by callers that hand over the input"
+    )]
     pub fn update(&self, input: UpdateIssueInput) -> Result<BeadsIssue, BeadsError> {
         let id = input.id.trim().to_owned();
         if id.is_empty() {
@@ -841,9 +852,11 @@ impl BeadsRepository {
             ));
         }
 
-        if let Some(p) = input.priority {
-            KernelBeadPriority::new_checked(p).map_err(|_| {
-                BeadsError::InvalidArgument(format!("issue priority must be in 0..=4, got {p}"))
+        if let Some(requested_priority) = input.priority {
+            KernelBeadPriority::new_checked(requested_priority).map_err(|_| {
+                BeadsError::InvalidArgument(format!(
+                    "issue priority must be in 0..=4, got {requested_priority}"
+                ))
             })?;
         }
 
@@ -863,16 +876,16 @@ impl BeadsRepository {
             .query_row(
                 "SELECT seq, status, priority, issue_type, assignee, started_at, closed_at, rev FROM issues WHERE id = ?1",
                 params![id],
-                |r| {
+                |row| {
                     Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
@@ -948,7 +961,7 @@ impl BeadsRepository {
                     });
                 }
                 next_status = BeadsIssueStatus::InProgress;
-                next_assignee = actor.to_owned();
+                actor.clone_into(&mut next_assignee);
                 if next_started_at.is_none() {
                     next_started_at = Some(now.clone());
                 }
@@ -1024,16 +1037,22 @@ impl BeadsRepository {
                                     cur_priority,
                                     &cur_assignee,
                                 )?;
-                                let kerr = match requested_status {
+                                let outcome = match requested_status {
                                     BeadsIssueStatus::Closed => {
-                                        kernel_close_bead(&mut node, expected_rev).unwrap_err()
+                                        kernel_close_bead(&mut node, expected_rev)
                                     }
                                     _ => kernel_release_claim(
                                         &mut node,
                                         beads_agent_id(actor),
                                         expected_rev,
-                                    )
-                                    .unwrap_err(),
+                                    ),
+                                };
+                                let Err(kerr) = outcome else {
+                                    return Err(BeadsError::StaleRevision {
+                                        id,
+                                        expected: cas_expected_rev,
+                                        actual: cur_rev,
+                                    });
                                 };
                                 return Err(map_claim_kernel_error(
                                     kerr,
@@ -1054,6 +1073,10 @@ impl BeadsRepository {
                                     cur_priority,
                                     &cur_assignee,
                                 )?;
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "the claim is rejected below whatever the kernel returns"
+                                )]
                                 let _ = kernel_release_claim(
                                     &mut node,
                                     beads_agent_id(actor),
@@ -1203,7 +1226,7 @@ impl BeadsRepository {
                                 });
                             }
                             next_status = BeadsIssueStatus::InProgress;
-                            next_assignee = actor.to_owned();
+                            actor.clone_into(&mut next_assignee);
                             if next_started_at.is_none() {
                                 next_started_at = Some(now.clone());
                             }
@@ -1218,12 +1241,16 @@ impl BeadsRepository {
                                 cur_priority,
                                 &cur_assignee,
                             )?;
-                            let err = kernel_atomic_claim_bead(
+                            let Err(err) = kernel_atomic_claim_bead(
                                 &mut node,
                                 beads_agent_id(actor),
                                 expected_rev,
-                            )
-                            .unwrap_err();
+                            ) else {
+                                return Err(BeadsError::InvalidClaimState {
+                                    id,
+                                    status: cur_status_raw,
+                                });
+                            };
                             return Err(map_claim_kernel_error(
                                 err,
                                 &id,
@@ -1413,7 +1440,7 @@ impl BeadsRepository {
                 .query_row(
                     "SELECT seq, status, priority, issue_type, assignee, rev FROM issues WHERE id = ?1",
                     params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )
                 .optional()?
                 .ok_or_else(|| BeadsError::IssueNotFound(id.clone()))?;
@@ -1512,38 +1539,35 @@ impl BeadsRepository {
         offset: usize,
     ) -> Result<Vec<BeadsIssue>, BeadsError> {
         let guard = self.lock_conn()?;
-        let ids: Vec<String> = match status {
-            Some(st) => {
-                let mut stmt = guard.prepare(
-                    "SELECT id FROM issues WHERE status = ?1 ORDER BY priority ASC, seq ASC, id ASC LIMIT ?2 OFFSET ?3",
-                )?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            st.as_str(),
-                            i64::try_from(limit).unwrap_or(50),
-                            i64::try_from(offset).unwrap_or(0),
-                        ],
-                        |r| r.get(0),
-                    )?
-                    .collect::<Result<Vec<String>, _>>()?;
-                rows
-            }
-            None => {
-                let mut stmt = guard.prepare(
-                    "SELECT id FROM issues ORDER BY priority ASC, seq ASC, id ASC LIMIT ?1 OFFSET ?2",
-                )?;
-                let rows = stmt
-                    .query_map(
-                        params![
-                            i64::try_from(limit).unwrap_or(50),
-                            i64::try_from(offset).unwrap_or(0),
-                        ],
-                        |r| r.get(0),
-                    )?
-                    .collect::<Result<Vec<String>, _>>()?;
-                rows
-            }
+        let ids: Vec<String> = if let Some(st) = status {
+            let mut stmt = guard.prepare(
+                "SELECT id FROM issues WHERE status = ?1 ORDER BY priority ASC, seq ASC, id ASC LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        st.as_str(),
+                        i64::try_from(limit).unwrap_or(50),
+                        i64::try_from(offset).unwrap_or(0),
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<Result<Vec<String>, _>>()?;
+            rows
+        } else {
+            let mut stmt = guard.prepare(
+                "SELECT id FROM issues ORDER BY priority ASC, seq ASC, id ASC LIMIT ?1 OFFSET ?2",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        i64::try_from(limit).unwrap_or(50),
+                        i64::try_from(offset).unwrap_or(0),
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<Result<Vec<String>, _>>()?;
+            rows
         };
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -1556,6 +1580,10 @@ impl BeadsRepository {
     /// Verus-verified critical-path `effective_priority` (`0..=4`, ascending) via
     /// `oms_beads_kernel::dag::BeadsGraphState::compute_effective_priorities`, with deterministic
     /// tie-breakers `(original priority, created_at, seq, id)`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "kernel graph indices match `loaded.rows` one to one, and page bounds lie within the list"
+    )]
     pub fn ready(&self, limit: usize, offset: usize) -> Result<Vec<BeadsIssue>, BeadsError> {
         let guard = self.lock_conn()?;
         let loaded = load_beads_graph_state(&guard)?;
@@ -1565,12 +1593,12 @@ impl BeadsRepository {
             .into_iter()
             .filter(|&idx| loaded.graph.is_bead_ready(idx))
             .collect();
-        verified_ready.sort_by(|&a, &b| {
-            let ra = &loaded.rows[a];
-            let rb = &loaded.rows[b];
-            effective_priorities[a]
+        verified_ready.sort_by(|&left, &right| {
+            let ra = &loaded.rows[left];
+            let rb = &loaded.rows[right];
+            effective_priorities[left]
                 .0
-                .cmp(&effective_priorities[b].0)
+                .cmp(&effective_priorities[right].0)
                 .then_with(|| ra.priority.cmp(&rb.priority))
                 .then_with(|| ra.created_at.cmp(&rb.created_at))
                 .then_with(|| ra.seq.cmp(&rb.seq))
@@ -1588,6 +1616,10 @@ impl BeadsRepository {
 
     /// `blocked`: Unclosed issues with `>= 1` unclosed blocking dependency, ordered by `priority 0..=4`,
     /// computed directly via Verus-verified `oms_beads_kernel::dag::BeadsGraphState`.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "kernel graph indices match `loaded.rows` one to one, and page bounds lie within the list"
+    )]
     pub fn blocked(&self, limit: usize, offset: usize) -> Result<Vec<BeadsIssue>, BeadsError> {
         let guard = self.lock_conn()?;
         let loaded = load_beads_graph_state(&guard)?;
@@ -1596,9 +1628,9 @@ impl BeadsRepository {
             .into_iter()
             .filter(|&idx| loaded.rows[idx].status != BeadsIssueStatus::Deferred)
             .collect();
-        verified_blocked.sort_by(|&a, &b| {
-            let ra = &loaded.rows[a];
-            let rb = &loaded.rows[b];
+        verified_blocked.sort_by(|&left, &right| {
+            let ra = &loaded.rows[left];
+            let rb = &loaded.rows[right];
             ra.priority
                 .cmp(&rb.priority)
                 .then_with(|| ra.seq.cmp(&rb.seq))
@@ -1705,10 +1737,10 @@ impl BeadsRepository {
         let mut guard = self.lock_conn()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let key = match explicit_key.map(str::trim).filter(|k| !k.is_empty()) {
-            Some(k) => {
-                validate_memory_key(k)?;
-                k.to_owned()
+        let key = match explicit_key.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(explicit) => {
+                validate_memory_key(explicit)?;
+                explicit.to_owned()
             }
             None => allocate_memory_key(&tx, insight)?,
         };
@@ -1770,12 +1802,12 @@ impl BeadsRepository {
                         i64::try_from(limit).unwrap_or(20),
                         i64::try_from(offset).unwrap_or(0),
                     ],
-                    |r| {
+                    |row| {
                         Ok(BeadsMemory {
-                            key: r.get(0)?,
-                            value: r.get(1)?,
-                            created_at: r.get(2)?,
-                            updated_at: r.get(3)?,
+                            key: row.get(0)?,
+                            value: row.get(1)?,
+                            created_at: row.get(2)?,
+                            updated_at: row.get(3)?,
                         })
                     },
                 )?
@@ -1794,12 +1826,12 @@ impl BeadsRepository {
                         i64::try_from(limit).unwrap_or(20),
                         i64::try_from(offset).unwrap_or(0),
                     ],
-                    |r| {
+                    |row| {
                         Ok(BeadsMemory {
-                            key: r.get(0)?,
-                            value: r.get(1)?,
-                            created_at: r.get(2)?,
-                            updated_at: r.get(3)?,
+                            key: row.get(0)?,
+                            value: row.get(1)?,
+                            created_at: row.get(2)?,
+                            updated_at: row.get(3)?,
                         })
                     },
                 )?
@@ -1820,7 +1852,7 @@ impl BeadsRepository {
         let in_progress = self.list(Some(BeadsIssueStatus::InProgress), 10, 0)?;
         let ready = self.ready(10, 0)?;
         let memories = self.memories(query, bounded_limit + 1, offset)?;
-        let visible_memories = &memories[..memories.len().min(bounded_limit)];
+        let visible_memories = memories.chunks(bounded_limit).next().unwrap_or_default();
 
         let mut lines = vec![
             "# Native Beads workflow".to_owned(),
@@ -1884,35 +1916,39 @@ impl BeadsRepository {
     }
 
     /// `stats`: Compute aggregate repository counts across statuses, frontier, DAG edges, and memories.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "kernel graph indices match `loaded.rows` one to one"
+    )]
     pub fn stats(&self) -> Result<BeadsStats, BeadsError> {
         let guard = self.lock_conn()?;
         let mut status_stmt =
             guard.prepare("SELECT status, COUNT(*) FROM issues GROUP BY status")?;
         let status_rows = status_stmt
-            .query_map([], |r| {
+            .query_map([], |row| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    row.get::<_, String>(0)?,
+                    usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut counts = BTreeMap::new();
         let mut total = 0_usize;
-        for (st, c) in status_rows {
-            total += c;
-            counts.insert(st, c);
+        for (st, count) in status_rows {
+            total += count;
+            counts.insert(st, count);
         }
 
         let dependencies = usize::try_from(guard.query_row::<i64, _, _>(
             "SELECT COUNT(*) FROM dependencies",
             [],
-            |r| r.get(0),
+            |row| row.get(0),
         )?)
         .unwrap_or(0);
         let memories = usize::try_from(guard.query_row::<i64, _, _>(
             "SELECT COUNT(*) FROM memories",
             [],
-            |r| r.get(0),
+            |row| row.get(0),
         )?)
         .unwrap_or(0);
 
@@ -1950,10 +1986,9 @@ fn beads_agent_id(actor: &str) -> KernelBeadsAgentId {
     let mut hasher = Sha256::new();
     hasher.update(b"oms-beads-agent-v1:");
     hasher.update(actor.as_bytes());
-    let digest = hasher.finalize();
-    KernelBeadsAgentId::new(u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]))
+    let digest: [u8; 32] = hasher.finalize().into();
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest;
+    KernelBeadsAgentId::new(u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
 }
 
 fn map_issue_type_to_kernel(issue_type: BeadsIssueType) -> KernelBeadIssueType {
@@ -2042,9 +2077,9 @@ fn map_claim_kernel_error(
 fn has_issues_rev_column(conn: &Connection) -> Result<bool, BeadsError> {
     let mut stmt = conn.prepare("PRAGMA table_info(issues)")?;
     let cols = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
+        .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(cols.iter().any(|c| c == "rev"))
+    Ok(cols.iter().any(|column| column == "rev"))
 }
 
 fn ensure_issues_rev_column(tx: &Transaction<'_>) -> Result<(), BeadsError> {
@@ -2075,16 +2110,16 @@ fn load_beads_graph_state(conn: &Connection) -> Result<LoadedBeadsGraph, BeadsEr
          ORDER BY seq ASC",
     )?;
     let raw_rows = stmt
-        .query_map([], |r| {
+        .query_map([], |row| {
             Ok((
-                u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                u8::try_from(r.get::<_, i64>(3)?).unwrap_or(2),
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
+                u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                u8::try_from(row.get::<_, i64>(3)?).unwrap_or(2),
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2102,7 +2137,7 @@ fn load_beads_graph_state(conn: &Connection) -> Result<LoadedBeadsGraph, BeadsEr
         })?;
         let parent_idx = parent_id
             .as_deref()
-            .and_then(|p| id_to_idx.get(p).copied())
+            .and_then(|parent| id_to_idx.get(parent).copied())
             .filter(|&pidx| pidx < graph.beads.len());
 
         let idx = graph
@@ -2112,8 +2147,10 @@ fn load_beads_graph_state(conn: &Connection) -> Result<LoadedBeadsGraph, BeadsEr
                 k_prio,
                 parent_idx,
             )
-            .map_err(|e| {
-                BeadsError::InvalidArgument(format!("failed to load bead into kernel DAG: {e:?}"))
+            .map_err(|error| {
+                BeadsError::InvalidArgument(format!(
+                    "failed to load bead into kernel DAG: {error:?}"
+                ))
             })?;
 
         match status {
@@ -2126,18 +2163,18 @@ fn load_beads_graph_state(conn: &Connection) -> Result<LoadedBeadsGraph, BeadsEr
                 };
                 graph
                     .claim_bead(idx, holder, KernelBeadRev::new(0))
-                    .map_err(|e| {
+                    .map_err(|error| {
                         BeadsError::InvalidArgument(format!(
-                            "failed to project in-progress bead into kernel DAG: {e:?}"
+                            "failed to project in-progress bead into kernel DAG: {error:?}"
                         ))
                     })?;
             }
             BeadsIssueStatus::Closed => {
                 graph
                     .close_bead_at(idx, KernelBeadRev::new(0))
-                    .map_err(|e| {
+                    .map_err(|error| {
                         BeadsError::InvalidArgument(format!(
-                            "failed to project closed bead into kernel DAG: {e:?}"
+                            "failed to project closed bead into kernel DAG: {error:?}"
                         ))
                     })?;
             }
@@ -2160,7 +2197,9 @@ fn load_beads_graph_state(conn: &Connection) -> Result<LoadedBeadsGraph, BeadsEr
          ORDER BY issue_id, depends_on_id",
     )?;
     let dep_rows = dep_stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut cycles = 0_usize;
@@ -2204,8 +2243,8 @@ fn open_sqlite_wal(db_path: &Path) -> Result<Connection, BeadsError> {
 
 fn require_issue_exists(conn: &Connection, id: &str) -> Result<(), BeadsError> {
     let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM issues WHERE id = ?1", params![id], |r| {
-            r.get(0)
+        .query_row("SELECT 1 FROM issues WHERE id = ?1", params![id], |row| {
+            row.get(0)
         })
         .optional()?;
     if exists.is_none() {
@@ -2219,7 +2258,7 @@ fn allocate_next_issue_id(tx: &Transaction<'_>) -> Result<String, BeadsError> {
         .query_row(
             "SELECT value FROM meta WHERE key = 'issue_prefix'",
             [],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()?
         .unwrap_or_else(|| "bd".to_owned());
@@ -2228,7 +2267,7 @@ fn allocate_next_issue_id(tx: &Transaction<'_>) -> Result<String, BeadsError> {
         .query_row(
             "SELECT value FROM meta WHERE key = 'next_issue_seq'",
             [],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()?
         .unwrap_or_else(|| "1".to_owned());
@@ -2240,7 +2279,7 @@ fn allocate_next_issue_id(tx: &Transaction<'_>) -> Result<String, BeadsError> {
             .query_row(
                 "SELECT 1 FROM issues WHERE id = ?1",
                 params![candidate],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?;
         seq = seq.saturating_add(1);
@@ -2269,7 +2308,7 @@ fn insert_dependency_in_tx(
     if enforce_blocking_dag && is_blocking_dep_type(dep_type) {
         let mut id_stmt = tx.prepare("SELECT id FROM issues ORDER BY seq ASC")?;
         let idx_to_id: Vec<String> = id_stmt
-            .query_map([], |r| r.get::<_, String>(0))?
+            .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
         for (idx, issue_id) in idx_to_id.iter().enumerate() {
@@ -2290,12 +2329,14 @@ fn insert_dependency_in_tx(
              ORDER BY issue_id, depends_on_id",
         )?;
         let raw_edges = dep_stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut kernel_edges: Vec<KernelDepEdge> = Vec::with_capacity(raw_edges.len());
         for (src, dst) in raw_edges {
-            if let (Some(&u), Some(&v)) = (id_to_idx.get(&src), id_to_idx.get(&dst)) {
-                kernel_edges.push(KernelDepEdge::new(u, v));
+            if let (Some(&src_idx), Some(&dst_idx)) = (id_to_idx.get(&src), id_to_idx.get(&dst)) {
+                kernel_edges.push(KernelDepEdge::new(src_idx, dst_idx));
             }
         }
 
@@ -2342,6 +2383,10 @@ fn insert_dependency_in_tx(
 
 /// Reconstruct a diagnostic cycle path `[child, blocker, ..., child]` after
 /// `oms_beads_kernel::dag::check_edge_would_create_cycle` rejects an edge.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the caller takes every node index from `idx_to_id`, which also sizes `parent` and `visited`"
+)]
 fn reconstruct_cycle_witness(
     idx_to_id: &[String],
     edges: &[KernelDepEdge],
@@ -2373,11 +2418,11 @@ fn reconstruct_cycle_witness(
             rev_path.reverse();
             return rev_path;
         }
-        for e in edges {
-            if e.child_idx == cur && !visited[e.blocker_idx] {
-                visited[e.blocker_idx] = true;
-                parent[e.blocker_idx] = Some(cur);
-                queue.push_back(e.blocker_idx);
+        for edge in edges {
+            if edge.child_idx == cur && !visited[edge.blocker_idx] {
+                visited[edge.blocker_idx] = true;
+                parent[edge.blocker_idx] = Some(cur);
+                queue.push_back(edge.blocker_idx);
             }
         }
     }
@@ -2393,26 +2438,26 @@ fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, Be
                     created_at, created_by, updated_at, started_at, closed_at, close_reason
              FROM issues WHERE id = ?1",
             params![id],
-            |r| {
+            |row| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    u8::try_from(r.get::<_, i64>(8)?).unwrap_or(2),
-                    r.get::<_, String>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                    r.get::<_, String>(12)?,
-                    r.get::<_, String>(13)?,
-                    r.get::<_, String>(14)?,
-                    r.get::<_, Option<String>>(15)?,
-                    r.get::<_, Option<String>>(16)?,
-                    r.get::<_, String>(17)?,
+                    row.get::<_, String>(0)?,
+                    u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    u8::try_from(row.get::<_, i64>(8)?).unwrap_or(2),
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<String>>(16)?,
+                    row.get::<_, String>(17)?,
                 ))
             },
         )
@@ -2448,13 +2493,13 @@ fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, Be
          FROM dependencies WHERE issue_id = ?1 ORDER BY type ASC, depends_on_id ASC",
     )?;
     let dependencies = dep_stmt
-        .query_map(params![issue_id], |r| {
-            let cb: String = r.get(4)?;
+        .query_map(params![issue_id], |row| {
+            let cb: String = row.get(4)?;
             Ok(BeadsDependency {
-                issue_id: r.get(0)?,
-                depends_on_id: r.get(1)?,
-                dep_type: r.get(2)?,
-                created_at: r.get(3)?,
+                issue_id: row.get(0)?,
+                depends_on_id: row.get(1)?,
+                dep_type: row.get(2)?,
+                created_at: row.get(3)?,
                 created_by: (!cb.is_empty()).then_some(cb),
             })
         })?
@@ -2470,11 +2515,11 @@ fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, Be
          ORDER BY d.depends_on_id ASC",
     )?;
     let blocked_by = blk_stmt
-        .query_map(params![issue_id], |r| {
+        .query_map(params![issue_id], |row| {
             Ok(BeadsBlockerSummary {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                status: r.get(2)?,
+                id: row.get(0)?,
+                title: row.get(1)?,
+                status: row.get(2)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2482,11 +2527,11 @@ fn hydrate_issue_from_conn(conn: &Connection, id: &str) -> Result<BeadsIssue, Be
     let dependent_count = usize::try_from(conn.query_row::<i64, _, _>(
         "SELECT COUNT(*) FROM dependencies WHERE depends_on_id = ?1",
         params![issue_id],
-        |r| r.get(0),
+        |row| row.get(0),
     )?)
     .unwrap_or(0);
 
-    let non_empty = |s: String| -> Option<String> { (!s.is_empty()).then_some(s) };
+    let non_empty = |text: String| -> Option<String> { (!text.is_empty()).then_some(text) };
 
     Ok(BeadsIssue {
         id: issue_id,
@@ -2527,8 +2572,8 @@ fn walk_dep_tree(
         "SELECT depends_on_id, type FROM dependencies WHERE issue_id = ?1 ORDER BY type ASC, depends_on_id ASC",
     )?;
     let deps = dep_stmt
-        .query_map(params![current_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        .query_map(params![current_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -2549,7 +2594,7 @@ fn walk_dep_tree(
             .query_row(
                 "SELECT status, title FROM issues WHERE id = ?1",
                 params![target_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
@@ -2586,7 +2631,7 @@ fn validate_memory_key(key: &str) -> Result<(), BeadsError> {
             "memory key must be 1..={MAX_MEMORY_KEY_BYTES} bytes"
         )));
     }
-    if key.chars().any(|c| c.is_control()) {
+    if key.chars().any(char::is_control) {
         return Err(BeadsError::InvalidArgument(
             "memory key must not contain control characters".into(),
         ));
@@ -2617,15 +2662,19 @@ fn allocate_memory_key(conn: &Connection, text: &str) -> Result<String, BeadsErr
     };
     let digest = hex::encode(Sha256::digest(text.as_bytes()));
     for len in (16..=64).step_by(8) {
+        #[expect(
+            clippy::string_slice,
+            reason = "a hex SHA-256 digest is 64 ASCII characters and `len` is at most 64"
+        )]
         let candidate = format!("{prefix}-{}", &digest[..len]);
         let existing: Option<String> = conn
             .query_row(
                 "SELECT value FROM memories WHERE key = ?1",
                 params![candidate],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()?;
-        if existing.as_deref().map(|v| v == text).unwrap_or(true) {
+        if existing.as_deref().is_none_or(|value| value == text) {
             return Ok(candidate);
         }
     }
@@ -2638,12 +2687,12 @@ fn load_memory_from_conn(conn: &Connection, key: &str) -> Result<BeadsMemory, Be
     conn.query_row(
         "SELECT key, value, created_at, updated_at FROM memories WHERE key = ?1",
         params![key],
-        |r| {
+        |row| {
             Ok(BeadsMemory {
-                key: r.get(0)?,
-                value: r.get(1)?,
-                created_at: r.get(2)?,
-                updated_at: r.get(3)?,
+                key: row.get(0)?,
+                value: row.get(1)?,
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
             })
         },
     )
@@ -2667,6 +2716,10 @@ pub fn page_characters(
         )));
     }
     let bounds = kernel_compute_page_bounds(total, offset, page_cap);
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "page bounds satisfy start <= end <= total, which is `chars.len()`"
+    )]
     let slice: String = chars[bounds.start..bounds.end].iter().collect();
     let next_offset = bounds.next_offset();
     let mut lines = vec![
@@ -2694,8 +2747,8 @@ pub fn page_characters(
     })
 }
 
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate_preview(value: &str, max_chars: usize) -> String {
@@ -2718,15 +2771,15 @@ fn format_issue_line(issue: &BeadsIssue) -> String {
         &[]
     };
 
-    let glyph = if !active_blockers.is_empty() {
-        "!"
-    } else {
+    let glyph = if active_blockers.is_empty() {
         match issue.status {
             BeadsIssueStatus::Open => "O",
             BeadsIssueStatus::InProgress => ">",
             BeadsIssueStatus::Closed => "X",
             BeadsIssueStatus::Deferred => "~",
         }
+    } else {
+        "!"
     };
 
     let mut line = format!(
@@ -2748,7 +2801,7 @@ fn format_issue_line(issue: &BeadsIssue) -> String {
         let shown: Vec<&str> = active_blockers
             .iter()
             .take(3)
-            .map(|b| b.id.as_str())
+            .map(|blocker| blocker.id.as_str())
             .collect();
         let rem = active_blockers.len().saturating_sub(shown.len());
         if rem > 0 {
@@ -2757,11 +2810,13 @@ fn format_issue_line(issue: &BeadsIssue) -> String {
             qualifiers.push(format!("blocked by: {}", shown.join(", ")));
         }
     }
-    if let Some(ref p) = issue.parent {
-        qualifiers.push(format!("parent: {p}"));
+    if let Some(ref parent) = issue.parent {
+        qualifiers.push(format!("parent: {parent}"));
     }
     if !qualifiers.is_empty() {
-        line.push_str(&format!(" ({})", qualifiers.join("; ")));
+        line.push_str(" (");
+        line.push_str(&qualifiers.join("; "));
+        line.push(')');
     }
     truncate_preview(&line, 4_000)
 }
@@ -2769,13 +2824,13 @@ fn format_issue_line(issue: &BeadsIssue) -> String {
 fn format_issue_detail(issue: &BeadsIssue) -> String {
     let mut lines = vec![format_issue_line(issue)];
     let mut append = |label: Option<&str>, val: Option<&String>| {
-        let Some(v) = val.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        let Some(body) = val.map(|text| text.trim()).filter(|text| !text.is_empty()) else {
             return;
         };
         lines.push(String::new());
-        let preview = truncate_preview(v, BEADS_DETAIL_PREVIEW_CAP);
+        let preview = truncate_preview(body, BEADS_DETAIL_PREVIEW_CAP);
         match label {
-            Some(l) => lines.push(format!("{l}: {preview}")),
+            Some(heading) => lines.push(format!("{heading}: {preview}")),
             None => lines.push(preview),
         }
     };
@@ -2903,7 +2958,7 @@ impl BeadsToolExecutor {
             .actor
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|name| !name.is_empty())
         {
             return explicit.to_owned();
         }
@@ -2918,16 +2973,16 @@ impl BeadsToolExecutor {
 fn collect_beads_ids(args: &BeadsToolArgs) -> Result<Vec<String>, SdkError> {
     let mut out = Vec::new();
     if let Some(ref single) = args.id {
-        let t = single.trim();
-        if !t.is_empty() {
-            out.push(t.to_owned());
+        let trimmed = single.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
         }
     }
     if let Some(ref many) = args.ids {
         for raw in many {
-            let t = raw.trim();
-            if !t.is_empty() && !out.iter().any(|x| x == t) {
-                out.push(t.to_owned());
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_owned());
             }
         }
     }
@@ -2974,6 +3029,10 @@ fn build_issue_list_output(
 #[async_trait]
 impl Tool for BeadsToolExecutor {
     fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "the handle is a constant that passes validation, and `descriptor` cannot fail"
+        )]
         let root_handle =
             ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).expect("static handle valid");
         ToolDescriptor {
@@ -3080,7 +3139,9 @@ impl Tool for BeadsToolExecutor {
         }
 
         let args: BeadsToolArgs = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid beads tool arguments: {e}")))?;
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid beads tool arguments: {error}"))
+            })?;
 
         let op = args.op.trim().to_owned();
         ctx.progress
@@ -3212,13 +3273,13 @@ impl Tool for BeadsToolExecutor {
                     ));
                 }
                 if let Some(raw_field) = args.field {
-                    if ids.len() != 1 {
+                    let [id] = ids.as_slice() else {
                         return Err(SdkError::InvalidArgument(
                             "paged show with `field` requires exactly one issue id".into(),
                         ));
-                    }
+                    };
                     let field = BeadsShowField::parse(&raw_field)?;
-                    let (issue, paged) = repo.show_field_paged(&ids[0], field, offset)?;
+                    let (issue, paged) = repo.show_field_paged(id, field, offset)?;
                     (
                         paged.rendered.clone(),
                         serde_json::json!({

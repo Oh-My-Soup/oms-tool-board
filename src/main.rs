@@ -3,6 +3,7 @@
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stderr, reason = "command line diagnostics")]
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
@@ -21,7 +22,7 @@ struct CliOptions {
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
@@ -31,7 +32,7 @@ fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
 fn parse_mod_seed(raw: &str) -> Result<String, String> {
     let (name, seed) = raw.split_once(':').unwrap_or(("mod", raw));
     let creds = AgentCredentials::from_seed(name, seed)
-        .map_err(|e| format!("invalid --moderator-seed: {e}"))?;
+        .map_err(|error| format!("invalid --moderator-seed: {error}"))?;
     Ok(creds.public_key_hex())
 }
 
@@ -101,7 +102,7 @@ where
 
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
-        Ok(o) => o,
+        Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("oms-tool-board: {msg}");
             return ExitCode::from(2);
@@ -148,7 +149,7 @@ mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
+        list.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
     #[test]
