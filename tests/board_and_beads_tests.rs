@@ -2581,3 +2581,27 @@ fn a_claim_with_another_status_is_refused() {
     let released = update(false, BeadsIssueStatus::Open).unwrap();
     assert_eq!(released.status, BeadsIssueStatus::Open);
 }
+
+#[test]
+fn a_deferred_issue_that_is_started_belongs_to_the_actor() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+    let issue = repo.create(CreateIssueInput::new("Task", "lead")).unwrap();
+    let set_status = |status: BeadsIssueStatus| {
+        repo.update(UpdateIssueInput {
+            id: issue.id.clone(),
+            status: Some(status),
+            actor: "agent-A".to_owned(),
+            ..Default::default()
+        })
+    };
+
+    set_status(BeadsIssueStatus::Deferred).unwrap();
+    let started = set_status(BeadsIssueStatus::InProgress).unwrap();
+    assert_eq!(started.assignee.as_deref(), Some("agent-A"));
+    assert!(started.started_at.is_some());
+    assert_eq!(
+        set_status(BeadsIssueStatus::Open).unwrap().status,
+        BeadsIssueStatus::Open
+    );
+}

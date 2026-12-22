@@ -406,15 +406,19 @@ impl CurrentIssue {
                 })
             }
             (Open | InProgress | Closed, Closed) => self.close(),
-            (Open | Closed, InProgress) => {
-                if self.status == Open && actor.is_empty() {
+            // Without a holder, nobody could claim, release or defer the issue again.
+            (Open | Deferred | Closed, InProgress) => {
+                if self.status != Closed && actor.is_empty() {
                     return Err(BeadsError::InvalidArgument(
                         "transitioning to `in_progress` requires non-empty `actor`".into(),
                     ));
                 }
                 self.claim(actor)
             }
-            (Open, Open) | (InProgress, InProgress) | (Deferred, _) | (_, Deferred) => {
+            (Open | Deferred, Open)
+            | (InProgress, InProgress)
+            | (Deferred, Closed)
+            | (_, Deferred) => {
                 let rev = self.next_revision()?;
                 let is_unassigned = matches!(requested, Deferred | Closed);
                 Ok(NextState {
