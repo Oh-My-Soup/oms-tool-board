@@ -469,7 +469,10 @@ fn allocate_next_issue_id(tx: &Transaction<'_>) -> Result<String, BeadsError> {
                 |row| row.get(0),
             )
             .optional()?;
-        seq = seq.saturating_add(1);
+        // The counter comes from a file that another program can have written.
+        seq = seq
+            .checked_add(1)
+            .ok_or_else(|| BeadsError::InvalidArgument("issue number counter overflow".into()))?;
         if exists.is_none() {
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('next_issue_seq', ?1)

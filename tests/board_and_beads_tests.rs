@@ -2639,3 +2639,20 @@ fn an_offset_beyond_every_row_gives_an_empty_page() {
         );
     }
 }
+
+#[test]
+fn an_issue_counter_at_its_limit_is_an_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+    rusqlite::Connection::open(repo.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'next_issue_seq'",
+            [u64::MAX.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        repo.create(CreateIssueInput::new("Task", "lead")),
+        Err(BeadsError::InvalidArgument(_))
+    ));
+}
