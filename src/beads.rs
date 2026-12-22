@@ -12,34 +12,40 @@
 //!   reachability, rejecting self-loops (`A -> A`) and cycles (`A -> B -> C -> A`)
 //!   fail-closed with [`BeadsError::DependencyCycleDetected`].
 
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use async_trait::async_trait;
-use oms_beads_kernel::claim::{
-    atomic_claim_bead as kernel_atomic_claim_bead, close_bead as kernel_close_bead,
-    release_claim as kernel_release_claim, reopen_bead as kernel_reopen_bead,
-};
-use oms_beads_kernel::dag::{
-    BeadsGraphState as KernelBeadsGraphState,
-    check_edge_would_create_cycle as kernel_check_edge_would_create_cycle,
-};
-use oms_beads_kernel::paging::compute_page_bounds as kernel_compute_page_bounds;
-use oms_beads_kernel::types::{
-    AgentId as KernelBeadsAgentId, BeadId as KernelBeadId, BeadIssueType as KernelBeadIssueType,
-    BeadNode as KernelBeadNode, BeadPriority as KernelBeadPriority, BeadRev as KernelBeadRev,
-    BeadStatus as KernelBeadStatus, BeadsKernelError, DepEdge as KernelDepEdge,
+use oms_beads_kernel::{
+    claim::{
+        atomic_claim_bead as kernel_atomic_claim_bead, close_bead as kernel_close_bead,
+        release_claim as kernel_release_claim, reopen_bead as kernel_reopen_bead,
+    },
+    dag::{
+        BeadsGraphState as KernelBeadsGraphState,
+        check_edge_would_create_cycle as kernel_check_edge_would_create_cycle,
+    },
+    paging::compute_page_bounds as kernel_compute_page_bounds,
+    types::{
+        AgentId as KernelBeadsAgentId, BeadId as KernelBeadId,
+        BeadIssueType as KernelBeadIssueType, BeadNode as KernelBeadNode,
+        BeadPriority as KernelBeadPriority, BeadRev as KernelBeadRev,
+        BeadStatus as KernelBeadStatus, BeadsKernelError, DepEdge as KernelDepEdge,
+    },
 };
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Canonical tool identifier advertised by [`BeadsToolExecutor`].
@@ -752,7 +758,12 @@ impl BeadsRepository {
         let mut guard = self.lock_conn()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let parent_id = match input.parent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parent_id = match input
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(p) => {
                 require_issue_exists(&tx, p)?;
                 Some(p.to_owned())
@@ -967,23 +978,23 @@ impl BeadsRepository {
                 )?;
                 let bumped = kernel_release_claim(&mut node, beads_agent_id(actor), expected_rev)
                     .map_err(|kerr| match kerr {
-                        BeadsKernelError::NotClaimHolder
-                            if cur_assignee.is_empty() && cur_status == BeadsIssueStatus::Open =>
-                        {
-                            BeadsError::InvalidClaimState {
-                                id: id.clone(),
-                                status: cur_status_raw.clone(),
-                            }
+                    BeadsKernelError::NotClaimHolder
+                        if cur_assignee.is_empty() && cur_status == BeadsIssueStatus::Open =>
+                    {
+                        BeadsError::InvalidClaimState {
+                            id: id.clone(),
+                            status: cur_status_raw.clone(),
                         }
-                        other => map_claim_kernel_error(
-                            other,
-                            &id,
-                            &cur_status_raw,
-                            &cur_assignee,
-                            cas_expected_rev,
-                            cur_rev,
-                        ),
-                    })?;
+                    }
+                    other => map_claim_kernel_error(
+                        other,
+                        &id,
+                        &cur_status_raw,
+                        &cur_assignee,
+                        cas_expected_rev,
+                        cur_rev,
+                    ),
+                })?;
                 if actor.is_empty() || cur_assignee != actor {
                     return Err(BeadsError::AlreadyClaimed {
                         id,
@@ -1109,8 +1120,8 @@ impl BeadsRepository {
                                 cur_priority,
                                 &cur_assignee,
                             )?;
-                            let bumped = kernel_reopen_bead(&mut node, expected_rev).map_err(
-                                |kerr| {
+                            let bumped =
+                                kernel_reopen_bead(&mut node, expected_rev).map_err(|kerr| {
                                     map_claim_kernel_error(
                                         kerr,
                                         &id,
@@ -1119,8 +1130,7 @@ impl BeadsRepository {
                                         cas_expected_rev,
                                         cur_rev,
                                     )
-                                },
-                            )?;
+                                })?;
                             next_status = BeadsIssueStatus::Open;
                             next_assignee.clear();
                             next_closed_at = None;
@@ -1140,8 +1150,8 @@ impl BeadsRepository {
                                 cur_priority,
                                 &cur_assignee,
                             )?;
-                            let bumped = kernel_close_bead(&mut node, expected_rev).map_err(
-                                |kerr| {
+                            let bumped =
+                                kernel_close_bead(&mut node, expected_rev).map_err(|kerr| {
                                     map_claim_kernel_error(
                                         kerr,
                                         &id,
@@ -1150,8 +1160,7 @@ impl BeadsRepository {
                                         cas_expected_rev,
                                         cur_rev,
                                     )
-                                },
-                            )?;
+                                })?;
                             next_status = BeadsIssueStatus::Closed;
                             next_assignee.clear();
                             next_closed_at = Some(now.clone());
@@ -1309,9 +1318,8 @@ impl BeadsRepository {
             }
         }
 
-        let next_rev_i64 = i64::try_from(next_rev).map_err(|_| {
-            BeadsError::InvalidArgument("issue revision counter overflow".into())
-        })?;
+        let next_rev_i64 = i64::try_from(next_rev)
+            .map_err(|_| BeadsError::InvalidArgument("issue revision counter overflow".into()))?;
         let rows_affected = tx.execute(
             "UPDATE issues
              SET title = COALESCE(?1, title),
@@ -1422,9 +1430,10 @@ impl BeadsRepository {
                 cur_priority,
                 &assignee,
             )?;
-            let bumped = kernel_close_bead(&mut node, KernelBeadRev::new(cur_rev)).map_err(
-                |kerr| map_claim_kernel_error(kerr, id, &status_raw, &assignee, cur_rev, cur_rev),
-            )?;
+            let bumped =
+                kernel_close_bead(&mut node, KernelBeadRev::new(cur_rev)).map_err(|kerr| {
+                    map_claim_kernel_error(kerr, id, &status_raw, &assignee, cur_rev, cur_rev)
+                })?;
             let next_rev_i64 = i64::try_from(bumped.as_u64()).map_err(|_| {
                 BeadsError::InvalidArgument("issue revision counter overflow".into())
             })?;
@@ -1676,7 +1685,11 @@ impl BeadsRepository {
     }
 
     /// `remember`: Persist a project key-value insight in `memories` inside `BEGIN IMMEDIATE`.
-    pub fn remember(&self, text: &str, explicit_key: Option<&str>) -> Result<BeadsMemory, BeadsError> {
+    pub fn remember(
+        &self,
+        text: &str,
+        explicit_key: Option<&str>,
+    ) -> Result<BeadsMemory, BeadsError> {
         let insight = text.trim();
         if insight.is_empty() {
             return Err(BeadsError::InvalidArgument(
@@ -1890,13 +1903,17 @@ impl BeadsRepository {
             counts.insert(st, c);
         }
 
-        let dependencies = usize::try_from(
-            guard.query_row::<i64, _, _>("SELECT COUNT(*) FROM dependencies", [], |r| r.get(0))?,
-        )
+        let dependencies = usize::try_from(guard.query_row::<i64, _, _>(
+            "SELECT COUNT(*) FROM dependencies",
+            [],
+            |r| r.get(0),
+        )?)
         .unwrap_or(0);
-        let memories = usize::try_from(
-            guard.query_row::<i64, _, _>("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?,
-        )
+        let memories = usize::try_from(guard.query_row::<i64, _, _>(
+            "SELECT COUNT(*) FROM memories",
+            [],
+            |r| r.get(0),
+        )?)
         .unwrap_or(0);
 
         let loaded = load_beads_graph_state(&guard)?;
@@ -2016,7 +2033,9 @@ fn map_claim_kernel_error(
         BeadsKernelError::InvalidPriority => {
             BeadsError::InvalidArgument("issue priority must be in 0..=4".into())
         }
-        other => BeadsError::InvalidArgument(format!("beads kernel rejected transition: {other:?}")),
+        other => {
+            BeadsError::InvalidArgument(format!("beads kernel rejected transition: {other:?}"))
+        }
     }
 }
 
@@ -2093,7 +2112,9 @@ fn load_beads_graph_state(conn: &Connection) -> Result<LoadedBeadsGraph, BeadsEr
                 k_prio,
                 parent_idx,
             )
-            .map_err(|e| BeadsError::InvalidArgument(format!("failed to load bead into kernel DAG: {e:?}")))?;
+            .map_err(|e| {
+                BeadsError::InvalidArgument(format!("failed to load bead into kernel DAG: {e:?}"))
+            })?;
 
         match status {
             BeadsIssueStatus::Open => {}
@@ -2878,7 +2899,12 @@ impl BeadsToolExecutor {
     }
 
     fn actor_for_call(args: &BeadsToolArgs, invocation: &ToolInvocation) -> String {
-        if let Some(explicit) = args.actor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(explicit) = args
+            .actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return explicit.to_owned();
         }
         format!(
@@ -3053,10 +3079,8 @@ impl Tool for BeadsToolExecutor {
             ));
         }
 
-        let args: BeadsToolArgs =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid beads tool arguments: {e}"))
-            })?;
+        let args: BeadsToolArgs = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| SdkError::InvalidArgument(format!("invalid beads tool arguments: {e}")))?;
 
         let op = args.op.trim().to_owned();
         ctx.progress
@@ -3094,9 +3118,9 @@ impl Tool for BeadsToolExecutor {
 
             "create" => {
                 let repo = self.open_or_cached_repo()?;
-                let title = args.title.ok_or_else(|| {
-                    SdkError::InvalidArgument("create requires `title`".into())
-                })?;
+                let title = args
+                    .title
+                    .ok_or_else(|| SdkError::InvalidArgument("create requires `title`".into()))?;
                 let issue_type = match args.issue_type {
                     Some(raw) => Some(BeadsIssueType::parse(&raw)?),
                     None => None,
@@ -3125,9 +3149,9 @@ impl Tool for BeadsToolExecutor {
 
             "update" => {
                 let repo = self.open_or_cached_repo()?;
-                let id = args.id.ok_or_else(|| {
-                    SdkError::InvalidArgument("update requires `id`".into())
-                })?;
+                let id = args
+                    .id
+                    .ok_or_else(|| SdkError::InvalidArgument("update requires `id`".into()))?;
                 let status = match args.status {
                     Some(raw) => Some(BeadsIssueStatus::parse(&raw)?),
                     None => None,
@@ -3252,13 +3276,7 @@ impl Tool for BeadsToolExecutor {
             "blocked" => {
                 let repo = self.open_or_cached_repo()?;
                 let fetched = repo.blocked(list_cap + 1, offset)?;
-                build_issue_list_output(
-                    "blocked",
-                    fetched,
-                    "No blocked issues.",
-                    list_cap,
-                    offset,
-                )
+                build_issue_list_output("blocked", fetched, "No blocked issues.", list_cap, offset)
             }
 
             "dep_add" => {
@@ -3292,9 +3310,9 @@ impl Tool for BeadsToolExecutor {
 
             "dep_tree" => {
                 let repo = self.open_or_cached_repo()?;
-                let id = args.id.ok_or_else(|| {
-                    SdkError::InvalidArgument("dep_tree requires `id`".into())
-                })?;
+                let id = args
+                    .id
+                    .ok_or_else(|| SdkError::InvalidArgument("dep_tree requires `id`".into()))?;
                 let tree = repo.dep_tree(&id)?;
                 let paged = page_characters(
                     &format!("{id} dependency tree"),
@@ -3338,9 +3356,9 @@ impl Tool for BeadsToolExecutor {
 
             "memory" => {
                 let repo = self.open_or_cached_repo()?;
-                let key = args.key.ok_or_else(|| {
-                    SdkError::InvalidArgument("memory requires `key`".into())
-                })?;
+                let key = args
+                    .key
+                    .ok_or_else(|| SdkError::InvalidArgument("memory requires `key`".into()))?;
                 let (mem, paged) = repo.memory_paged(&key, offset)?;
                 (
                     paged.rendered.clone(),

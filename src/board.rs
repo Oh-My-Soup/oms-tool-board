@@ -12,18 +12,28 @@
 //!   `ROLLUP` provenance & watermark validation, `@mention` + watched-thread `inbox`/`ack`,
 //!   and exclusive `DIBS` turf locking + emergency `HALT`/`UNHALT` write gating (`may_write`).
 
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use oms_board_kernel::clock::{
-    AgentId as KernelAgentId, BoardKernelError, FileHash as KernelFileHash,
-    RollupCitation as KernelRollupCitation, SymbolHash as KernelSymbolHash,
-    Watermark as KernelWatermark, WatermarkClock as KernelWatermarkClock,
-    validate_rollup_provenance as kernel_validate_rollup_provenance,
-};
-use oms_board_kernel::turf::{
-    BoardGovernanceState as KernelBoardGovernanceState, DibsLease as KernelDibsLease,
-    TurfScope as KernelTurfScope, WriteGateDecision as KernelWriteGateDecision,
-    scopes_overlap as kernel_scopes_overlap,
+use oms_board_kernel::{
+    clock::{
+        AgentId as KernelAgentId, BoardKernelError, FileHash as KernelFileHash,
+        RollupCitation as KernelRollupCitation, SymbolHash as KernelSymbolHash,
+        Watermark as KernelWatermark, WatermarkClock as KernelWatermarkClock,
+        validate_rollup_provenance as kernel_validate_rollup_provenance,
+    },
+    turf::{
+        BoardGovernanceState as KernelBoardGovernanceState, DibsLease as KernelDibsLease,
+        TurfScope as KernelTurfScope, WriteGateDecision as KernelWriteGateDecision,
+        scopes_overlap as kernel_scopes_overlap,
+    },
 };
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, ResourceHandleId,
@@ -31,14 +41,9 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use rand_core::OsRng;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 /// Canonical tool identifier advertised by [`BoardToolExecutor`].
@@ -951,21 +956,15 @@ fn scope_to_turf_scope(scope: &str, default_board_id: u64) -> Option<KernelTurfS
 }
 
 fn dir_prefix_overlap(held: &str, target: &str) -> bool {
-    let held_file = held
-        .strip_prefix("path:")
-        .map(|p| (p, true))
-        .or_else(|| {
-            held.strip_prefix("sym:")
-                .and_then(|s| s.rsplit_once('#').map(|(p, _)| (p, false)))
-        });
-    let target_file = target
-        .strip_prefix("path:")
-        .map(|p| (p, true))
-        .or_else(|| {
-            target
-                .strip_prefix("sym:")
-                .and_then(|s| s.rsplit_once('#').map(|(p, _)| (p, false)))
-        });
+    let held_file = held.strip_prefix("path:").map(|p| (p, true)).or_else(|| {
+        held.strip_prefix("sym:")
+            .and_then(|s| s.rsplit_once('#').map(|(p, _)| (p, false)))
+    });
+    let target_file = target.strip_prefix("path:").map(|p| (p, true)).or_else(|| {
+        target
+            .strip_prefix("sym:")
+            .and_then(|s| s.rsplit_once('#').map(|(p, _)| (p, false)))
+    });
 
     if let (Some((hp, held_is_whole_path)), Some((tp, target_is_whole_path))) =
         (held_file, target_file)
@@ -2079,8 +2078,7 @@ impl BoardStore {
 
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let user_version: i64 =
-                tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let user_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if user_version > BOARD_SCHEMA_VERSION {
                 return Err(BoardError::PreconditionFailed(format!(
                     "Board schema v{user_version} is newer than supported v{BOARD_SCHEMA_VERSION}"
@@ -2187,13 +2185,11 @@ impl BoardStore {
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let (prev_wm_i64, prev_ms_i64): (i64, i64) = tx.query_row(
-            "SELECT watermark, ms FROM clock WHERE id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let prev_watermark =
-            u64::try_from(prev_wm_i64).map_err(|_| BoardError::ClockOverflow)?;
+        let (prev_wm_i64, prev_ms_i64): (i64, i64) =
+            tx.query_row("SELECT watermark, ms FROM clock WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let prev_watermark = u64::try_from(prev_wm_i64).map_err(|_| BoardError::ClockOverflow)?;
         let next_watermark = checked_next_watermark(prev_watermark)?;
         let prev_ms = u64::try_from(prev_ms_i64).unwrap_or(0);
         let monotonic_ms = wall_now.max(prev_ms);
@@ -2414,9 +2410,7 @@ impl BoardStore {
             ));
         }
         if board_id == 0 {
-            return Err(BoardError::InvalidArgument(
-                "board_id must be >= 1".into(),
-            ));
+            return Err(BoardError::InvalidArgument("board_id must be >= 1".into()));
         }
 
         self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, now_ms| {
@@ -2486,7 +2480,11 @@ impl BoardStore {
         });
 
         let bounded_limit = limit.clamp(1, 200);
-        Ok(threads.into_iter().skip(offset).take(bounded_limit).collect())
+        Ok(threads
+            .into_iter()
+            .skip(offset)
+            .take(bounded_limit)
+            .collect())
     }
 
     /// `thread`: Fetch a thread and its ordered posts.
@@ -4179,10 +4177,11 @@ impl BoardStore {
             );
             let lock_rows = load_all_lock_rows(tx, now_ms, wm)?;
             let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
-            let target_turf = scope_to_turf_scope(&target_scope, effective_board_id)
-                .unwrap_or(KernelTurfScope::WholeBoard {
+            let target_turf = scope_to_turf_scope(&target_scope, effective_board_id).unwrap_or(
+                KernelTurfScope::WholeBoard {
                     board_id: effective_board_id,
-                });
+                },
+            );
 
             let kernel_decision = gov.evaluate_may_write(
                 KernelAgentId::new(agent.id),
@@ -4307,9 +4306,9 @@ impl BoardStore {
         let wm = read_clock_watermark_conn(&guard)?;
         let matches_filter = |scope: &str, item_board_id: u64| -> bool {
             normalized_filters.is_empty()
-                || normalized_filters.iter().any(|f| {
-                    f == "board:*" || scopes_overlap_on_boards(f, 1, scope, item_board_id)
-                })
+                || normalized_filters
+                    .iter()
+                    .any(|f| f == "board:*" || scopes_overlap_on_boards(f, 1, scope, item_board_id))
         };
 
         let locks = load_all_lock_rows(&guard, now_ms, wm)?
@@ -5098,7 +5097,11 @@ impl BoardStore {
                 active_halts: turf.halts,
                 active_locks: turf.locks.into_iter().filter(|l| !l.stale).collect(),
                 active_holds: turf.holds,
-                open_rfcs: turf.rfcs.into_iter().filter(|r| r.phase == "open").collect(),
+                open_rfcs: turf
+                    .rfcs
+                    .into_iter()
+                    .filter(|r| r.phase == "open")
+                    .collect(),
                 contested_claims,
                 latest_rollup,
                 top_hits,
@@ -5821,7 +5824,12 @@ fn matching_halts_for_target(
         .filter(|h| {
             h.view.scope == "board:*"
                 || h.view.scope == agent_scope
-                || scopes_overlap_on_boards(&h.view.scope, h.board_id, target_scope, target_board_id)
+                || scopes_overlap_on_boards(
+                    &h.view.scope,
+                    h.board_id,
+                    target_scope,
+                    target_board_id,
+                )
         })
         .cloned()
         .collect()
@@ -6045,9 +6053,8 @@ fn load_inbox_for_agent(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<InboxItem>, BoardError> {
-    let mut watch_stmt = conn.prepare(
-        "SELECT kind, target_id, target_scope FROM watches WHERE agent_id = ?1",
-    )?;
+    let mut watch_stmt =
+        conn.prepare("SELECT kind, target_id, target_scope FROM watches WHERE agent_id = ?1")?;
     let watches = watch_stmt
         .query_map(params![i64::try_from(agent.id).unwrap_or(0)], |r| {
             Ok((
@@ -6254,7 +6261,9 @@ fn resolve_agent_mention(
 
 fn parse_typed_numeric_ref(raw: &str) -> Result<(String, u64), BoardError> {
     let (kind, rest) = raw.trim().split_once(':').ok_or_else(|| {
-        BoardError::InvalidArgument(format!("expected typed reference `<kind>:<id>`, got `{raw}`"))
+        BoardError::InvalidArgument(format!(
+            "expected typed reference `<kind>:<id>`, got `{raw}`"
+        ))
     })?;
     let id: u64 = rest.trim().parse().map_err(|_| {
         BoardError::InvalidArgument(format!(
@@ -6565,7 +6574,9 @@ impl BoardToolExecutor {
             BoardStoreSlot::Eager(store) => Ok(store.clone()),
             BoardStoreSlot::Lazy { config, shared } => {
                 let mut guard = shared.lock().map_err(|_| {
-                    BoardError::Io(std::io::Error::other("board store initialization mutex poisoned"))
+                    BoardError::Io(std::io::Error::other(
+                        "board store initialization mutex poisoned",
+                    ))
                 })?;
                 if let Some(existing) = guard.as_ref() {
                     return Ok(existing.clone());
@@ -6593,14 +6604,10 @@ impl BoardToolExecutor {
 
         if let Some(pk_hex) = &args.public_key_hex {
             let sig_hex = args.signature_hex.clone().ok_or_else(|| {
-                BoardError::InvalidSignature(
-                    "`public_key_hex` requires `signature_hex`".into(),
-                )
+                BoardError::InvalidSignature("`public_key_hex` requires `signature_hex`".into())
             })?;
             let payload = args.signed_payload.clone().ok_or_else(|| {
-                BoardError::InvalidSignature(
-                    "`public_key_hex` requires `signed_payload`".into(),
-                )
+                BoardError::InvalidSignature("`public_key_hex` requires `signed_payload`".into())
             })?;
             let name = inferred_name.ok_or_else(|| {
                 BoardError::AuthenticationFailed(
@@ -6645,7 +6652,10 @@ impl BoardToolExecutor {
         }
 
         // Session-bound fallback identity for single-agent interactive calls (cannot spoof any named key).
-        let fallback_name = args.agent_name.clone().unwrap_or_else(|| "session".to_owned());
+        let fallback_name = args
+            .agent_name
+            .clone()
+            .unwrap_or_else(|| "session".to_owned());
         let fallback_seed = format!(
             "oms-session-default:{}:{}",
             invocation.session_id.as_u64(),
@@ -6763,10 +6773,8 @@ impl Tool for BoardToolExecutor {
             ));
         }
 
-        let args: BoardToolArgs =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid board tool arguments: {e}"))
-            })?;
+        let args: BoardToolArgs = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| SdkError::InvalidArgument(format!("invalid board tool arguments: {e}")))?;
 
         let op = args.op.trim().to_owned();
         ctx.progress
@@ -6987,14 +6995,11 @@ impl Tool for BoardToolExecutor {
 
             "thread" => {
                 let _ = store.whoami(&auth)?;
-                let tid = args.id.or(args.thread).ok_or_else(|| {
-                    SdkError::InvalidArgument("thread op requires `id`".into())
-                })?;
-                let view = store.thread(
-                    tid,
-                    args.limit.unwrap_or(50),
-                    args.offset.unwrap_or(0),
-                )?;
+                let tid = args
+                    .id
+                    .or(args.thread)
+                    .ok_or_else(|| SdkError::InvalidArgument("thread op requires `id`".into()))?;
+                let view = store.thread(tid, args.limit.unwrap_or(50), args.offset.unwrap_or(0))?;
                 let mut lines = vec![format!(
                     "thread {} {} heat {:.2}: {} ({} posts)",
                     view.thread.id,
@@ -7046,16 +7051,17 @@ impl Tool for BoardToolExecutor {
             }
 
             "post" => {
-                let thread_id = args.thread.or(args.id).ok_or_else(|| {
-                    SdkError::InvalidArgument("post requires `thread`".into())
-                })?;
-                let pt_raw = args.post_type.ok_or_else(|| {
-                    SdkError::InvalidArgument("post requires `type`".into())
-                })?;
+                let thread_id = args
+                    .thread
+                    .or(args.id)
+                    .ok_or_else(|| SdkError::InvalidArgument("post requires `thread`".into()))?;
+                let pt_raw = args
+                    .post_type
+                    .ok_or_else(|| SdkError::InvalidArgument("post requires `type`".into()))?;
                 let post_type = PostType::parse(&pt_raw)?;
-                let body = args.body.ok_or_else(|| {
-                    SdkError::InvalidArgument("post requires `body`".into())
-                })?;
+                let body = args
+                    .body
+                    .ok_or_else(|| SdkError::InvalidArgument("post requires `body`".into()))?;
                 let basis = match args.basis {
                     Some(b) => Some(EpistemicBasis::parse(&b)?),
                     None => None,
@@ -7223,10 +7229,7 @@ impl Tool for BoardToolExecutor {
                 let turf = store.turf(filters.as_deref())?;
                 let mut lines = Vec::new();
                 for l in &turf.locks {
-                    lines.push(format!(
-                        "Lock {}: {}, stale={}",
-                        l.scope, l.holder, l.stale
-                    ));
+                    lines.push(format!("Lock {}: {}, stale={}", l.scope, l.holder, l.stale));
                 }
                 for h in &turf.holds {
                     lines.push(format!("Hold {}: {} ({})", h.scope, h.holder, h.reason));
@@ -7290,9 +7293,10 @@ impl Tool for BoardToolExecutor {
             }
 
             "vote" => {
-                let pid = args.post_id.or(args.id).ok_or_else(|| {
-                    SdkError::InvalidArgument("vote requires `post_id`".into())
-                })?;
+                let pid = args
+                    .post_id
+                    .or(args.id)
+                    .ok_or_else(|| SdkError::InvalidArgument("vote requires `post_id`".into()))?;
                 let karma = args.karma.ok_or_else(|| {
                     SdkError::InvalidArgument("vote requires `karma` (-1, 0, or 1)".into())
                 })?;
@@ -7308,13 +7312,13 @@ impl Tool for BoardToolExecutor {
             }
 
             "watch" | "unwatch" => {
-                let kind_raw = args.kind.ok_or_else(|| {
-                    SdkError::InvalidArgument(format!("{op} requires `kind`"))
-                })?;
+                let kind_raw = args
+                    .kind
+                    .ok_or_else(|| SdkError::InvalidArgument(format!("{op} requires `kind`")))?;
                 let kind = WatchKind::parse(&kind_raw)?;
-                let tid = args.id.ok_or_else(|| {
-                    SdkError::InvalidArgument(format!("{op} requires `id`"))
-                })?;
+                let tid = args
+                    .id
+                    .ok_or_else(|| SdkError::InvalidArgument(format!("{op} requires `id`")))?;
                 let wm = if op == "watch" {
                     store.watch(&auth, kind, tid)?
                 } else {
@@ -7337,9 +7341,9 @@ impl Tool for BoardToolExecutor {
             }
 
             "scratch" => {
-                let body = args.body.ok_or_else(|| {
-                    SdkError::InvalidArgument("scratch requires `body`".into())
-                })?;
+                let body = args
+                    .body
+                    .ok_or_else(|| SdkError::InvalidArgument("scratch requires `body`".into()))?;
                 let entry = store.scratch(&auth, body)?;
                 (
                     format!(
@@ -7355,13 +7359,10 @@ impl Tool for BoardToolExecutor {
             }
 
             "blob" => {
-                let body = args.body.ok_or_else(|| {
-                    SdkError::InvalidArgument("blob requires `body`".into())
-                })?;
-                let mime = args
-                    .mime
-                    .as_deref()
-                    .unwrap_or("text/plain; charset=utf-8");
+                let body = args
+                    .body
+                    .ok_or_else(|| SdkError::InvalidArgument("blob requires `body`".into()))?;
+                let mime = args.mime.as_deref().unwrap_or("text/plain; charset=utf-8");
                 let blob = store.put_blob(&auth, body.as_bytes(), mime)?;
                 (
                     format!(

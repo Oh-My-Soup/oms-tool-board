@@ -4,14 +4,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::{env, path::PathBuf, process::ExitCode, time::Duration};
+
 use oms_contracts::ConnectionEpoch;
 use oms_tool_board::{
-    serve_tool_stdio, AgentCredentials, GovernancePackConfig, GovernancePackRouter,
+    AgentCredentials, GovernancePackConfig, GovernancePackRouter, serve_tool_stdio,
 };
-use std::env;
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::Duration;
 
 struct CliOptions {
     connection_epoch: ConnectionEpoch,
@@ -31,9 +29,7 @@ fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
 }
 
 fn parse_mod_seed(raw: &str) -> Result<String, String> {
-    let (name, seed) = raw
-        .split_once(':')
-        .unwrap_or(("mod", raw));
+    let (name, seed) = raw.split_once(':').unwrap_or(("mod", raw));
     let creds = AgentCredentials::from_seed(name, seed)
         .map_err(|e| format!("invalid --moderator-seed: {e}"))?;
     Ok(creds.public_key_hex())
@@ -92,8 +88,8 @@ where
         }
     }
 
-    let workspace_dir = workspace_dir
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let workspace_dir =
+        workspace_dir.unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     Ok(CliOptions {
         connection_epoch,

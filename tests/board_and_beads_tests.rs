@@ -5,33 +5,37 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined, ConfinementPolicy};
+use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot, LogicalCallId, ModuleId,
     ModuleManifest, ModuleTransport, MountMode, PublisherId, SessionId, SpeculationClass,
     ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError,
-    ToolExecutionContext,
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, ToolExecutionContext,
+    default_handshake_info,
 };
 use oms_tool_board::{
-    checked_next_watermark, module_manifest_toml, page_characters, scopes_overlap, AgentAuth,
-    AgentCredentials, AuditPayload, BeadsError, BeadsIssueStatus, BeadsIssueType, BeadsRepository,
-    BeadsShowField, BeadsToolExecutor, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig,
-    CreateIssueInput,
-    EpistemicBasis, GovernancePackConfig, GovernancePackRouter, PostRequest, PostType,
-    RollupOmissions, RollupPayload, RollupSourceRef, RollupStatement, SearchKind, ToolExecutor,
-    UpdateIssueInput, WatchKind, WriteBlockReason, BEADS_DATABASE_FILE, BEADS_DIR_NAME,
-    BEADS_TOOL_ID, BOARD_TOOL_ID, MODULE_ID,
+    AgentAuth, AgentCredentials, AuditPayload, BEADS_DATABASE_FILE, BEADS_DIR_NAME, BEADS_TOOL_ID,
+    BOARD_TOOL_ID, BeadsError, BeadsIssueStatus, BeadsIssueType, BeadsRepository, BeadsShowField,
+    BeadsToolExecutor, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig,
+    CreateIssueInput, EpistemicBasis, GovernancePackConfig, GovernancePackRouter, MODULE_ID,
+    PostRequest, PostType, RollupOmissions, RollupPayload, RollupSourceRef, RollupStatement,
+    SearchKind, ToolExecutor, UpdateIssueInput, WatchKind, WriteBlockReason,
+    checked_next_watermark, module_manifest_toml, page_characters, scopes_overlap,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
-use std::time::Duration;
 
 struct NoopHostProxy;
 
@@ -93,8 +97,7 @@ fn test_1_board_monotonic_watermark_clock_and_tripcode_anti_spoofing() {
 
     // Deterministic tripcode identity derivation
     let arch_creds = AgentCredentials::from_seed("arch", "arch-secret-ed25519-seed").unwrap();
-    let arch_creds_again =
-        AgentCredentials::from_seed("arch", "arch-secret-ed25519-seed").unwrap();
+    let arch_creds_again = AgentCredentials::from_seed("arch", "arch-secret-ed25519-seed").unwrap();
     assert_eq!(arch_creds.handle(), arch_creds_again.handle());
     assert!(arch_creds.handle().starts_with("arch!"));
     assert_eq!(arch_creds.tripcode().len(), 8);
@@ -109,7 +112,10 @@ fn test_1_board_monotonic_watermark_clock_and_tripcode_anti_spoofing() {
 
     let who = store.whoami(&arch_creds.clone().into()).unwrap();
     assert_eq!(who.handle, arch_creds.handle());
-    assert_eq!(who.watermark, 0, "read-only whoami does not advance watermark");
+    assert_eq!(
+        who.watermark, 0,
+        "read-only whoami does not advance watermark"
+    );
 
     // Anti-spoof 1: claiming arch's handle with a different seed fails closed
     let spoof_seed = AgentAuth::Seed {
@@ -186,9 +192,7 @@ fn test_1_board_monotonic_watermark_clock_and_tripcode_anti_spoofing() {
     );
 
     let peer = AgentCredentials::generate("reviewer").unwrap();
-    let vote_wm = store
-        .vote(&peer.clone().into(), p1.id, 1, Some(1))
-        .unwrap();
+    let vote_wm = store.vote(&peer.clone().into(), p1.id, 1, Some(1)).unwrap();
     assert_eq!(vote_wm, 4);
 
     let watch_wm = store
@@ -196,9 +200,7 @@ fn test_1_board_monotonic_watermark_clock_and_tripcode_anti_spoofing() {
         .unwrap();
     assert_eq!(watch_wm, 5);
 
-    let ack_receipt = store
-        .ack(&peer.clone().into(), &[p1.id], Some(5))
-        .unwrap();
+    let ack_receipt = store.ack(&peer.clone().into(), &[p1.id], Some(5)).unwrap();
     assert_eq!(ack_receipt.watermark, 6);
 
     let scratch = store
@@ -328,10 +330,11 @@ fn test_2_board_dibs_turf_locking_and_halt_unhalt_freeze() {
             .may_write(&worker.clone().into(), "path:src/auth.rs")
             .unwrap();
         assert!(!dec.allowed);
-        assert!(dec
-            .block_reasons
-            .iter()
-            .any(|r| matches!(r, WriteBlockReason::BlockedByHalt { .. })));
+        assert!(
+            dec.block_reasons
+                .iter()
+                .any(|r| matches!(r, WriteBlockReason::BlockedByHalt { .. }))
+        );
     }
 
     // Moderator is NOT blocked by HALT
@@ -341,16 +344,18 @@ fn test_2_board_dibs_turf_locking_and_halt_unhalt_freeze() {
     assert!(mod_dec.allowed);
 
     // Non-moderator cannot UNHALT
-    let unhalt_by_worker =
-        PostRequest::new(thread.id, PostType::Unhalt, "Worker trying to unhalt");
+    let unhalt_by_worker = PostRequest::new(thread.id, PostType::Unhalt, "Worker trying to unhalt");
     assert!(matches!(
         store.post(&agent_b.clone().into(), unhalt_by_worker),
         Err(BoardError::PermissionDenied(_))
     ));
 
     // Moderator posts UNHALT -> lifts freeze for all workers!
-    let unhalt_by_mod =
-        PostRequest::new(thread.id, PostType::Unhalt, "Regression resolved; lifting HALT");
+    let unhalt_by_mod = PostRequest::new(
+        thread.id,
+        PostType::Unhalt,
+        "Regression resolved; lifting HALT",
+    );
     store.post(&mod_creds.into(), unhalt_by_mod).unwrap();
 
     assert!(
@@ -382,10 +387,9 @@ fn test_3_epistemic_claims_debunk_contested_fts5_search_and_rollup_provenance() 
         .unwrap()
         .with_clade("gemini");
 
-    let store = BoardStore::open(
-        BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds),
-    )
-    .unwrap();
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
 
     let thread = store
         .new_thread(&alice.clone().into(), "SQLite WAL Epistemics")
@@ -521,8 +525,7 @@ fn test_3_epistemic_claims_debunk_contested_fts5_search_and_rollup_provenance() 
     let cur_wm = store.current_watermark().unwrap();
 
     // 1) Rollup with future watermark fails closed
-    let mut future_rollup =
-        PostRequest::new(thread.id, PostType::Rollup, "Invalid future rollup");
+    let mut future_rollup = PostRequest::new(thread.id, PostType::Rollup, "Invalid future rollup");
     future_rollup.rollup = Some(RollupPayload {
         scope: vec!["path:src/storage.rs".to_owned()],
         watermark: cur_wm + 50,
@@ -593,7 +596,11 @@ fn test_3_epistemic_claims_debunk_contested_fts5_search_and_rollup_provenance() 
 
     // Bob stores probe blob and posts AUDIT on Alice's ROLLUP
     let probe_blob = store
-        .put_blob(&bob.clone().into(), b"{\"probes\":3,\"mismatches\":0}", "application/json")
+        .put_blob(
+            &bob.clone().into(),
+            b"{\"probes\":3,\"mismatches\":0}",
+            "application/json",
+        )
         .unwrap();
     let mut audit_req = PostRequest::new(
         thread.id,
@@ -643,7 +650,11 @@ fn test_4_board_mentions_watched_thread_inbox_and_watermark_ack() {
 
     // Watcher subscribes to `watched_thread`
     store
-        .watch(&watcher.clone().into(), WatchKind::Thread, watched_thread.id)
+        .watch(
+            &watcher.clone().into(),
+            WatchKind::Thread,
+            watched_thread.id,
+        )
         .unwrap();
 
     // 1. Post in watched thread -> delivered with why = "watched-thread"
@@ -665,7 +676,10 @@ fn test_4_board_mentions_watched_thread_inbox_and_watermark_ack() {
             PostRequest::new(
                 other_thread.id,
                 PostType::Info,
-                format!("Hey @{} please review the fence epochs!", watcher_info.handle),
+                format!(
+                    "Hey @{} please review the fence epochs!",
+                    watcher_info.handle
+                ),
             ),
         )
         .unwrap();
@@ -678,9 +692,7 @@ fn test_4_board_mentions_watched_thread_inbox_and_watermark_ack() {
         )
         .unwrap();
 
-    let inbox_all = store
-        .inbox(&watcher.clone().into(), None, 50, 0)
-        .unwrap();
+    let inbox_all = store.inbox(&watcher.clone().into(), None, 50, 0).unwrap();
     assert_eq!(inbox_all.len(), 2);
     assert_eq!(inbox_all[0].post.id, p_watch.id);
     assert_eq!(inbox_all[0].why, "watched-thread");
@@ -700,9 +712,7 @@ fn test_4_board_mentions_watched_thread_inbox_and_watermark_ack() {
         .unwrap();
     assert_eq!(ack1.acknowledged_ids, vec![p_watch.id]);
 
-    let remaining = store
-        .inbox(&watcher.clone().into(), None, 50, 0)
-        .unwrap();
+    let remaining = store.inbox(&watcher.clone().into(), None, 50, 0).unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].post.id, p_mention.id);
 
@@ -710,7 +720,12 @@ fn test_4_board_mentions_watched_thread_inbox_and_watermark_ack() {
     store
         .ack(&watcher.clone().into(), &[p_mention.id], None)
         .unwrap();
-    assert!(store.inbox(&watcher.into(), None, 50, 0).unwrap().is_empty());
+    assert!(
+        store
+            .inbox(&watcher.into(), None, 50, 0)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // ============================================================================
@@ -724,10 +739,9 @@ fn test_5_board_rfc_rulings_queries_xref_and_obsolete() {
     let proposer = AgentCredentials::from_seed("prop", "prop-seed-5").unwrap();
     let responder = AgentCredentials::from_seed("resp", "resp-seed-5").unwrap();
 
-    let store = BoardStore::open(
-        BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds),
-    )
-    .unwrap();
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
     let _ = store.whoami(&responder.clone().into()).unwrap();
 
     let th = store
@@ -765,16 +779,21 @@ fn test_5_board_rfc_rulings_queries_xref_and_obsolete() {
         .rfc_id
         .unwrap();
 
-    let mut nack = PostRequest::new(th.id, PostType::Nack, "Downstream still depends on legacy.rs");
+    let mut nack = PostRequest::new(
+        th.id,
+        PostType::Nack,
+        "Downstream still depends on legacy.rs",
+    );
     nack.rfc_id = Some(rfc2_id);
     nack.reason = Some("Active callers in CLI".to_owned());
     store.post(&responder.clone().into(), nack).unwrap();
 
     let turf = store.turf(None).unwrap();
-    assert!(turf
-        .rfcs
-        .iter()
-        .any(|r| r.id == rfc2_id && r.phase == "nacked"));
+    assert!(
+        turf.rfcs
+            .iter()
+            .any(|r| r.id == rfc2_id && r.phase == "nacked")
+    );
 
     // ASK -> VOLUNTEER -> ANSWER lifecycle
     let mut ask = PostRequest::new(th.id, PostType::Ask, "What is max frame cap in oms-wire?");
@@ -798,7 +817,11 @@ fn test_5_board_rfc_rulings_queries_xref_and_obsolete() {
     let replacement = store
         .post(
             &responder.clone().into(),
-            PostRequest::new(th.id, PostType::Info, "Updated max_frame_bytes documentation"),
+            PostRequest::new(
+                th.id,
+                PostType::Info,
+                "Updated max_frame_bytes documentation",
+            ),
         )
         .unwrap();
 
@@ -955,7 +978,8 @@ fn test_6_beads_lifecycle_ready_vs_blocked_auto_promotion_memory_and_paging() {
     assert!(tree.contains("blocks -> bd-3"));
     assert!(tree.contains("blocks -> bd-2"));
 
-    let long_insight = "Always set PRAGMA temp_store = MEMORY under Landlock confinement. ".repeat(200);
+    let long_insight =
+        "Always set PRAGMA temp_store = MEMORY under Landlock confinement. ".repeat(200);
     let mem = repo.remember(&long_insight, None).unwrap();
     let (_, page1) = repo.memory_paged(&mem.key, 0).unwrap();
     assert_eq!(page1.offset, 0);
@@ -963,7 +987,10 @@ fn test_6_beads_lifecycle_ready_vs_blocked_auto_promotion_memory_and_paging() {
     let (_, page2) = repo
         .memory_paged(&mem.key, page1.next_offset.unwrap())
         .unwrap();
-    assert_eq!(format!("{}{}", page1.slice, page2.slice), long_insight.trim());
+    assert_eq!(
+        format!("{}{}", page1.slice, page2.slice),
+        long_insight.trim()
+    );
 
     let (_, design_page) = repo
         .show_field_paged(&epic.id, BeadsShowField::Design, 0)
@@ -997,7 +1024,10 @@ fn test_7_beads_atomic_claim_contention_fails_closed_without_overwriting_assigne
     let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
 
     let bd1 = repo
-        .create(CreateIssueInput::new("Implement atomic claim guard", "lead"))
+        .create(CreateIssueInput::new(
+            "Implement atomic claim guard",
+            "lead",
+        ))
         .unwrap();
     assert_eq!(bd1.id, "bd-1");
 
@@ -1103,9 +1133,15 @@ fn test_8_beads_dag_cycle_detection_rejects_self_loops_and_cycles_fail_closed() 
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
 
-    let a = repo.create(CreateIssueInput::new("Task A", "arch")).unwrap();
-    let b = repo.create(CreateIssueInput::new("Task B", "arch")).unwrap();
-    let c = repo.create(CreateIssueInput::new("Task C", "arch")).unwrap();
+    let a = repo
+        .create(CreateIssueInput::new("Task A", "arch"))
+        .unwrap();
+    let b = repo
+        .create(CreateIssueInput::new("Task B", "arch"))
+        .unwrap();
+    let c = repo
+        .create(CreateIssueInput::new("Task C", "arch"))
+        .unwrap();
 
     // Self-loop `A -> A` rejected fail-closed
     let self_loop = repo
@@ -1132,7 +1168,10 @@ fn test_8_beads_dag_cycle_detection_rejects_self_loops_and_cycles_fail_closed() 
         } => {
             assert_eq!(child_id, c.id);
             assert_eq!(blocker_id, a.id);
-            assert_eq!(cycle_path, vec![c.id.clone(), a.id.clone(), b.id.clone(), c.id.clone()]);
+            assert_eq!(
+                cycle_path,
+                vec![c.id.clone(), a.id.clone(), b.id.clone(), c.id.clone()]
+            );
         }
         other => panic!("expected DependencyCycleDetected, got {other:?}"),
     }
@@ -1158,14 +1197,18 @@ async fn test_9_manifest_contract_and_in_process_governance_pack_router() {
     assert_eq!(manifest.interfaces.len(), 1);
     let iface = &manifest.interfaces[0];
     assert_eq!(iface.slot, ContractSlot::Tool);
-    assert!(iface
-        .capabilities
-        .iter()
-        .any(|c| matches!(c, CapabilitySpec::FsRead { .. })));
-    assert!(iface
-        .capabilities
-        .iter()
-        .any(|c| matches!(c, CapabilitySpec::FsWrite { .. })));
+    assert!(
+        iface
+            .capabilities
+            .iter()
+            .any(|c| matches!(c, CapabilitySpec::FsRead { .. }))
+    );
+    assert!(
+        iface
+            .capabilities
+            .iter()
+            .any(|c| matches!(c, CapabilitySpec::FsWrite { .. }))
+    );
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let router =
@@ -1199,10 +1242,12 @@ async fn test_9_manifest_contract_and_in_process_governance_pack_router() {
         .await
         .unwrap();
     assert!(!who_out.is_error);
-    assert!(who_out.details_json["handle"]
-        .as_str()
-        .unwrap()
-        .starts_with("router!"));
+    assert!(
+        who_out.details_json["handle"]
+            .as_str()
+            .unwrap()
+            .starts_with("router!")
+    );
 
     let init_out = beads_exec
         .execute(
@@ -1399,7 +1444,10 @@ async fn test_10_confined_protobuf_stdio_rpc_server_roundtrip_board_and_beads() 
         ))
         .await
         .expect("RPC beads ready");
-    assert_eq!(ready_out.details_json["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        ready_out.details_json["issues"].as_array().unwrap().len(),
+        1
+    );
 
     // Alice claims `bd-1`, Bob's competing claim over RPC fails closed!
     client
@@ -1541,10 +1589,9 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
     assert!(scopes_overlap("board:1", "path:src/x.rs"));
     assert!(!scopes_overlap("board:2", "path:src/x.rs"));
 
-    let store = BoardStore::open(
-        BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds),
-    )
-    .unwrap();
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
 
     let board2_id = store
         .create_board(&mod_creds.clone().into(), "/board-two", "Board Two")
@@ -1585,10 +1632,12 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
         .may_write_on_board(&agent_b.clone().into(), 2, "path:src/b2_other.rs")
         .unwrap();
     assert!(!b2_file.allowed);
-    assert!(b2_file
-        .block_reasons
-        .iter()
-        .any(|r| matches!(r, WriteBlockReason::BlockedByHalt { .. })));
+    assert!(
+        b2_file
+            .block_reasons
+            .iter()
+            .any(|r| matches!(r, WriteBlockReason::BlockedByHalt { .. }))
+    );
 
     // 2. Writes on `board:1` (whole-board AND file-level) MUST NOT be falsely blocked!
     let b1_whole = store.may_write(&agent_b.clone().into(), "board:1").unwrap();
@@ -1615,16 +1664,22 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
         Err(BoardError::PermissionDenied(_))
     ));
 
-    let mut blocked_ext_b2 =
-        PostRequest::new(t2.id, PostType::ExtendDibs, "Attempt EXTEND-DIBS on halted board:2");
+    let mut blocked_ext_b2 = PostRequest::new(
+        t2.id,
+        PostType::ExtendDibs,
+        "Attempt EXTEND-DIBS on halted board:2",
+    );
     blocked_ext_b2.symbol = Some("path:src/b2_existing.rs".to_owned());
     assert!(matches!(
         store.post(&agent_a.clone().into(), blocked_ext_b2),
         Err(BoardError::PermissionDenied(_))
     ));
 
-    let mut blocked_drop_b2 =
-        PostRequest::new(t2.id, PostType::DropDibs, "Attempt DROP-DIBS on halted board:2");
+    let mut blocked_drop_b2 = PostRequest::new(
+        t2.id,
+        PostType::DropDibs,
+        "Attempt DROP-DIBS on halted board:2",
+    );
     blocked_drop_b2.symbol = Some("path:src/b2_existing.rs".to_owned());
     assert!(matches!(
         store.post(&agent_a.clone().into(), blocked_drop_b2),
@@ -1636,7 +1691,9 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
         PostRequest::new(t1.id, PostType::Dibs, "Acquire DIBS on unhalted board:1");
     allowed_dibs_b1.symbol = Some("path:src/b1_file.rs".to_owned());
     allowed_dibs_b1.ttl_ms = Some(60_000);
-    store.post(&agent_a.clone().into(), allowed_dibs_b1).unwrap();
+    store
+        .post(&agent_a.clone().into(), allowed_dibs_b1)
+        .unwrap();
 
     // 5. Moderator UNHALT on `board:2` restores `board:2` writes & DIBS.
     let mut unhalt_b2 = PostRequest::new(t2.id, PostType::Unhalt, "Lifting board:2 halt");
@@ -1668,18 +1725,15 @@ fn test_12_board_scoped_halt_isolates_boards_and_blocks_dibs_on_halted_board() {
     let mut dibs_after_unhalt =
         PostRequest::new(t2.id, PostType::Dibs, "Acquire DIBS after board:2 unhalt");
     dibs_after_unhalt.symbol = Some("path:src/b2_new.rs".to_owned());
-    store.post(&agent_b.clone().into(), dibs_after_unhalt).unwrap();
+    store
+        .post(&agent_b.clone().into(), dibs_after_unhalt)
+        .unwrap();
 
     // Once Agent A drops `path:src/b2_existing.rs`, Agent B is allowed on `board:2` as a whole!
     let mut drop_b2 = PostRequest::new(t2.id, PostType::DropDibs, "Drop board:2 DIBS after unhalt");
     drop_b2.symbol = Some("path:src/b2_existing.rs".to_owned());
     store.post(&agent_a.into(), drop_b2).unwrap();
-    assert!(
-        store
-            .may_write(&agent_b.into(), "board:2")
-            .unwrap()
-            .allowed
-    );
+    assert!(store.may_write(&agent_b.into(), "board:2").unwrap().allowed);
 }
 
 // ============================================================================
@@ -1727,8 +1781,11 @@ fn test_13_board_moderator_drop_dibs_stale_extend_rejection_and_rollup_kernel() 
     ));
 
     // Moderator CAN drop Agent A's stuck lease (matching `oms-board-kernel::turf::drop_dibs`).
-    let mut mod_drop =
-        PostRequest::new(thread.id, PostType::DropDibs, "Moderator clearing stuck lease");
+    let mut mod_drop = PostRequest::new(
+        thread.id,
+        PostType::DropDibs,
+        "Moderator clearing stuck lease",
+    );
     mod_drop.symbol = Some("path:src/stuck.rs".to_owned());
     store.post(&mod_creds.clone().into(), mod_drop).unwrap();
 
@@ -1755,8 +1812,11 @@ fn test_13_board_moderator_drop_dibs_stale_extend_rejection_and_rollup_kernel() 
 
     // Advance past 10s TTL -> lease becomes stale (`l.stale == true`) -> EXTEND-DIBS fails closed!
     now_ms.fetch_add(15_000, Ordering::SeqCst);
-    let mut stale_ext =
-        PostRequest::new(thread.id, PostType::ExtendDibs, "Attempt extending stale lease");
+    let mut stale_ext = PostRequest::new(
+        thread.id,
+        PostType::ExtendDibs,
+        "Attempt extending stale lease",
+    );
     stale_ext.symbol = Some("path:src/expiring.rs".to_owned());
     stale_ext.ttl_ms = Some(10_000);
     assert!(
@@ -1794,8 +1854,11 @@ fn test_13_board_moderator_drop_dibs_stale_extend_rejection_and_rollup_kernel() 
     ));
 
     // 4. ROLLUP citing an item stamped AFTER `rollup.watermark` fails closed via `validate_rollup_provenance`.
-    let mut causal_violation_rollup =
-        PostRequest::new(thread.id, PostType::Rollup, "Rollup with post-watermark citation");
+    let mut causal_violation_rollup = PostRequest::new(
+        thread.id,
+        PostType::Rollup,
+        "Rollup with post-watermark citation",
+    );
     causal_violation_rollup.rollup = Some(RollupPayload {
         scope: vec!["board:1".to_owned()],
         watermark: later_post.watermark - 1,
@@ -1994,12 +2057,24 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
 
-    let a = repo.create(CreateIssueInput::new("Node A", "arch")).unwrap();
-    let b = repo.create(CreateIssueInput::new("Node B", "arch")).unwrap();
-    let c = repo.create(CreateIssueInput::new("Node C", "arch")).unwrap();
-    let d = repo.create(CreateIssueInput::new("Node D", "arch")).unwrap();
-    let e = repo.create(CreateIssueInput::new("Node E (independent)", "arch")).unwrap();
-    let deferred = repo.create(CreateIssueInput::new("Deferred item", "arch")).unwrap();
+    let a = repo
+        .create(CreateIssueInput::new("Node A", "arch"))
+        .unwrap();
+    let b = repo
+        .create(CreateIssueInput::new("Node B", "arch"))
+        .unwrap();
+    let c = repo
+        .create(CreateIssueInput::new("Node C", "arch"))
+        .unwrap();
+    let d = repo
+        .create(CreateIssueInput::new("Node D", "arch"))
+        .unwrap();
+    let e = repo
+        .create(CreateIssueInput::new("Node E (independent)", "arch"))
+        .unwrap();
+    let deferred = repo
+        .create(CreateIssueInput::new("Deferred item", "arch"))
+        .unwrap();
     repo.update(UpdateIssueInput {
         id: deferred.id.clone(),
         status: Some(BeadsIssueStatus::Deferred),
@@ -2038,7 +2113,12 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
     }
 
     // Verify exact Ready ⊔ Blocked partition of Open beads (Deferred excluded from both!).
-    let ready: Vec<String> = repo.ready(50, 0).unwrap().into_iter().map(|i| i.id).collect();
+    let ready: Vec<String> = repo
+        .ready(50, 0)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
     let blocked: Vec<String> = repo
         .blocked(50, 0)
         .unwrap()
@@ -2050,12 +2130,20 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
     assert!(!ready.contains(&deferred.id));
     assert!(!blocked.contains(&deferred.id));
     for r in &ready {
-        assert!(!blocked.contains(r), "ready and blocked must be strictly disjoint");
+        assert!(
+            !blocked.contains(r),
+            "ready and blocked must be strictly disjoint"
+        );
     }
 
     // Close D -> promotes C to ready, while A and B stay blocked!
     repo.close(&[d.id.clone()], Some("done D")).unwrap();
-    let ready_2: Vec<String> = repo.ready(50, 0).unwrap().into_iter().map(|i| i.id).collect();
+    let ready_2: Vec<String> = repo
+        .ready(50, 0)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
     let blocked_2: Vec<String> = repo
         .blocked(50, 0)
         .unwrap()
@@ -2096,15 +2184,24 @@ fn test_15_beads_kernel_dag_cycles_ready_blocked_partition_and_paging_bounds() {
     let (_, p1) = repo
         .show_field_paged(&e.id, BeadsShowField::Description, 0)
         .unwrap();
-    assert_eq!((p1.offset, p1.end_offset, p1.next_offset), (0, 8_000, Some(8_000)));
+    assert_eq!(
+        (p1.offset, p1.end_offset, p1.next_offset),
+        (0, 8_000, Some(8_000))
+    );
     let (_, p2) = repo
         .show_field_paged(&e.id, BeadsShowField::Description, 8_000)
         .unwrap();
-    assert_eq!((p2.offset, p2.end_offset, p2.next_offset), (8_000, 16_000, Some(16_000)));
+    assert_eq!(
+        (p2.offset, p2.end_offset, p2.next_offset),
+        (8_000, 16_000, Some(16_000))
+    );
     let (_, p3) = repo
         .show_field_paged(&e.id, BeadsShowField::Description, 16_000)
         .unwrap();
-    assert_eq!((p3.offset, p3.end_offset, p3.next_offset), (16_000, 16_005, None));
+    assert_eq!(
+        (p3.offset, p3.end_offset, p3.next_offset),
+        (16_000, 16_005, None)
+    );
     assert_eq!(format!("{}{}{}", p1.slice, p2.slice, p3.slice), big_body);
 
     let mem = repo.remember(&big_body, Some("verus-paging-mem")).unwrap();
@@ -2207,7 +2304,10 @@ fn m23_ready_frontier_orders_by_verified_effective_priority() {
     assert!(shown_json.get("effective_priority").is_none());
 
     let ready_json = serde_json::to_value(&ready[1]).unwrap();
-    assert_eq!(ready_json.get("effective_priority"), Some(&serde_json::json!(0)));
+    assert_eq!(
+        ready_json.get("effective_priority"),
+        Some(&serde_json::json!(0))
+    );
 }
 
 // ============================================================================

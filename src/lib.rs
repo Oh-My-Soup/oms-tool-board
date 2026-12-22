@@ -20,34 +20,32 @@
 pub mod beads;
 pub mod board;
 
+use std::{path::PathBuf, sync::Arc};
+
 pub use beads::{
-    page_characters, sanitize_issue_prefix, BeadsBlockerSummary, BeadsDependency, BeadsError,
-    BeadsIssue, BeadsIssueStatus, BeadsIssueType, BeadsMemory, BeadsRepository, BeadsShowField,
-    BeadsStats, BeadsToolExecutor, CreateIssueInput, PagedText, UpdateIssueInput,
     BEADS_BATCH_ID_CAP, BEADS_DATABASE_FILE, BEADS_DETAIL_FIELD_CAP, BEADS_DIR_NAME,
     BEADS_LIST_RESULT_CAP, BEADS_SHOW_ID_CAP, BEADS_TOOL_ID, BLOCKING_DEPENDENCY_TYPES,
+    BeadsBlockerSummary, BeadsDependency, BeadsError, BeadsIssue, BeadsIssueStatus, BeadsIssueType,
+    BeadsMemory, BeadsRepository, BeadsShowField, BeadsStats, BeadsToolExecutor, CreateIssueInput,
+    PagedText, UpdateIssueInput, page_characters, sanitize_issue_prefix,
 };
 pub use board::{
+    AckReceipt, AgentAuth, AgentCredentials, AuditPayload, BOARD_TOOL_ID, BlobEntry, BoardBriefing,
+    BoardClaim, BoardEdge, BoardError, BoardPost, BoardSearchHit, BoardSearchQuery, BoardStore,
+    BoardStoreConfig, BoardThread, BoardToolExecutor, ClaimStanding, ClaimView, ConcernHoldView,
+    DEFAULT_DIBS_TTL_MS, DibsLockView, DistinctClaimEdge, EpistemicBasis, HaltView, InboxItem,
+    MAX_TURF_TTL_MS, MayWriteDecision, PostRequest, PostType, ProbeHit, RfcView, RollupOmissions,
+    RollupPayload, RollupSourceRef, RollupStatement, ScratchEntry, SearchKind, ThreadState,
+    ThreadView, TurfView, WORKSPACE_ROOT_HANDLE, WatchKind, Watermark, WhoAmI, WriteBlockReason,
     checked_next_watermark, derive_tripcode_handle, derive_tripcode_suffix, normalize_scope,
-    scopes_overlap, validate_epistemic_tier, AckReceipt, AgentAuth, AgentCredentials,
-    AuditPayload, BlobEntry, BoardBriefing, BoardClaim, BoardEdge, BoardError, BoardPost,
-    BoardSearchHit, BoardSearchQuery, BoardStore, BoardStoreConfig, BoardThread,
-    BoardToolExecutor, ClaimStanding, ClaimView, ConcernHoldView, DibsLockView,
-    DistinctClaimEdge, EpistemicBasis, HaltView, InboxItem, MayWriteDecision, PostRequest,
-    PostType, ProbeHit, RfcView, RollupOmissions, RollupPayload, RollupSourceRef, RollupStatement,
-    ScratchEntry, SearchKind, ThreadState, ThreadView, TurfView, WatchKind, Watermark, WhoAmI,
-    WriteBlockReason, BOARD_TOOL_ID, DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, WORKSPACE_ROOT_HANDLE,
+    scopes_overlap, validate_epistemic_tier,
 };
-pub use oms_sdk::Tool as ToolExecutor;
-
 use oms_contracts::{
     ConnectionEpoch, ContractSlot, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError, Tool, ToolExecutionContext};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::path::PathBuf;
-use std::sync::Arc;
+pub use oms_sdk::Tool as ToolExecutor;
+use oms_sdk::{RpcToolServer, SdkError, Tool, ToolExecutionContext, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-board";
