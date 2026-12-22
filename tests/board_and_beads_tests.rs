@@ -2762,3 +2762,23 @@ fn a_lock_on_one_board_does_not_replace_a_live_lock_on_another() {
         .post(&board.bob, dibs_on(second.id, "path:src/a.rs", 1_000))
         .unwrap();
 }
+
+#[test]
+fn an_rfc_window_beyond_the_database_range_does_not_become_short() {
+    let board = ClockedBoard::open();
+    let thread = board.store.new_thread(&board.alice, "Delete").unwrap();
+    let mut rfc = PostRequest::new(thread.id, PostType::Rfc, "Delete the module");
+    rfc.symbol = Some("path:src/a.rs".to_owned());
+    rfc.action = Some("delete".to_owned());
+    rfc.window_ms = Some(u64::MAX);
+    let rfc_id = board.store.post(&board.alice, rfc).unwrap().rfc_id;
+
+    board.now_ms.fetch_add(120_000, Ordering::SeqCst);
+    let mut lgtm = PostRequest::new(thread.id, PostType::Lgtm, "Looks good");
+    lgtm.rfc_id = rfc_id;
+    board.store.post(&board.bob, lgtm).unwrap();
+    assert_eq!(
+        board.store.turf(None).unwrap().rfcs.first().unwrap().phase,
+        "open"
+    );
+}

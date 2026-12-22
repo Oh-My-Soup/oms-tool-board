@@ -259,7 +259,7 @@ pub(super) fn apply_post_effects(
                     agent.handle,
                     rfc_scope,
                     action,
-                    i64::try_from(window_ms).unwrap_or(60_000),
+                    i64::try_from(window_ms).unwrap_or(i64::MAX),
                     i64::from(irreversible),
                     i64::try_from(now_ms).unwrap_or(0),
                     i64::try_from(wm).unwrap_or(0),
