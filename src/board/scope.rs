@@ -303,6 +303,22 @@ pub(super) fn scopes_overlap_on_boards(
     held == target
 }
 
+/// Whether an item with these scopes is in one of the `wanted` scopes. Without a wanted scope, every
+/// item is.
+pub(super) fn is_in_wanted_scope(
+    wanted: &[String],
+    item_scopes: &[String],
+    item_board_id: u64,
+) -> bool {
+    wanted.is_empty()
+        || wanted.iter().any(|wanted| {
+            wanted == "board:*"
+                || item_scopes.iter().any(|actual| {
+                    actual == wanted || scopes_overlap_on_boards(wanted, 1, actual, item_board_id)
+                })
+        })
+}
+
 /// Check whether two normalized turf scopes overlap for single-writer `DIBS` / `CONCERN` / `HALT`,
 /// backed directly by Verus-verified `oms_board_kernel::turf::scopes_overlap`.
 pub fn scopes_overlap(held: &str, target: &str) -> bool {

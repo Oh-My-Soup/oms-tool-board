@@ -10,7 +10,7 @@ use crate::board::{
     error::BoardError,
     post::load_post_from_conn,
     post_type::{PostType, validate_epistemic_tier},
-    scope::scopes_overlap_on_boards,
+    scope::is_in_wanted_scope,
     store::BoardStore,
 };
 
@@ -115,18 +115,8 @@ impl BoardStore {
         let kind_allowed = |kind: SearchKind| -> bool {
             request.kinds.is_empty() || request.kinds.contains(&kind)
         };
-        let scope_matches = |item_scopes: &[String], item_board_id: u64| -> bool {
-            if norm_scopes.is_empty() {
-                return true;
-            }
-            norm_scopes.iter().any(|wanted| {
-                if wanted == "board:*" {
-                    return true;
-                }
-                item_scopes.iter().any(|actual| {
-                    actual == wanted || scopes_overlap_on_boards(wanted, 1, actual, item_board_id)
-                })
-            })
+        let scope_matches = |item_scopes: &[String], item_board_id: u64| {
+            is_in_wanted_scope(&norm_scopes, item_scopes, item_board_id)
         };
 
         let guard = self

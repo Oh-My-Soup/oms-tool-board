@@ -2782,3 +2782,39 @@ fn an_rfc_window_beyond_the_database_range_does_not_become_short() {
         "open"
     );
 }
+
+#[test]
+fn a_briefing_shows_the_newest_rollup_and_not_the_most_popular_one() {
+    let board = ClockedBoard::open();
+    let thread = board.store.new_thread(&board.alice, "Rollups").unwrap();
+    let source = board
+        .store
+        .post(
+            &board.alice,
+            PostRequest::new(thread.id, PostType::Info, "A fact"),
+        )
+        .unwrap();
+    let rollup = || {
+        let mut request = PostRequest::new(thread.id, PostType::Rollup, "Summary");
+        request.rollup = Some(RollupPayload {
+            scope: Vec::new(),
+            watermark: board.store.current_watermark().unwrap(),
+            level: 1,
+            statements: vec![RollupStatement {
+                text: "A fact".to_owned(),
+                src: vec![RollupSourceRef {
+                    kind: "post".to_owned(),
+                    id: source.id,
+                }],
+            }],
+            omissions: RollupOmissions::default(),
+        });
+        board.store.post(&board.alice, request).unwrap()
+    };
+    let old = rollup();
+    let new = rollup();
+    board.store.vote(&board.bob, old.id, 1, None).unwrap();
+
+    let briefing = board.store.brief(&board.alice, &[]).unwrap();
+    assert_eq!(briefing.latest_rollup.unwrap().id, new.id);
+}
