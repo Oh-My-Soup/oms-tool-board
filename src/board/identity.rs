@@ -1,7 +1,6 @@
 //! Agent identities: Ed25519 credentials, tripcode handles and signature checks.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 
 use crate::board::error::BoardError;
@@ -117,8 +116,11 @@ impl AgentCredentials {
 
     /// Generate a fresh random Ed25519 keypair via OS CSPRNG.
     pub fn generate(name: impl AsRef<str>) -> Result<Self, BoardError> {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        Self::from_signing_key(name, signing_key)
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).map_err(|error| {
+            BoardError::AuthenticationFailed(format!("OS CSPRNG unavailable: {error}"))
+        })?;
+        Self::from_secret_bytes(name, &secret)
     }
 
     /// Attach a model clade tag (used for independent multi-clade canon reproduction).

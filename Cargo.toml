@@ -9,7 +9,8 @@ description = "Issue tracker and shared agent board tools for OMS"
 
 [dependencies]
 async-trait = "0.1"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
+getrandom = "0.4"
 hex = "0.4"
 oms-beads-kernel = { path = "../oms-engine/crates/oms-beads-kernel" }
 oms-board-kernel = { path = "../oms-engine/crates/oms-board-kernel" }
@@ -17,8 +18,7 @@ oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
-rand_core = { version = "0.6", features = ["getrandom"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
