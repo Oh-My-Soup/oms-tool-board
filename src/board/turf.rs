@@ -350,7 +350,7 @@ pub(super) struct LockRow {
 }
 
 impl LockRow {
-    fn to_kernel_lease(&self, _current_watermark: u64) -> Option<KernelDibsLease> {
+    fn to_kernel_lease(&self) -> Option<KernelDibsLease> {
         let scope = scope_to_turf_scope(&self.view.scope, self.board_id)?;
         let expires_wm = if self.view.stale {
             KernelWatermark::new(0)
@@ -411,7 +411,7 @@ pub(super) fn build_kernel_governance_state(
     let mut state = KernelBoardGovernanceState::new(KernelWatermark::new(eval_watermark));
     state.halted = halted;
     for row in lock_rows {
-        if let Some(lease) = row.to_kernel_lease(eval_watermark) {
+        if let Some(lease) = row.to_kernel_lease() {
             state.active_dibs.push(lease);
         }
     }
