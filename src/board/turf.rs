@@ -292,7 +292,6 @@ impl BoardStore {
 
     /// `turf`: Inspect active/stale `DIBS` locks, `CONCERN` holds, active `HALT`s, and `RFC`s.
     pub fn turf(&self, filter_scopes: Option<&[String]>) -> Result<TurfView, BoardError> {
-        let now_ms = self.now_ms();
         let mut normalized_filters = Vec::new();
         if let Some(raw_list) = filter_scopes {
             for raw in raw_list {
@@ -303,6 +302,7 @@ impl BoardStore {
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let now_ms = self.now_ms(&guard)?;
         let wm = read_clock_watermark_conn(&guard)?;
         let matches_filter = |scope: &str, item_board_id: u64| -> bool {
             normalized_filters.is_empty()

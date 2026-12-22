@@ -2656,3 +2656,71 @@ fn an_issue_counter_at_its_limit_is_an_error() {
         Err(BeadsError::InvalidArgument(_))
     ));
 }
+
+// ============================================================================
+// Board rules that hold in unusual orders of events
+// ============================================================================
+
+fn dibs_on(thread_id: u64, scope: &str, ttl_ms: u64) -> PostRequest {
+    let mut request = PostRequest::new(thread_id, PostType::Dibs, "Working on it");
+    request.symbol = Some(scope.to_owned());
+    request.ttl_ms = Some(ttl_ms);
+    request
+}
+
+/// A board store with a clock that the test sets, and two agents without special rights.
+struct ClockedBoard {
+    _dir: tempfile::TempDir,
+    now_ms: Arc<AtomicU64>,
+    store: BoardStore,
+    alice: AgentAuth,
+    bob: AgentAuth,
+}
+
+impl ClockedBoard {
+    fn open() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now_ms = Arc::new(AtomicU64::new(1_800_000_000_000));
+        let clock = Arc::clone(&now_ms);
+        let config = BoardStoreConfig::for_workspace(dir.path())
+            .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        Self {
+            _dir: dir,
+            now_ms,
+            store: BoardStore::open(config).unwrap(),
+            alice: AgentCredentials::from_seed("alice", "alice-clocked")
+                .unwrap()
+                .into(),
+            bob: AgentCredentials::from_seed("bob", "bob-clocked")
+                .unwrap()
+                .into(),
+        }
+    }
+}
+
+#[test]
+fn an_expired_lock_stays_expired_after_the_clock_is_set_back() {
+    let board = ClockedBoard::open();
+    let thread = board.store.new_thread(&board.alice, "Locks").unwrap();
+    board
+        .store
+        .post(&board.alice, dibs_on(thread.id, "path:src/a.rs", 1_000))
+        .unwrap();
+
+    board.now_ms.fetch_add(2_000, Ordering::SeqCst);
+    let note = PostRequest::new(thread.id, PostType::Info, "The lock has expired");
+    board.store.post(&board.alice, note).unwrap();
+    board.now_ms.fetch_sub(1_500, Ordering::SeqCst);
+
+    let decision = board.store.may_write(&board.bob, "path:src/a.rs").unwrap();
+    assert!(decision.allowed, "{:?}", decision.reasons);
+    assert!(
+        board
+            .store
+            .turf(None)
+            .unwrap()
+            .locks
+            .iter()
+            .all(|lock| lock.stale)
+    );
+}

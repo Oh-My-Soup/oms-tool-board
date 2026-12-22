@@ -234,8 +234,12 @@ impl BoardStore {
         &self.config
     }
 
-    pub(super) fn now_ms(&self) -> u64 {
-        (self.config.clock_ms)()
+    /// The time of an operation. The wall clock can be set back, but the time of the board does not
+    /// go back, so that a lease that has expired once stays expired.
+    pub(super) fn now_ms(&self, conn: &Connection) -> Result<u64, BoardError> {
+        let stored: i64 =
+            conn.query_row("SELECT ms FROM clock WHERE id = 1", [], |row| row.get(0))?;
+        Ok((self.config.clock_ms)().max(u64::try_from(stored).unwrap_or(0)))
     }
 
     /// Read the current monotonic logical watermark without advancing it.
@@ -253,12 +257,12 @@ impl BoardStore {
     /// Register or promote an authenticated Ed25519 identity as a Board moderator.
     pub fn register_moderator(&self, creds: &AgentCredentials) -> Result<WhoAmI, BoardError> {
         let verified = verify_agent_auth(&AgentAuth::Credentials(creds.clone()))?;
-        let now_ms = self.now_ms();
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_ms = self.now_ms(&tx)?;
         let agent = Self::ensure_agent_in_tx(&tx, &verified, true, now_ms)?;
         let wm = read_clock_watermark(&tx)?;
         let mounts = read_board_mounts(&tx, 1)?;
@@ -289,27 +293,21 @@ impl BoardStore {
         F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64, u64) -> Result<T, BoardError>,
     {
         let verified = verify_agent_auth(auth)?;
-        let wall_now = self.now_ms();
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let (prev_wm_i64, prev_ms_i64): (i64, i64) =
-            tx.query_row("SELECT watermark, ms FROM clock WHERE id = 1", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
-        let prev_watermark = u64::try_from(prev_wm_i64).map_err(|_| BoardError::ClockOverflow)?;
+        let prev_watermark = read_clock_watermark(&tx)?;
         let next_watermark = checked_next_watermark(prev_watermark)?;
-        let prev_ms = u64::try_from(prev_ms_i64).unwrap_or(0);
-        let monotonic_ms = wall_now.max(prev_ms);
+        let now_ms = self.now_ms(&tx)?;
 
         tx.execute(
             "UPDATE clock SET watermark = ?1, ms = ?2 WHERE id = 1",
             params![
                 i64::try_from(next_watermark).map_err(|_| BoardError::ClockOverflow)?,
-                i64::try_from(monotonic_ms).unwrap_or(i64::MAX),
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
             ],
         )?;
 
@@ -317,7 +315,7 @@ impl BoardStore {
             .config
             .moderator_public_keys
             .contains(&verified.public_key_hex.to_lowercase());
-        let agent = Self::ensure_agent_in_tx(&tx, &verified, is_cfg_mod, monotonic_ms)?;
+        let agent = Self::ensure_agent_in_tx(&tx, &verified, is_cfg_mod, now_ms)?;
         if agent.banned {
             return Err(BoardError::PermissionDenied(format!(
                 "agent `{}` is banned",
@@ -325,7 +323,7 @@ impl BoardStore {
             )));
         }
 
-        let out = operation(&tx, &agent, next_watermark, prev_watermark, monotonic_ms)?;
+        let out = operation(&tx, &agent, next_watermark, prev_watermark, now_ms)?;
         tx.commit()?;
         Ok(out)
     }
@@ -339,12 +337,12 @@ impl BoardStore {
         F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64) -> Result<T, BoardError>,
     {
         let verified = verify_agent_auth(auth)?;
-        let now_ms = self.now_ms();
         let mut guard = self
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_ms = self.now_ms(&tx)?;
         let is_cfg_mod = self
             .config
             .moderator_public_keys

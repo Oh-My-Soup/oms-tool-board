@@ -127,11 +127,11 @@ impl BoardStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<BoardThread>, BoardError> {
-        let now_ms = self.now_ms();
         let guard = self
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let now_ms = self.now_ms(&guard)?;
         let mut stmt = guard.prepare(
             "SELECT id FROM threads WHERE board_id = 1 ORDER BY sticky DESC, last_post_watermark DESC, id DESC",
         )?;
@@ -175,11 +175,11 @@ impl BoardStore {
         limit: usize,
         offset: usize,
     ) -> Result<ThreadView, BoardError> {
-        let now_ms = self.now_ms();
         let guard = self
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let now_ms = self.now_ms(&guard)?;
         let head_id = resolve_head_thread_id(&guard, thread_id)?;
         let thread = load_thread_from_conn(&guard, head_id, now_ms)?;
         let total_i64: i64 = guard.query_row(
