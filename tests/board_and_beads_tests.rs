@@ -2605,3 +2605,37 @@ fn a_deferred_issue_that_is_started_belongs_to_the_actor() {
         BeadsIssueStatus::Open
     );
 }
+
+// ============================================================================
+// Numbers that do not fit into the database
+// ============================================================================
+
+#[test]
+fn an_offset_beyond_every_row_gives_an_empty_page() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+    repo.create(CreateIssueInput::new("Task", "lead")).unwrap();
+    repo.remember("The build needs protoc", None).unwrap();
+    let agent = AgentCredentials::from_seed("agent", "agent-seed").unwrap();
+    let store = BoardStore::open_for_workspace(tmp.path()).unwrap();
+    let thread = store.new_thread(&(&agent).into(), "Thread").unwrap();
+    store
+        .post(
+            &(&agent).into(),
+            PostRequest::new(thread.id, PostType::Info, "First post"),
+        )
+        .unwrap();
+
+    for (offset, rows) in [(0, 1), (1, 0), (usize::MAX, 0)] {
+        assert_eq!(repo.list(None, 10, offset).unwrap().len(), rows);
+        assert_eq!(repo.memories(None, 10, offset).unwrap().len(), rows);
+        assert_eq!(
+            repo.memories(Some("protoc"), 10, offset).unwrap().len(),
+            rows
+        );
+        assert_eq!(
+            store.thread(thread.id, 10, offset).unwrap().posts.len(),
+            rows
+        );
+    }
+}

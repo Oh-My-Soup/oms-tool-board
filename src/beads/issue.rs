@@ -399,11 +399,7 @@ impl BeadsRepository {
             )?;
             let rows = stmt
                 .query_map(
-                    params![
-                        st.as_str(),
-                        i64::try_from(limit).unwrap_or(50),
-                        i64::try_from(offset).unwrap_or(0),
-                    ],
+                    params![st.as_str(), sql_bound(limit), sql_bound(offset),],
                     |row| row.get(0),
                 )?
                 .collect::<Result<Vec<String>, _>>()?;
@@ -413,13 +409,9 @@ impl BeadsRepository {
                 "SELECT id FROM issues ORDER BY priority ASC, seq ASC, id ASC LIMIT ?1 OFFSET ?2",
             )?;
             let rows = stmt
-                .query_map(
-                    params![
-                        i64::try_from(limit).unwrap_or(50),
-                        i64::try_from(offset).unwrap_or(0),
-                    ],
-                    |row| row.get(0),
-                )?
+                .query_map(params![sql_bound(limit), sql_bound(offset),], |row| {
+                    row.get(0)
+                })?
                 .collect::<Result<Vec<String>, _>>()?;
             rows
         };
@@ -429,6 +421,11 @@ impl BeadsRepository {
         }
         Ok(out)
     }
+}
+
+/// A `LIMIT` or `OFFSET` for SQLite. A number that does not fit is larger than any table.
+pub(super) fn sql_bound(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 pub(super) fn require_issue_exists(conn: &Connection, id: &str) -> Result<(), BeadsError> {

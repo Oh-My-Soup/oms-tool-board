@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::beads::{
     error::BeadsError,
-    issue::{BEADS_DETAIL_FIELD_CAP, PagedText, page_characters},
+    issue::{BEADS_DETAIL_FIELD_CAP, PagedText, page_characters, sql_bound},
     repository::BeadsRepository,
     timestamp::now_iso_timestamp,
 };
@@ -105,20 +105,14 @@ impl BeadsRepository {
                 "SELECT key, value, created_at, updated_at FROM memories ORDER BY key ASC LIMIT ?1 OFFSET ?2",
             )?;
             let rows = stmt
-                .query_map(
-                    params![
-                        i64::try_from(limit).unwrap_or(20),
-                        i64::try_from(offset).unwrap_or(0),
-                    ],
-                    |row| {
-                        Ok(BeadsMemory {
-                            key: row.get(0)?,
-                            value: row.get(1)?,
-                            created_at: row.get(2)?,
-                            updated_at: row.get(3)?,
-                        })
-                    },
-                )?
+                .query_map(params![sql_bound(limit), sql_bound(offset),], |row| {
+                    Ok(BeadsMemory {
+                        key: row.get(0)?,
+                        value: row.get(1)?,
+                        created_at: row.get(2)?,
+                        updated_at: row.get(3)?,
+                    })
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         } else {
@@ -129,11 +123,7 @@ impl BeadsRepository {
             )?;
             let rows = stmt
                 .query_map(
-                    params![
-                        needle,
-                        i64::try_from(limit).unwrap_or(20),
-                        i64::try_from(offset).unwrap_or(0),
-                    ],
+                    params![needle, sql_bound(limit), sql_bound(offset),],
                     |row| {
                         Ok(BeadsMemory {
                             key: row.get(0)?,

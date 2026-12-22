@@ -197,7 +197,7 @@ impl BoardStore {
                 params![
                     i64::try_from(head_id).unwrap_or(0),
                     i64::try_from(bounded_limit).unwrap_or(50),
-                    i64::try_from(offset).unwrap_or(0),
+                    i64::try_from(offset).unwrap_or(i64::MAX),
                 ],
                 |row| Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0)),
             )?
