@@ -30,10 +30,11 @@ use oms_tool_board::{
     AgentAuth, AgentCredentials, AuditPayload, BEADS_DATABASE_FILE, BEADS_DIR_NAME, BEADS_TOOL_ID,
     BOARD_TOOL_ID, BeadsError, BeadsIssueStatus, BeadsIssueType, BeadsRepository, BeadsShowField,
     BeadsToolExecutor, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig,
-    CreateIssueInput, EpistemicBasis, GovernancePackConfig, GovernancePackRouter, MODULE_ID,
-    PostRequest, PostType, RollupOmissions, RollupPayload, RollupSourceRef, RollupStatement,
-    SearchKind, ToolExecutor, UpdateIssueInput, WatchKind, WriteBlockReason,
-    checked_next_watermark, module_manifest_toml, page_characters, scopes_overlap,
+    BoardToolExecutor, CreateIssueInput, EpistemicBasis, GovernancePackConfig,
+    GovernancePackRouter, MODULE_ID, PostRequest, PostType, RollupOmissions, RollupPayload,
+    RollupSourceRef, RollupStatement, SearchKind, ToolExecutor, UpdateIssueInput, WatchKind,
+    WriteBlockReason, checked_next_watermark, module_manifest_toml, page_characters,
+    scopes_overlap,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -3046,4 +3047,68 @@ async fn a_large_issue_gives_a_result_that_fits_into_a_frame() {
 
     let stored = repo.show(&["bd-1".to_owned()]).unwrap();
     assert_eq!(stored.first().unwrap().description, Some(description));
+}
+
+#[tokio::test]
+async fn a_call_that_waits_for_the_database_does_not_stop_other_tasks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+    let store = BoardStore::open_for_workspace(tmp.path()).unwrap();
+    let board_db = store.config().db_path.clone();
+    let beads = BeadsToolExecutor::from_repository(repo.clone());
+    let board = BoardToolExecutor::new(store);
+
+    let create = serde_json::json!({ "op": "create", "title": "Task" });
+    let open = serde_json::json!({ "op": "new_thread", "title": "Thread" });
+    for (tool, db_path, tool_id, arguments) in [
+        (
+            &beads as &dyn ToolExecutor,
+            repo.db_path().to_path_buf(),
+            BEADS_TOOL_ID,
+            create,
+        ),
+        (&board, board_db, BOARD_TOOL_ID, open),
+    ] {
+        let other_process = rusqlite::Connection::open(db_path).unwrap();
+        other_process.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The call can only end after the other task, which runs on the same thread.
+        let (output, ()) = tokio::join!(
+            tool.execute(make_invocation(1, tool_id, arguments), make_ctx(1)),
+            async { other_process.execute_batch("COMMIT").unwrap() }
+        );
+        assert!(output.is_ok(), "{tool_id}: {output:?}");
+    }
+}
+
+#[test]
+fn a_call_that_is_cancelled_while_it_waits_for_a_thread_does_not_run() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = BeadsRepository::initialize(tmp.path(), Some("bd")).unwrap();
+    let tool = BeadsToolExecutor::from_repository(repo.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (cancel_tx, cancel) = CancelSignal::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let arguments = serde_json::json!({ "op": "create", "title": "Task" });
+
+    let output = runtime.block_on(async {
+        let busy = tokio::task::spawn_blocking(move || released.recv());
+        let ctx = ToolExecutionContext {
+            cancel,
+            ..make_ctx(1)
+        };
+        let (output, ()) = tokio::join!(
+            tool.execute(make_invocation(1, BEADS_TOOL_ID, arguments), ctx),
+            async {
+                cancel_tx.send_replace(true);
+                release.send(()).unwrap();
+            }
+        );
+        busy.await.unwrap().unwrap();
+        output
+    });
+    assert!(matches!(output, Err(SdkError::Cancelled(_))), "{output:?}");
+    assert_eq!(repo.stats().unwrap().total, 0);
 }

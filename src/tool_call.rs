@@ -1,7 +1,9 @@
-//! What the `board` and `beads` tools share in a call: the limits of the output.
+//! What the `board` and `beads` tools share in a call: the thread that it runs on and the limits of
+//! its output.
 
 use std::io;
 
+use oms_sdk::{CancelSignal, SdkError};
 use serde_json::Value;
 
 /// Largest size of the details of one result. A frame of the module connection holds 1 MiB, and the
@@ -11,6 +13,27 @@ const MAX_DETAILS_BYTES: usize = 512 * 1024;
 /// Lengths to which the strings of details that are too large are cut, one after the other. The
 /// last one still holds an id, a hash or a scope.
 const STRING_LIMITS: [usize; 3] = [8_000, 1_000, 200];
+
+/// Run the database work of a call on a thread that may block. A write can wait seconds for another
+/// process, and the connection of the module must go on during that time.
+///
+/// The work can also wait for a free thread. When the call is cancelled before the work starts, it
+/// does not start.
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    cancel: CancelSignal,
+    work: impl FnOnce() -> Result<T, SdkError> + Send + 'static,
+) -> Result<T, SdkError> {
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "invocation cancelled before execution".into(),
+            ));
+        }
+        work()
+    })
+    .await
+    .map_err(|error| SdkError::Internal(format!("tool call failed: {error}")))?
+}
 
 /// Details that fit into a frame. A change is already stored when its details are too large, so the
 /// caller must get an answer and not an error of the connection.

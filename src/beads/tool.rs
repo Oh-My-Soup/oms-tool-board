@@ -24,7 +24,7 @@ use crate::{
         render::{format_issue_detail, format_issue_line},
         repository::BeadsRepository,
     },
-    tool_call::{bounded_details, truncate_preview},
+    tool_call::{bounded_details, run_blocking, truncate_preview},
 };
 
 /// Canonical tool identifier advertised by [`BeadsToolExecutor`].
@@ -161,187 +161,15 @@ impl BeadsToolExecutor {
             invocation.branch_id.as_u64()
         )
     }
-}
 
-fn collect_beads_ids(args: &BeadsToolArgs) -> Result<Vec<String>, SdkError> {
-    let mut out = Vec::new();
-    if let Some(ref single) = args.id {
-        let trimmed = single.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_owned());
-        }
-    }
-    if let Some(ref many) = args.ids {
-        for raw in many {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
-                out.push(trimmed.to_owned());
-            }
-        }
-    }
-    if out.len() > BEADS_BATCH_ID_CAP {
-        return Err(SdkError::InvalidArgument(format!(
-            "at most {BEADS_BATCH_ID_CAP} issue ids may be processed at once"
-        )));
-    }
-    Ok(out)
-}
-
-fn build_issue_list_output(
-    op: &str,
-    fetched_plus_one: Vec<BeadsIssue>,
-    empty_msg: &str,
-    cap: usize,
-    offset: usize,
-) -> (String, serde_json::Value) {
-    let truncated = fetched_plus_one.len() > cap;
-    let visible: Vec<BeadsIssue> = fetched_plus_one.into_iter().take(cap).collect();
-    let next_offset = truncated.then_some(offset + visible.len());
-
-    let text = if visible.is_empty() {
-        empty_msg.to_owned()
-    } else {
-        let mut lines: Vec<String> = visible.iter().map(format_issue_line).collect();
-        if let Some(next) = next_offset {
-            lines.push(format!(
-                "... more issues; call {op} again with offset {next}."
-            ));
-        }
-        lines.join("\n")
-    };
-
-    let details = serde_json::json!({
-        "op": op,
-        "issues": visible,
-        "truncated": truncated,
-        "nextOffset": next_offset,
-    });
-    (text, details)
-}
-
-#[async_trait]
-impl Tool for BeadsToolExecutor {
-    fn descriptor(&self) -> ToolDescriptor {
-        #[expect(
-            clippy::expect_used,
-            reason = "the handle is a constant that passes validation, and `descriptor` cannot fail"
-        )]
-        let root_handle =
-            ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).expect("static handle valid");
-        ToolDescriptor {
-            tool_id: BEADS_TOOL_ID.to_owned(),
-            description: "Native SQLite WAL Beads project issue, strict dependency-DAG, atomic claim, and persistent project memory tracker."
-                .to_owned(),
-            input_schema_json: serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "op": {
-                        "type": "string",
-                        "enum": [
-                            "init", "create", "update", "close", "show", "list",
-                            "ready", "blocked", "dep_add", "dep_tree",
-                            "remember", "memory", "prime", "stats"
-                        ],
-                        "description": "Native Beads operation."
-                    },
-                    "id": { "type": "string" },
-                    "ids": { "type": "array", "items": { "type": "string" } },
-                    "key": { "type": "string" },
-                    "field": {
-                        "type": "string",
-                        "enum": ["description", "design", "acceptance_criteria", "notes", "close_reason"]
-                    },
-                    "title": { "type": "string" },
-                    "description": { "type": "string" },
-                    "issue_type": {
-                        "type": "string",
-                        "enum": ["bug", "feature", "task", "epic", "chore"]
-                    },
-                    "issueType": {
-                        "type": "string",
-                        "enum": ["bug", "feature", "task", "epic", "chore"]
-                    },
-                    "priority": { "type": "integer", "minimum": 0, "maximum": 4 },
-                    "parent": { "type": "string" },
-                    "blocker": { "type": "string" },
-                    "deps": { "type": "array", "items": { "type": "string" } },
-                    "claim": { "type": "boolean" },
-                    "reason": { "type": "string" },
-                    "notes": { "type": "string" },
-                    "design": { "type": "string" },
-                    "acceptance": { "type": "string" },
-                    "text": { "type": "string" },
-                    "status": {
-                        "type": "string",
-                        "enum": ["open", "in_progress", "closed", "deferred"]
-                    },
-                    "expected_rev": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional caller-observed issue revision for optimistic CAS updates."
-                    },
-                    "expectedRev": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Alias for expected_rev."
-                    },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "offset": { "type": "integer", "minimum": 0 },
-                    "query": { "type": "string" },
-                    "prefix": { "type": "string" },
-                    "actor": { "type": "string" },
-                    "dep_type": { "type": "string" }
-                },
-                "required": ["op"]
-            }),
-            scheduling_class: SchedulingClass::Write,
-            conflict_footprint: None,
-            approval_severity: ApprovalSeverity::Medium,
-            speculation_class: SpeculationClass::None,
-            mount_mode: MountMode::TopLevel,
-            required_capabilities: vec![
-                CapabilitySpec::FsRead {
-                    root_handle: root_handle.clone(),
-                    subpath: None,
-                    constraints: FsConstraints {
-                        max_read_bytes: None,
-                        allow_list_dir: true,
-                        allow_subdirectories: true,
-                        allowed_extensions: Vec::new(),
-                    },
-                },
-                CapabilitySpec::FsWrite {
-                    root_handle,
-                    subpath: None,
-                    max_write_bytes: Some(16 * 1024 * 1024),
-                },
-            ],
-        }
-    }
-
-    async fn execute(
+    /// Carry out one operation. The result is the text for the model and the details.
+    fn run(
         &self,
-        invocation: ToolInvocation,
-        ctx: ToolExecutionContext,
-    ) -> Result<ToolOutput, SdkError> {
-        if ctx.cancel.is_cancelled() {
-            return Err(SdkError::Cancelled(
-                "beads invocation cancelled before execution".into(),
-            ));
-        }
-
-        let args: BeadsToolArgs = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid beads tool arguments: {error}"))
-            })?;
-
-        let op = args.op.trim().to_owned();
-        ctx.progress
-            .emit(format!("executing beads op `{op}`"), None, None)
-            .await?;
-
-        let actor = Self::actor_for_call(&args, &invocation);
+        op: &str,
+        args: BeadsToolArgs,
+        invocation: &ToolInvocation,
+    ) -> Result<(String, serde_json::Value), SdkError> {
+        let actor = Self::actor_for_call(&args, invocation);
         let offset = args.offset.unwrap_or(0);
         let list_cap = match args.limit {
             None => BEADS_LIST_RESULT_CAP,
@@ -351,7 +179,7 @@ impl Tool for BeadsToolExecutor {
             Some(n) => n.min(BEADS_LIST_RESULT_CAP),
         };
 
-        let (text, details_json) = match op.as_str() {
+        let result = match op {
             "init" => {
                 let repo = self.init_repo(args.prefix.as_deref())?;
                 let prefix = repo.prefix()?;
@@ -669,6 +497,191 @@ impl Tool for BeadsToolExecutor {
                 )));
             }
         };
+        Ok(result)
+    }
+}
+
+fn collect_beads_ids(args: &BeadsToolArgs) -> Result<Vec<String>, SdkError> {
+    let mut out = Vec::new();
+    if let Some(ref single) = args.id {
+        let trimmed = single.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+    if let Some(ref many) = args.ids {
+        for raw in many {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    if out.len() > BEADS_BATCH_ID_CAP {
+        return Err(SdkError::InvalidArgument(format!(
+            "at most {BEADS_BATCH_ID_CAP} issue ids may be processed at once"
+        )));
+    }
+    Ok(out)
+}
+
+fn build_issue_list_output(
+    op: &str,
+    fetched_plus_one: Vec<BeadsIssue>,
+    empty_msg: &str,
+    cap: usize,
+    offset: usize,
+) -> (String, serde_json::Value) {
+    let truncated = fetched_plus_one.len() > cap;
+    let visible: Vec<BeadsIssue> = fetched_plus_one.into_iter().take(cap).collect();
+    let next_offset = truncated.then_some(offset + visible.len());
+
+    let text = if visible.is_empty() {
+        empty_msg.to_owned()
+    } else {
+        let mut lines: Vec<String> = visible.iter().map(format_issue_line).collect();
+        if let Some(next) = next_offset {
+            lines.push(format!(
+                "... more issues; call {op} again with offset {next}."
+            ));
+        }
+        lines.join("\n")
+    };
+
+    let details = serde_json::json!({
+        "op": op,
+        "issues": visible,
+        "truncated": truncated,
+        "nextOffset": next_offset,
+    });
+    (text, details)
+}
+
+#[async_trait]
+impl Tool for BeadsToolExecutor {
+    fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "the handle is a constant that passes validation, and `descriptor` cannot fail"
+        )]
+        let root_handle =
+            ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).expect("static handle valid");
+        ToolDescriptor {
+            tool_id: BEADS_TOOL_ID.to_owned(),
+            description: "Native SQLite WAL Beads project issue, strict dependency-DAG, atomic claim, and persistent project memory tracker."
+                .to_owned(),
+            input_schema_json: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": [
+                            "init", "create", "update", "close", "show", "list",
+                            "ready", "blocked", "dep_add", "dep_tree",
+                            "remember", "memory", "prime", "stats"
+                        ],
+                        "description": "Native Beads operation."
+                    },
+                    "id": { "type": "string" },
+                    "ids": { "type": "array", "items": { "type": "string" } },
+                    "key": { "type": "string" },
+                    "field": {
+                        "type": "string",
+                        "enum": ["description", "design", "acceptance_criteria", "notes", "close_reason"]
+                    },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "issue_type": {
+                        "type": "string",
+                        "enum": ["bug", "feature", "task", "epic", "chore"]
+                    },
+                    "issueType": {
+                        "type": "string",
+                        "enum": ["bug", "feature", "task", "epic", "chore"]
+                    },
+                    "priority": { "type": "integer", "minimum": 0, "maximum": 4 },
+                    "parent": { "type": "string" },
+                    "blocker": { "type": "string" },
+                    "deps": { "type": "array", "items": { "type": "string" } },
+                    "claim": { "type": "boolean" },
+                    "reason": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "design": { "type": "string" },
+                    "acceptance": { "type": "string" },
+                    "text": { "type": "string" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["open", "in_progress", "closed", "deferred"]
+                    },
+                    "expected_rev": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional caller-observed issue revision for optimistic CAS updates."
+                    },
+                    "expectedRev": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Alias for expected_rev."
+                    },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "query": { "type": "string" },
+                    "prefix": { "type": "string" },
+                    "actor": { "type": "string" },
+                    "dep_type": { "type": "string" }
+                },
+                "required": ["op"]
+            }),
+            scheduling_class: SchedulingClass::Write,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Medium,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: vec![
+                CapabilitySpec::FsRead {
+                    root_handle: root_handle.clone(),
+                    subpath: None,
+                    constraints: FsConstraints {
+                        max_read_bytes: None,
+                        allow_list_dir: true,
+                        allow_subdirectories: true,
+                        allowed_extensions: Vec::new(),
+                    },
+                },
+                CapabilitySpec::FsWrite {
+                    root_handle,
+                    subpath: None,
+                    max_write_bytes: Some(16 * 1024 * 1024),
+                },
+            ],
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "beads invocation cancelled before execution".into(),
+            ));
+        }
+
+        let args: BeadsToolArgs = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid beads tool arguments: {error}"))
+            })?;
+
+        let op = args.op.trim().to_owned();
+        ctx.progress
+            .emit(format!("executing beads op `{op}`"), None, None)
+            .await?;
+
+        let tool = self.clone();
+        let (text, details_json) =
+            run_blocking(ctx.cancel, move || tool.run(&op, args, &invocation)).await?;
 
         let bounded_text = truncate_preview(&text, BEADS_TOOL_TEXT_CAP);
         Ok(ToolOutput {

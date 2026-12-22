@@ -24,7 +24,7 @@ use crate::{
         search::{BoardSearchQuery, SearchKind, truncate_chars},
         store::{BoardStore, BoardStoreConfig},
     },
-    tool_call::bounded_details,
+    tool_call::{bounded_details, run_blocking},
 };
 
 /// Canonical tool identifier advertised by [`BoardToolExecutor`].
@@ -96,131 +96,20 @@ impl BoardToolExecutor {
             }
         }
     }
-}
 
-#[async_trait]
-impl Tool for BoardToolExecutor {
-    fn descriptor(&self) -> ToolDescriptor {
-        #[expect(
-            clippy::expect_used,
-            reason = "WORKSPACE_ROOT_HANDLE is a constant valid handle id and `descriptor` cannot fail"
-        )]
-        let root_handle =
-            ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
-        ToolDescriptor {
-            tool_id: BOARD_TOOL_ID.to_owned(),
-            description: "Governed multi-agent epistemic Board repository for claims, FTS5 search, ROLLUP digests, @mention inbox/ack, exclusive DIBS turf locking, and HALT/UNHALT write gating."
-                .to_owned(),
-            input_schema_json: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "op": {
-                        "type": "string",
-                        "enum": [
-                            "whoami", "brief", "search", "inbox", "ack",
-                            "threads", "thread", "new_thread", "post", "probe",
-                            "claim", "turf", "may_write", "vote", "watch",
-                            "unwatch", "scratch", "blob"
-                        ],
-                        "description": "Governed Board operation."
-                    },
-                    "agent_name": { "type": "string" },
-                    "tripcode_seed": { "type": "string" },
-                    "secret_key_hex": { "type": "string" },
-                    "public_key_hex": { "type": "string" },
-                    "signature_hex": { "type": "string" },
-                    "signed_payload": { "type": "string" },
-                    "claimed_handle": { "type": "string" },
-                    "scope": {
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                    "query": { "type": "string" },
-                    "kinds": { "type": "array", "items": { "type": "string" } },
-                    "types": { "type": "array", "items": { "type": "string" } },
-                    "min_tier": { "type": "integer", "minimum": -1, "maximum": 3 },
-                    "contested": { "type": "boolean" },
-                    "id": { "type": "integer", "minimum": 1 },
-                    "ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
-                    "up_to_watermark": { "type": "integer", "minimum": 0 },
-                    "title": { "type": "string" },
-                    "type": { "type": "string" },
-                    "thread": { "type": "integer", "minimum": 1 },
-                    "body": { "type": "string" },
-                    "claim": { "type": "string" },
-                    "claim_id": { "type": "integer", "minimum": 1 },
-                    "level": { "type": "integer", "minimum": -1, "maximum": 3 },
-                    "basis": { "type": "string" },
-                    "crux": { "type": "string" },
-                    "symbol": { "type": "string" },
-                    "path": { "type": "string" },
-                    "ttl": { "type": "integer", "minimum": 1 },
-                    "reason": { "type": "string" },
-                    "target": { "type": "string" },
-                    "post_id": { "type": "integer", "minimum": 1 },
-                    "rfc_id": { "type": "integer", "minimum": 1 },
-                    "karma": { "type": "integer", "minimum": -1, "maximum": 1 },
-                    "agreement": { "type": "integer", "minimum": -1, "maximum": 1 },
-                    "kind": { "type": "string", "enum": ["thread", "symbol", "claim"] },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "offset": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["op"]
-            }),
-            scheduling_class: SchedulingClass::Write,
-            conflict_footprint: None,
-            approval_severity: ApprovalSeverity::Medium,
-            speculation_class: SpeculationClass::None,
-            mount_mode: MountMode::TopLevel,
-            required_capabilities: vec![
-                CapabilitySpec::FsRead {
-                    root_handle: root_handle.clone(),
-                    subpath: None,
-                    constraints: FsConstraints {
-                        max_read_bytes: None,
-                        allow_list_dir: true,
-                        allow_subdirectories: true,
-                        allowed_extensions: Vec::new(),
-                    },
-                },
-                CapabilitySpec::FsWrite {
-                    root_handle,
-                    subpath: None,
-                    max_write_bytes: Some(16 * 1024 * 1024),
-                },
-            ],
-        }
-    }
-
-    async fn execute(
+    /// Carry out one operation. The result is the text for the model and the details.
+    fn run(
         &self,
-        invocation: ToolInvocation,
-        ctx: ToolExecutionContext,
-    ) -> Result<ToolOutput, SdkError> {
-        if ctx.cancel.is_cancelled() {
-            return Err(SdkError::Cancelled(
-                "board invocation cancelled before execution".into(),
-            ));
-        }
-
-        let args: BoardToolArgs = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid board tool arguments: {error}"))
-            })?;
-
-        let op = args.op.trim().to_owned();
-        ctx.progress
-            .emit(format!("executing board op `{op}`"), None, None)
-            .await?;
-
-        let auth = resolve_auth(&args, &invocation)?;
+        op: &str,
+        args: BoardToolArgs,
+        invocation: &ToolInvocation,
+    ) -> Result<(String, serde_json::Value), SdkError> {
+        let auth = resolve_auth(&args, invocation)?;
         let scopes_vec = args.scope.map_or_default(StringOrVec::into_vec);
         let store = self.open_store()?;
 
-        let (text, details_json) =
-            match op.as_str() {
+        let result =
+            match op {
                 "whoami" => {
                     let info = store.whoami(&auth)?;
                     let txt = format!(
@@ -826,6 +715,130 @@ impl Tool for BoardToolExecutor {
                     )));
                 }
             };
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl Tool for BoardToolExecutor {
+    fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "WORKSPACE_ROOT_HANDLE is a constant valid handle id and `descriptor` cannot fail"
+        )]
+        let root_handle =
+            ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
+        ToolDescriptor {
+            tool_id: BOARD_TOOL_ID.to_owned(),
+            description: "Governed multi-agent epistemic Board repository for claims, FTS5 search, ROLLUP digests, @mention inbox/ack, exclusive DIBS turf locking, and HALT/UNHALT write gating."
+                .to_owned(),
+            input_schema_json: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": [
+                            "whoami", "brief", "search", "inbox", "ack",
+                            "threads", "thread", "new_thread", "post", "probe",
+                            "claim", "turf", "may_write", "vote", "watch",
+                            "unwatch", "scratch", "blob"
+                        ],
+                        "description": "Governed Board operation."
+                    },
+                    "agent_name": { "type": "string" },
+                    "tripcode_seed": { "type": "string" },
+                    "secret_key_hex": { "type": "string" },
+                    "public_key_hex": { "type": "string" },
+                    "signature_hex": { "type": "string" },
+                    "signed_payload": { "type": "string" },
+                    "claimed_handle": { "type": "string" },
+                    "scope": {
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "query": { "type": "string" },
+                    "kinds": { "type": "array", "items": { "type": "string" } },
+                    "types": { "type": "array", "items": { "type": "string" } },
+                    "min_tier": { "type": "integer", "minimum": -1, "maximum": 3 },
+                    "contested": { "type": "boolean" },
+                    "id": { "type": "integer", "minimum": 1 },
+                    "ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "up_to_watermark": { "type": "integer", "minimum": 0 },
+                    "title": { "type": "string" },
+                    "type": { "type": "string" },
+                    "thread": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string" },
+                    "claim": { "type": "string" },
+                    "claim_id": { "type": "integer", "minimum": 1 },
+                    "level": { "type": "integer", "minimum": -1, "maximum": 3 },
+                    "basis": { "type": "string" },
+                    "crux": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "path": { "type": "string" },
+                    "ttl": { "type": "integer", "minimum": 1 },
+                    "reason": { "type": "string" },
+                    "target": { "type": "string" },
+                    "post_id": { "type": "integer", "minimum": 1 },
+                    "rfc_id": { "type": "integer", "minimum": 1 },
+                    "karma": { "type": "integer", "minimum": -1, "maximum": 1 },
+                    "agreement": { "type": "integer", "minimum": -1, "maximum": 1 },
+                    "kind": { "type": "string", "enum": ["thread", "symbol", "claim"] },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["op"]
+            }),
+            scheduling_class: SchedulingClass::Write,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Medium,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: vec![
+                CapabilitySpec::FsRead {
+                    root_handle: root_handle.clone(),
+                    subpath: None,
+                    constraints: FsConstraints {
+                        max_read_bytes: None,
+                        allow_list_dir: true,
+                        allow_subdirectories: true,
+                        allowed_extensions: Vec::new(),
+                    },
+                },
+                CapabilitySpec::FsWrite {
+                    root_handle,
+                    subpath: None,
+                    max_write_bytes: Some(16 * 1024 * 1024),
+                },
+            ],
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "board invocation cancelled before execution".into(),
+            ));
+        }
+
+        let args: BoardToolArgs = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid board tool arguments: {error}"))
+            })?;
+
+        let op = args.op.trim().to_owned();
+        ctx.progress
+            .emit(format!("executing board op `{op}`"), None, None)
+            .await?;
+
+        let tool = self.clone();
+        let (text, details_json) =
+            run_blocking(ctx.cancel, move || tool.run(&op, args, &invocation)).await?;
 
         let bounded_text = truncate_chars(&text, BOARD_TOOL_TEXT_CAP);
         Ok(ToolOutput {
