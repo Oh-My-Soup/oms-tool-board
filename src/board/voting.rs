@@ -16,7 +16,7 @@ use crate::board::{
     inbox::resolve_agent_mention,
     memory::check_evidence_ref,
     post_type::PostType,
-    store::{AgentRow, BoardStore, read_u64, to_db},
+    store::{BoardStore, read_u64, to_db},
 };
 
 /// Input of [`BoardStore::cast_vote`].
@@ -88,7 +88,6 @@ pub struct AuthorKarma {
 struct VoteTarget {
     author_id: u64,
     author_handle: String,
-    author_tripcode: String,
     post_type: PostType,
     created_at_ms: u64,
 }
@@ -149,7 +148,7 @@ impl BoardStore {
 
         self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, _now_ms| {
             let target = load_vote_target(tx, post_id)?;
-            if target.author_tripcode == agent.tripcode {
+            if target.author_id == agent.id {
                 return Err(BoardError::SelfVoteRejected);
             }
             if agreement.is_some() && !target.post_type.is_take() {
@@ -158,7 +157,7 @@ impl BoardStore {
                 ));
             }
 
-            let previous = load_vote(tx, post_id, agent)?;
+            let previous = load_vote(tx, post_id, agent.id)?;
             let tally = load_tally(tx, post_id)?
                 .replace_vote(
                     previous,
@@ -174,30 +173,31 @@ impl BoardStore {
                 })?;
             if direction == VoteDirection::Clear && agreement.is_none() {
                 tx.execute(
-                    "DELETE FROM board_votes WHERE post_id = ?1 AND voter_tripcode = ?2",
-                    params![to_db(post_id), agent.tripcode],
+                    "DELETE FROM board_votes WHERE post_id = ?1 AND voter_id = ?2",
+                    params![to_db(post_id), to_db(agent.id)],
                 )?;
             } else {
                 tx.execute(
                     "INSERT INTO board_votes
-                         (post_id, voter_tripcode, voter_id, direction, agreement, verified,
-                          evidence_ref, watermark)
+                         (post_id, voter_id, direction, agreement, verified, evidence_ref,
+                          watermark, workspace)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(post_id, voter_tripcode) DO UPDATE SET
+                     ON CONFLICT(post_id, voter_id) DO UPDATE SET
                         direction = excluded.direction,
                         agreement = excluded.agreement,
                         verified = excluded.verified,
                         evidence_ref = excluded.evidence_ref,
-                        watermark = excluded.watermark",
+                        watermark = excluded.watermark,
+                        workspace = excluded.workspace",
                     params![
                         to_db(post_id),
-                        agent.tripcode,
                         to_db(agent.id),
                         direction.value(),
                         agreement,
                         verified,
                         evidence_ref,
                         to_db(wm),
+                        self.workspace(),
                     ],
                 )?;
             }
@@ -269,19 +269,17 @@ impl BoardStore {
 fn load_vote_target(conn: &Connection, post_id: u64) -> Result<VoteTarget, BoardError> {
     let (post_type, target) = conn
         .query_row(
-            "SELECT p.author_id, p.author_handle, a.tripcode, p.created_at_ms, p.post_type
-             FROM posts p JOIN agents a ON a.id = p.author_id
-             WHERE p.id = ?1 AND p.purged = 0",
+            "SELECT author_id, author_handle, created_at_ms, post_type
+             FROM posts WHERE id = ?1 AND purged = 0",
             [to_db(post_id)],
             |row| {
                 let target = VoteTarget {
                     author_id: read_u64(row, 0)?,
                     author_handle: row.get(1)?,
-                    author_tripcode: row.get(2)?,
-                    created_at_ms: read_u64(row, 3)?,
+                    created_at_ms: read_u64(row, 2)?,
                     post_type: PostType::Info,
                 };
-                Ok((row.get::<_, String>(4)?, target))
+                Ok((row.get::<_, String>(3)?, target))
             },
         )
         .optional()?
@@ -292,26 +290,19 @@ fn load_vote_target(conn: &Connection, post_id: u64) -> Result<VoteTarget, Board
     })
 }
 
-/// The vote that this agent has on the post.
-fn load_vote(conn: &Connection, post_id: u64, agent: &AgentRow) -> Result<CastVote, BoardError> {
-    let vote: Option<(u64, i64, bool)> = conn
+/// The vote that this agent has on the post. A tripcode does not identify the agent, because it is
+/// short enough to find another key that has it.
+fn load_vote(conn: &Connection, post_id: u64, voter_id: u64) -> Result<CastVote, BoardError> {
+    let vote: Option<(i64, bool)> = conn
         .query_row(
-            "SELECT voter_id, direction, verified FROM board_votes
-             WHERE post_id = ?1 AND voter_tripcode = ?2",
-            params![to_db(post_id), agent.tripcode],
-            |row| Ok((read_u64(row, 0)?, row.get(1)?, row.get(2)?)),
+            "SELECT direction, verified FROM board_votes WHERE post_id = ?1 AND voter_id = ?2",
+            params![to_db(post_id), to_db(voter_id)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((voter_id, direction, verified)) = vote else {
+    let Some((direction, verified)) = vote else {
         return Ok(CastVote::default());
     };
-    // A tripcode is short enough to find another key that has it. That key must not change this vote.
-    if voter_id != agent.id {
-        return Err(BoardError::PermissionDenied(format!(
-            "another key with the tripcode `{}` already voted on post {post_id}",
-            agent.tripcode
-        )));
-    }
     Ok(CastVote {
         direction: VoteDirection::from_value(direction).unwrap_or_default(),
         verified,

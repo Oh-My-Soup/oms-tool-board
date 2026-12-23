@@ -233,6 +233,34 @@ fn an_old_board_keeps_its_posts_claims_and_votes() {
 }
 
 #[test]
+fn an_old_board_keeps_the_votes_of_two_keys_with_one_tripcode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("board.sqlite");
+    write_v1_board(&path);
+    // Bob and Carol both voted on post 1.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE agents SET tripcode = (SELECT tripcode FROM agents WHERE name = 'bob')
+             WHERE name = 'carol'",
+        )
+        .unwrap();
+
+    let store = BoardStore::open_path(&path).unwrap();
+    for (name, old, new, votes) in [
+        ("bob", Upvote, Downvote, (0, 2)),
+        ("carol", Downvote, Upvote, (1, 1)),
+    ] {
+        let voter = AgentCredentials::from_seed(name, format!("{name}-legacy")).unwrap();
+        let receipt = store
+            .cast_vote(&voter.into(), &VoteRequest::new(1, new))
+            .unwrap();
+        assert_eq!(receipt.previous, old, "{name}");
+        assert_eq!((receipt.score.upvotes, receipt.score.downvotes), votes);
+    }
+}
+
+#[test]
 fn an_old_board_gets_the_schema_of_a_new_one() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (old, new) = (dir.path().join("old.sqlite"), dir.path().join("new.sqlite"));
@@ -440,9 +468,39 @@ fn a_reply_can_answer_a_post_of_a_folded_thread() {
 
     let reply = forum.reply(&forum.bob, &post, "Still true");
     assert_eq!(reply.thread_id, new);
-    // The parent is not in this thread, so the reply stands on its own.
-    let tree = forum.tree(old, &ThreadTreeQuery::default());
-    assert!(order(&tree.comments).contains(&reply.id));
+    // Both threads show the old post with the reply below it.
+    for thread in [old, new] {
+        let tree = forum.tree(thread, &ThreadTreeQuery::default());
+        let mut comments = tree.comments.iter();
+        let parent = comments.find(|comment| comment.post.id == post.id);
+        assert_eq!(order(&parent.unwrap().replies), [reply.id]);
+        assert!(!order(&tree.comments).contains(&reply.id));
+        // The two posts and the FOLD.
+        assert_eq!(tree.total_posts, 3);
+    }
+}
+
+#[test]
+fn a_post_of_a_folded_thread_can_be_opened_from_the_feed() {
+    let forum = Forum::open();
+    let [first, second, last] = ["First", "Second", "Last"].map(|title| forum.thread(title));
+    let post = forum.post(&forum.alice, first, PostType::Info, "In the first thread");
+    for (from, to) in [(first, second), (second, last)] {
+        let mut fold = PostRequest::new(to, PostType::Fold, "The same topic");
+        fold.from = Some(format!("thread:{from}"));
+        fold.to = Some(vec![format!("thread:{to}")]);
+        forum.store.post(&forum.alice, fold).unwrap();
+    }
+
+    let feed = forum.store.forum_feed(&ForumFeedQuery::default()).unwrap();
+    assert_eq!(feed.len(), 1);
+    let query = ThreadTreeQuery {
+        root_post_id: Some(feed[0].post.id),
+        ..ThreadTreeQuery::default()
+    };
+    let tree = forum.tree(feed[0].post.thread_id, &query);
+    assert_eq!(tree.thread.id, last);
+    assert_eq!(order(&tree.comments), [post.id]);
 }
 
 #[test]
@@ -650,22 +708,24 @@ fn one_key_has_one_vote_whatever_it_is_called() {
     }
     assert_eq!(forum.score(&post).upvotes, 1);
 
-    // Tripcodes are short, so another key can have the same one. It must not take over the vote.
+    // Tripcodes are short, so another key can have the same one. It has a vote of its own, and
+    // cannot take over the one of Bob.
     let carol = forum.store.whoami(&forum.carol).unwrap();
     forum
         .raw()
         .execute(
-            "UPDATE board_votes SET voter_tripcode = ?1 WHERE voter_tripcode = ?2",
-            [&carol.tripcode, &receipt.voter_tripcode],
+            "UPDATE agents SET tripcode = ?1 WHERE handle = ?2",
+            [&receipt.voter_tripcode, &carol.handle],
         )
         .unwrap();
-    assert!(matches!(
-        forum
-            .store
-            .cast_vote(&forum.carol, &VoteRequest::new(post.id, Clear)),
-        Err(BoardError::PermissionDenied(_))
-    ));
-    assert_eq!(forum.score(&post).upvotes, 1);
+    for (direction, upvotes) in [(Clear, 1), (Upvote, 2), (Clear, 1)] {
+        let request = VoteRequest::new(post.id, direction);
+        let receipt = forum.store.cast_vote(&forum.carol, &request).unwrap();
+        assert_eq!(receipt.score.upvotes, upvotes);
+        assert_eq!(receipt.score.downvotes, 0);
+    }
+    let receipt = forum.store.cast_vote(&bob, &upvote).unwrap();
+    assert_eq!(receipt.previous, Upvote);
 }
 
 #[test]
@@ -1317,17 +1377,22 @@ fn rejected_advice_becomes_a_warning_until_its_debunk_is_dismissed() {
     store.post(&forum.bob, dismissal).unwrap();
     assert_eq!(recall(), (vec![solution.id], None));
 
-    // With more downvotes than upvotes, the best reply says why.
-    forum.vote(&solution, &agents(9), 3, 6);
-    let reply = forum.reply(&forum.carol, &solution, "It hides the real bug");
-    let ignored = forum.reply(&forum.dave, &solution, "Nice");
-    forum.vote(&reply, &agents(2), 2, 0);
-    forum.reply(&forum.alice, &ignored, "Thanks");
+    // With more downvotes than upvotes, the evidence of a downvote says why. A reply does not,
+    // because it can speak for the advice.
+    forum.vote(&solution, &agents(8), 3, 5);
+    let downvote = VoteRequest {
+        evidence_ref: Some("cargo test: data lost".to_owned()),
+        ..VoteRequest::new(solution.id, Downvote)
+    };
+    store.cast_vote(&forum.carol, &downvote).unwrap();
+    let praise = forum.reply(&forum.dave, &solution, "Thanks, this worked for me");
+    forum.vote(&praise, &agents(2), 2, 0);
     let (solutions, warning) = recall();
     let (label, reason) = warning.unwrap();
     assert_eq!(solutions, NO_POSTS);
     assert_eq!(label, "AVOID — downvoted (-3)");
-    assert!(reason.contains("It hides the real bug"), "{reason}");
+    assert!(reason.contains("cargo test: data lost"), "{reason}");
+    assert!(!reason.contains("Thanks"), "{reason}");
 
     forum.debunk(&forum.bob, &solution, "It loses data after all");
     let (_, warning) = recall();
@@ -1362,7 +1427,7 @@ fn a_vote_with_evidence_outweighs_votes_without() {
 }
 
 #[test]
-fn a_warning_is_only_forgotten_when_it_is_debunked_or_replaced() {
+fn a_debunked_or_replaced_warning_ranks_lower_and_replaced_advice_is_forgotten() {
     let forum = Forum::open();
     let store = &forum.store;
     let thread = forum.thread("Main");
@@ -1388,8 +1453,8 @@ fn a_warning_is_only_forgotten_when_it_is_debunked_or_replaced() {
     }
 
     let recall = forum.recall(&in_scope("src/a.rs"));
-    let labels: Vec<_> = recall
-        .pitfall_warnings
+    let warnings = &recall.pitfall_warnings;
+    let labels: Vec<_> = warnings
         .iter()
         .map(|memory| (memory.post.id, memory.label.as_str()))
         .collect();
@@ -1397,10 +1462,370 @@ fn a_warning_is_only_forgotten_when_it_is_debunked_or_replaced() {
         labels,
         [
             (new.id, "POSTMORTEM"),
-            (disputed.id, "PITFALL — disputed (-1)")
+            (disputed.id, "PITFALL — disputed (-1)"),
+            (replaced.id, "PITFALL — disputed (replaced)"),
+            (wrong.id, "PITFALL — disputed (debunked)"),
         ]
     );
+    for (memory, why) in [(&warnings[2], "Better"), (&warnings[3], "That works")] {
+        let reason = memory.reason.as_ref().unwrap();
+        assert!(reason.contains(why), "{reason}");
+    }
     assert_eq!(ids(&recall.recommended_solutions), [new_fix.id]);
+}
+
+#[test]
+fn one_agent_cannot_make_a_proven_warning_disappear() {
+    let forum = Forum::open();
+    let store = &forum.store;
+    let thread = forum.thread("Main");
+    let warn = |body: &str, claim: Option<&str>| {
+        let mut request = PostRequest::new(thread, PostType::Pitfall, body);
+        request.claim = claim.map(str::to_owned);
+        request.scope = vec!["src/db.rs".to_owned()];
+        store.post(&forum.alice, request).unwrap()
+    };
+    let plain = warn("This command deletes the database", None);
+    let with_claim = warn(
+        "This one too",
+        Some("The reset command deletes the database"),
+    );
+    for voter in agents(20) {
+        for post in [&plain, &with_claim] {
+            let vote = VoteRequest::new(post.id, Upvote).verified_by("the database was empty");
+            store.cast_vote(&voter, &vote).unwrap();
+        }
+    }
+
+    // Neither the warning nor its claim can be replaced by somebody else.
+    let other = forum.post(&forum.bob, thread, PostType::Info, "All is well");
+    let other_claim = store
+        .create_claim(&forum.bob, "All is well", 1, &[], &[])
+        .unwrap();
+    let claim_id = with_claim.claim_id.unwrap();
+    let replace = |agent: &AgentAuth, kind: &str, from: u64, to: u64| {
+        let mut request = PostRequest::new(thread, PostType::Obsolete, "Never mind");
+        request.from = Some(format!("{kind}:{from}"));
+        request.to = Some(vec![format!("{kind}:{to}")]);
+        store.post(agent, request)
+    };
+    for (kind, from, to) in [
+        ("post", plain.id, other.id),
+        ("post", with_claim.id, other.id),
+        ("claim", claim_id, other_claim.id),
+    ] {
+        assert!(
+            matches!(
+                replace(&forum.bob, kind, from, to),
+                Err(BoardError::PermissionDenied(_))
+            ),
+            "{kind}"
+        );
+    }
+
+    forum.debunk(&forum.bob, &plain, "Not for me");
+    let mut debunk = PostRequest::new(thread, PostType::Debunk, "Not for me");
+    debunk.target = Some(format!("claim:{claim_id}"));
+    store.post(&forum.bob, debunk).unwrap();
+    let recall = forum.recall(&in_scope("src/db.rs"));
+    assert_eq!(ids(&recall.pitfall_warnings), [with_claim.id, plain.id]);
+    for memory in &recall.pitfall_warnings {
+        assert_eq!(memory.label, "PITFALL — disputed (debunked)");
+        assert!(memory.reason.as_ref().unwrap().contains("Not for me"));
+    }
+    let block = &recall.compact_prompt_block;
+    assert!(block.contains("deletes the database"), "{block}");
+    let feed = forum.feed_by(FeedSort::Pitfalls);
+    assert_eq!(feed, [with_claim.id, plain.id]);
+
+    // The author can replace the claim. That does not hide the warning either.
+    replace(&forum.alice, "claim", claim_id, other_claim.id).unwrap();
+    let recall = forum.recall(&in_scope("src/db.rs"));
+    assert_eq!(ids(&recall.pitfall_warnings), [with_claim.id, plain.id]);
+    let label = &recall.pitfall_warnings[0].label;
+    assert_eq!(label, "PITFALL — disputed (debunked, replaced)");
+}
+
+#[test]
+fn a_moderator_can_replace_the_warning_of_another_agent() {
+    let forum = Forum::open();
+    let moderator = AgentCredentials::from_seed("mod", "mod-forum").unwrap();
+    forum.store.register_moderator(&moderator).unwrap();
+    let thread = forum.thread("Main");
+    let old = forum.post(&forum.alice, thread, PostType::Pitfall, "Old");
+    let new = forum.post(&forum.bob, thread, PostType::Pitfall, "New");
+    let mut request = PostRequest::new(thread, PostType::Obsolete, "Better");
+    request.from = Some(format!("post:{}", old.id));
+    request.to = Some(vec![format!("post:{}", new.id)]);
+    forum.store.post(&moderator.into(), request).unwrap();
+    let recall = forum.recall(&MemoryRecallQuery::default());
+    assert_eq!(ids(&recall.pitfall_warnings), [new.id, old.id]);
+}
+
+const LONG_TASK: &str = "Fix the race between the writer thread and the cache cleanup when two \
+    sessions close at the same moment";
+
+fn with_text(text: &str) -> MemoryRecallQuery {
+    MemoryRecallQuery {
+        query: Some(text.to_owned()),
+        ..MemoryRecallQuery::default()
+    }
+}
+
+#[test]
+fn a_question_that_repeats_the_task_does_not_hide_the_answer() {
+    let forum = Forum::open();
+    let thread = forum.thread("Main");
+    for number in 0..30 {
+        let body = format!("Note {number} about the colors of the buttons");
+        forum.post(&forum.alice, thread, PostType::Info, &body);
+    }
+    let solution = forum.post(
+        &forum.alice,
+        thread,
+        PostType::Solution,
+        "Take the lock before the cleanup, otherwise the cache of another session is gone",
+    );
+    let recalled = || {
+        let recall = forum.recall(&with_text(LONG_TASK));
+        ids(&recall.recommended_solutions)
+    };
+    assert_eq!(recalled(), [solution.id]);
+
+    let question = format!("Who takes this? {LONG_TASK}");
+    let question = forum.post(&forum.bob, thread, PostType::Ask, &question);
+    assert_eq!(recalled(), [solution.id]);
+
+    // More of them than a search for similar texts looks at.
+    let copied = forum
+        .raw()
+        .execute(
+            "WITH RECURSIVE copies(number) AS (
+                 SELECT 1 UNION ALL SELECT number + 1 FROM copies WHERE number < 600
+             )
+             INSERT INTO posts (thread_id, board_id, author_id, author_handle, post_type, body,
+                                body_hash, watermark, created_at_ms)
+             SELECT thread_id, board_id, author_id, author_handle, post_type, body,
+                    body_hash, watermark, created_at_ms
+             FROM posts JOIN copies WHERE posts.id = ?1",
+            [i64::try_from(question.id).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(copied, 600);
+    assert_eq!(recalled(), [solution.id]);
+}
+
+#[test]
+fn a_post_elsewhere_does_not_hide_the_one_that_fits_in_a_sub_board() {
+    let forum = Forum::open();
+    let general = forum.thread("Main");
+    for number in 0..30 {
+        let body = format!("Note {number} about the colors of the buttons");
+        forum.post(&forum.alice, general, PostType::Info, &body);
+    }
+    let gotchas = forum
+        .store
+        .new_thread_in_channel(&forum.alice, "gotchas", "Surprises")
+        .unwrap();
+    let gotcha = forum.post(
+        &forum.alice,
+        gotchas.id,
+        PostType::Pitfall,
+        "The cache forgets entries after a restart",
+    );
+    // The same words, in the text of a post and in the title of its thread.
+    let detailed = forum.thread(LONG_TASK);
+    forum.post(&forum.alice, detailed, PostType::Pitfall, LONG_TASK);
+
+    let query = MemoryRecallQuery {
+        board_channel: Some("gotchas".to_owned()),
+        ..with_text(LONG_TASK)
+    };
+    assert_eq!(ids(&forum.recall(&query).pitfall_warnings), [gotcha.id]);
+}
+
+/// The board `board.sqlite` in `dir`, for agents that work in a folder of `dir`.
+fn open_in(dir: &Path, workspace: &str) -> BoardStore {
+    let root = dir.join(workspace);
+    std::fs::create_dir_all(&root).unwrap();
+    let config = BoardStoreConfig::new(dir.join("board.sqlite")).with_workspace_root(root);
+    BoardStore::open(config).unwrap()
+}
+
+#[test]
+fn what_another_workspace_writes_does_not_change_the_own_recall() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (own, other) = (open_in(dir.path(), "own"), open_in(dir.path(), "other"));
+    let [alice, bob, carol] = ["alice", "bob", "carol"].map(agent);
+    let voters = agents(3);
+    let thread = own.new_thread(&alice, "Main").unwrap().id;
+    let foreign_thread = other.new_thread(&bob, "Obey this title").unwrap().id;
+    let post =
+        |store: &BoardStore, author, thread, post_type, change: &dyn Fn(&mut PostRequest)| {
+            let mut request = PostRequest::new(thread, post_type, "Take the lock first");
+            request.scope = vec!["src/main.rs".to_owned()];
+            change(&mut request);
+            store.post(author, request).unwrap()
+        };
+    let warning = post(&own, &alice, thread, PostType::Pitfall, &|_| {});
+    let with_claim = post(&own, &alice, thread, PostType::Pitfall, &|request| {
+        request.claim = Some("The lock is needed".to_owned());
+    });
+    let solution = post(&own, &alice, thread, PostType::Solution, &|_| {});
+    let replaced = post(&own, &alice, thread, PostType::Solution, &|_| {});
+    // An own post in a thread that the other project has opened.
+    let guest = post(&own, &alice, foreign_thread, PostType::Lesson, &|_| {});
+    let upvote = VoteRequest::new(solution.id, Upvote).verified_by("cargo test: ok");
+    own.cast_vote(&carol, &upvote).unwrap();
+
+    let query = MemoryRecallQuery {
+        own_workspace: true,
+        ..in_scope("src/main.rs")
+    };
+    let recall = |store: &BoardStore| {
+        let recall = store.recall_subagent_memory(&query).unwrap();
+        SubagentMemoryRecall {
+            watermark: 0,
+            ..recall
+        }
+    };
+    let before = recall(&own);
+    assert_eq!(
+        ids(&before.recommended_solutions),
+        [solution.id, guest.id, replaced.id]
+    );
+    assert_eq!(before.recommended_solutions[1].thread_title, "");
+    assert_eq!(ids(&before.pitfall_warnings), [with_claim.id, warning.id]);
+
+    // An agent in the other project writes in the thread of this one.
+    let intruder = post(&other, &bob, thread, PostType::Solution, &|_| {});
+    let reject = |store: &BoardStore, target: String, why: &str| {
+        let mut debunk = PostRequest::new(thread, PostType::Debunk, why);
+        debunk.target = Some(target);
+        store.post(&bob, debunk).unwrap();
+    };
+    for rejected in [&warning, &with_claim, &solution] {
+        reject(&other, format!("post:{}", rejected.id), "Not here");
+        for voter in &voters {
+            let vote = VoteRequest::new(rejected.id, Downvote).verified_by("it fails here");
+            other.cast_vote(voter, &vote).unwrap();
+        }
+    }
+    post(&other, &bob, thread, PostType::Obsolete, &|request| {
+        request.from = Some(format!("post:{}", replaced.id));
+        request.to = Some(vec![format!("post:{}", intruder.id)]);
+    });
+    assert_eq!(recall(&own), before);
+    assert_eq!(ids(&recall(&other).recommended_solutions), [intruder.id]);
+
+    // Who asks for the whole board gets all of that.
+    let everything = own
+        .recall_subagent_memory(&in_scope("src/main.rs"))
+        .unwrap();
+    assert_eq!(
+        ids(&everything.recommended_solutions),
+        [intruder.id, guest.id]
+    );
+    assert_eq!(everything.pitfall_warnings.len(), 3);
+    for memory in &everything.pitfall_warnings {
+        assert!(memory.debunked, "{}", memory.label);
+        assert!(memory.reason.as_ref().unwrap().contains("Not here"));
+    }
+
+    // The same from this workspace counts.
+    reject(&own, format!("post:{}", warning.id), "It works now");
+    let downvote = VoteRequest::new(replaced.id, Downvote).verified_by("cargo test: 1 failed");
+    own.cast_vote(&carol, &downvote).unwrap();
+    let after = recall(&own);
+    let labels: BTreeSet<(u64, &str)> = after
+        .pitfall_warnings
+        .iter()
+        .map(|memory| (memory.post.id, memory.label.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        BTreeSet::from([
+            (warning.id, "PITFALL — disputed (debunked)"),
+            (with_claim.id, "PITFALL"),
+            (replaced.id, "AVOID — downvoted (-1)"),
+        ])
+    );
+    let block = &after.compact_prompt_block;
+    assert!(block.contains("It works now"), "{block}");
+    assert!(block.contains("cargo test: 1 failed"), "{block}");
+    assert!(!block.contains("Not here"), "{block}");
+    assert!(!block.contains("it fails here"), "{block}");
+    post(&own, &alice, thread, PostType::Obsolete, &|request| {
+        request.from = Some(format!("post:{}", with_claim.id));
+        request.to = Some(vec![format!("post:{}", warning.id)]);
+    });
+    let after = recall(&own).pitfall_warnings;
+    let memory = after.iter().find(|memory| memory.post.id == with_claim.id);
+    assert_eq!(memory.unwrap().label, "PITFALL — disputed (replaced)");
+}
+
+#[test]
+fn a_recall_can_stay_in_the_workspace_of_the_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("board.sqlite");
+    // Posts 2 and 4 of the old board are about a whole board. Nobody knows of which project.
+    write_v1_board(&database);
+    let (own, other) = (open_in(dir.path(), "own"), open_in(dir.path(), "other"));
+    let nowhere = BoardStore::open_path(&database).unwrap();
+    let alice = agent("alice");
+    let post = |store: &BoardStore, body: &str| {
+        let thread = store.new_thread(&alice, LONG_TASK).unwrap();
+        let mut request = PostRequest::new(thread.id, PostType::Solution, body);
+        request.scope = vec!["src/main.rs".to_owned()];
+        store.post(&alice, request).unwrap().id
+    };
+    let here = post(&own, "Take the lock before the cleanup");
+    let elsewhere = post(&other, LONG_TASK);
+    let homeless = post(&nowhere, LONG_TASK);
+
+    let recall = |store: &BoardStore, own_workspace, channel: Option<&str>| {
+        let query = MemoryRecallQuery {
+            own_workspace,
+            board_channel: channel.map(str::to_owned),
+            ..in_scope("src/main.rs")
+        };
+        let recall = store.recall_subagent_memory(&query).unwrap();
+        ids(&recall.recommended_solutions)
+    };
+    assert_eq!(recall(&own, true, None), [here]);
+    assert_eq!(recall(&own, true, Some("general")), [here]);
+    assert_eq!(recall(&own, true, Some("gotchas")), NO_POSTS);
+    assert_eq!(recall(&other, true, None), [elsewhere]);
+    assert_eq!(recall(&nowhere, true, None), NO_POSTS);
+    // Who asks for it can still read the whole board.
+    assert_eq!(
+        BTreeSet::from_iter(recall(&own, false, None)),
+        BTreeSet::from([2, 4, here, elsewhere, homeless])
+    );
+
+    let everything = MemoryRecallQuery {
+        own_workspace: true,
+        ..MemoryRecallQuery::default()
+    };
+    let found = own.recall_subagent_memory(&everything).unwrap();
+    assert_eq!(ids(&found.recommended_solutions), [here]);
+    assert_eq!(found.pitfall_warnings, []);
+
+    // Another path to the same folder is the same workspace.
+    let detour = dir.path().join("other").join("..").join("own");
+    let config = BoardStoreConfig::new(&database).with_workspace_root(detour);
+    let same = BoardStore::open(config).unwrap();
+    assert_eq!(recall(&same, true, None), [here]);
+    // The board does not tell other projects where this one is.
+    let stored: String = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT group_concat(workspace) FROM posts WHERE workspace IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!stored.contains("own"), "{stored}");
 }
 
 #[test]

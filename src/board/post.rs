@@ -254,12 +254,13 @@ impl BoardStore {
                     thread_id, board_id, author_id, author_handle, clade, post_type, body, body_hash,
                     tier, basis, basis_ref, crux, claim_id, query_id, rfc_id,
                     target_kind, target_id, target_scope, reason, ttl_ms, extra_json,
-                    dismissed, purged, obsoleted_by_id, watermark, created_at_ms, parent_post_id
+                    dismissed, purged, obsoleted_by_id, watermark, created_at_ms, parent_post_id,
+                    workspace
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?20, ?21,
-                    0, 0, NULL, ?22, ?23, ?24
+                    0, 0, NULL, ?22, ?23, ?24, ?25
                  )",
                 params![
                     i64::try_from(head_thread_id).unwrap_or(0),
@@ -286,6 +287,7 @@ impl BoardStore {
                     i64::try_from(wm).unwrap_or(0),
                     i64::try_from(now_ms).unwrap_or(0),
                     req.parent_post_id.map(to_db),
+                    self.workspace(),
                 ],
             )?;
             let post_id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);

@@ -273,6 +273,7 @@ pub(super) fn recall_memory(
         scopes,
         error_signatures: args.error_signatures.map_or_default(StringOrVec::into_vec),
         board_channel: args.board_channel,
+        own_workspace: false,
         current_file_hashes: path_hashes(args.current_file_hashes),
         limit: args.limit.unwrap_or(DEFAULT_RECALL_LIMIT),
     })?;

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
@@ -11,7 +11,7 @@ use crate::board::{
     post::load_post_from_conn,
     post_type::{PostType, validate_epistemic_tier},
     scope::is_in_wanted_scope,
-    store::BoardStore,
+    store::{BoardStore, read_u64},
 };
 
 /// Most posts and threads that [`load_text_fits`] finds in one index.
@@ -149,7 +149,7 @@ impl BoardStore {
         // 1. Claims (`claims_fts`)
         if kind_allowed(SearchKind::Claim) {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "claims_fts", &fts_match, usize::MAX)?
+                fts_lookup(&guard, "claims_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
@@ -210,7 +210,7 @@ impl BoardStore {
         // 2. Posts (`posts_fts` and `post_memory_fts`)
         if kind_allowed(SearchKind::Post) {
             let fts_scores = if has_query {
-                post_text_scores(&guard, &fts_match, usize::MAX)?
+                post_text_scores(&guard, &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
@@ -282,7 +282,7 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "symbols_fts", &fts_match, usize::MAX)?
+                fts_lookup(&guard, "symbols_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
@@ -328,7 +328,7 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "threads_fts", &fts_match, usize::MAX)?
+                fts_lookup(&guard, "threads_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
@@ -378,7 +378,7 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "queries_fts", &fts_match, usize::MAX)?
+                fts_lookup(&guard, "queries_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
@@ -555,14 +555,20 @@ impl TextFits {
     }
 }
 
-/// Compare `text` with every post, the errors and evidence of posts, and the titles of threads.
-pub(super) fn load_text_fits(conn: &Connection, text: &str) -> Result<TextFits, BoardError> {
+/// Compare `text` with these posts, their errors and evidence, and the titles of these threads. The
+/// others do not count, so none of them can make a good text look like a bad one.
+pub(super) fn load_text_fits(
+    conn: &Connection,
+    text: &str,
+    post_ids: &BTreeSet<u64>,
+    thread_ids: &BTreeSet<u64>,
+) -> Result<TextFits, BoardError> {
     let topic = words(text)
         .filter(|word| !COMMON_WORDS.contains(&word.as_str()))
         .take(MAX_FIT_WORDS);
     let match_expr = match_any(topic);
-    let mut posts = post_text_scores(conn, &match_expr, MAX_TEXT_FITS)?;
-    let mut threads = fts_lookup(conn, "threads_fts", &match_expr, MAX_TEXT_FITS)?;
+    let mut posts = post_text_scores(conn, &match_expr, Some(post_ids))?;
+    let mut threads = fts_lookup(conn, "threads_fts", &match_expr, Some(thread_ids))?;
     let best = posts
         .values()
         .chain(threads.values())
@@ -581,40 +587,43 @@ pub(super) fn load_text_fits(conn: &Connection, text: &str) -> Result<TextFits, 
 fn post_text_scores(
     conn: &Connection,
     match_expr: &str,
-    limit: usize,
+    among: Option<&BTreeSet<u64>>,
 ) -> Result<BTreeMap<u64, f64>, BoardError> {
-    let mut scores = fts_lookup(conn, "posts_fts", match_expr, limit)?;
-    for (id, score) in fts_lookup(conn, "post_memory_fts", match_expr, limit)? {
+    let mut scores = fts_lookup(conn, "posts_fts", match_expr, among)?;
+    for (id, score) in fts_lookup(conn, "post_memory_fts", match_expr, among)? {
         let best = scores.entry(id).or_insert(score);
         *best = best.max(score);
     }
     Ok(scores)
 }
 
-/// The rows of a full text index that match, at most `limit` of them, with scores from `1` up.
+/// The rows of a full text index that match, with scores from `1` up. With `among`, these are the
+/// best [`MAX_TEXT_FITS`] of the rows with these ids.
 fn fts_lookup(
     conn: &Connection,
     table: &str,
     match_expr: &str,
-    limit: usize,
+    among: Option<&BTreeSet<u64>>,
 ) -> Result<BTreeMap<u64, f64>, BoardError> {
     if match_expr.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let sql = format!(
-        "SELECT rowid, -bm25({table}) FROM {table} WHERE {table} MATCH ?1 ORDER BY rank LIMIT ?2"
-    );
+    let sql =
+        format!("SELECT rowid, -bm25({table}) FROM {table} WHERE {table} MATCH ?1 ORDER BY rank");
     let mut stmt = conn.prepare(&sql)?;
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let rows = stmt
-        .query_map(params![match_expr, limit], |row| {
-            Ok((
-                u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                1.0 + row.get::<_, f64>(1)?.max(0.0),
-            ))
-        })?
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    Ok(rows)
+    let mut rows = stmt.query([match_expr])?;
+    let mut scores = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let id = read_u64(row, 0)?;
+        if among.is_some_and(|ids| !ids.contains(&id)) {
+            continue;
+        }
+        scores.insert(id, 1.0 + row.get::<_, f64>(1)?.max(0.0));
+        if among.is_some() && scores.len() == MAX_TEXT_FITS {
+            break;
+        }
+    }
+    Ok(scores)
 }
 
 pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {

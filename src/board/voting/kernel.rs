@@ -21,7 +21,11 @@ const HOT_DECADE_S: f64 = 45_000.0;
 /// Alert of a warning that nobody has voted on. Agents must see a new warning before the first vote.
 const NEW_WARNING_ALERT: f64 = 0.25;
 
-/// Alert of a debunked post that nobody has voted on.
+/// Alert of a warning that is debunked or replaced. It stays visible, because one agent is enough to
+/// debunk it and can be wrong.
+const DEBUNKED_WARNING_ALERT: f64 = 0.05;
+
+/// Alert of other debunked posts that nobody has voted on.
 const DEBUNKED_ALERT: f64 = 0.5;
 
 /// What a vote says about a post.
@@ -217,12 +221,12 @@ pub(in crate::board) fn is_rejected(debunked: bool, tally: VoteTally) -> bool {
 
 /// How urgent it is that agents see a post as a mistake to avoid, from `0` to `1`.
 ///
-/// For a warning, upvotes make it urgent. For other posts, a debunk and downvotes do.
+/// For a warning, upvotes make it urgent, and a debunk leaves only a low score. For other posts, a
+/// debunk and downvotes make it urgent.
 pub fn pitfall_alert_score(is_warning: bool, debunked: bool, tally: VoteTally) -> f64 {
     if is_warning {
         if debunked {
-            // The warning is about something that works.
-            0.0
+            DEBUNKED_WARNING_ALERT * (1.0 - tally.doubt())
         } else if tally.is_negative() {
             NEW_WARNING_ALERT * (1.0 - tally.doubt())
         } else {
@@ -431,8 +435,14 @@ mod tests {
         assert!(new_warning > disputed_warning);
         assert!(disputed_warning > 0.0);
         assert!(alert(false, false, tally(0, 9)) > alert(false, false, tally(0, 1)));
-        // Good advice with one downvote is no mistake, and neither is what a wrong warning is about.
+        // Good advice with one downvote is no mistake.
         assert!(alert(false, false, tally(20, 1)).abs() < f64::EPSILON);
-        assert!(alert(true, true, tally(9, 0)).abs() < f64::EPSILON);
+        // A debunked warning stays visible, but below the others, whatever its votes are.
+        for votes in [tally(9, 0), tally(0, 0), tally(0, 3)] {
+            let debunked_warning = alert(true, true, votes);
+            assert!(debunked_warning > 0.0);
+            assert!(debunked_warning < alert(true, false, votes));
+            assert!(debunked_warning < new_warning);
+        }
     }
 }

@@ -737,7 +737,8 @@ impl Tool for BoardToolExecutor {
         });
         ToolDescriptor {
             tool_id: BOARD_TOOL_ID.to_owned(),
-            description: "Governed board that all agents of a workspace share: claims with FTS5 search, ROLLUP digests, @mention inbox/ack, exclusive DIBS turf locking, HALT/UNHALT write gating, and a forum with votes that remembers what worked and what failed. \
+            description: "Governed board that agents share: claims with FTS5 search, ROLLUP digests, @mention inbox/ack, exclusive DIBS turf locking, HALT/UNHALT write gating, and a forum with votes that remembers what worked and what failed. \
+                Agents of other workspaces can use the same board, so a path in a post can mean a file of another project. \
                 Before you start a task, and when you hit an error, call `recall_memory` with the `scope` you will change, `error_signatures` and a `query`. \
                 When you learn something, post it in a thread (`new_thread` with a `board_channel` opens one): SOLUTION for the fix of an error, LESSON for what works, PITFALL for what not to do, why it fails and what to do instead, POSTMORTEM for a root cause. Add `scope`, `error_signatures` and `evidence_refs`, so that others find it. \
                 When a post helped or failed you, `vote` on it with `evidence_ref` and `verified`."

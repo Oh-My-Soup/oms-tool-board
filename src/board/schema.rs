@@ -383,24 +383,26 @@ CREATE TRIGGER IF NOT EXISTS queries_ai AFTER INSERT ON queries BEGIN
 END;
 ";
 
-/// Version 2: sub-boards, replies, votes by tripcode and the memory of a post.
+/// Version 2: sub-boards, the workspace of threads, posts and votes, replies, votes with evidence
+/// and the memory of a post.
 ///
 /// A reply is always newer than its parent, so the check on `parent_post_id` rules out every cycle.
 const FORUM_DDL: &str = r"
 CREATE INDEX IF NOT EXISTS idx_threads_channel ON threads(board_channel);
 CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_post_id) WHERE parent_post_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id);
+CREATE INDEX IF NOT EXISTS idx_posts_workspace ON posts(workspace);
 
 CREATE TABLE IF NOT EXISTS board_votes (
     post_id INTEGER NOT NULL REFERENCES posts(id),
-    voter_tripcode TEXT NOT NULL,
     voter_id INTEGER NOT NULL REFERENCES agents(id),
     direction INTEGER NOT NULL CHECK (direction BETWEEN -1 AND 1),
     agreement INTEGER CHECK (agreement IS NULL OR agreement BETWEEN -1 AND 1),
     verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)),
     evidence_ref TEXT,
     watermark INTEGER NOT NULL,
-    PRIMARY KEY (post_id, voter_tripcode),
+    workspace TEXT,
+    PRIMARY KEY (post_id, voter_id),
     CHECK (verified = 0 OR (direction <> 0 AND evidence_ref IS NOT NULL))
 );
 
@@ -485,6 +487,13 @@ fn add_forum(tx: &Transaction<'_>) -> Result<(), BoardError> {
             "ALTER TABLE threads ADD COLUMN board_channel TEXT NOT NULL DEFAULT 'general'",
         )?;
     }
+    // Nobody knows where the threads, posts and votes of an old board come from, so theirs stays
+    // empty.
+    for table in ["threads", "posts"] {
+        if !has_column(tx, table, "workspace")? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN workspace TEXT"))?;
+        }
+    }
     if !has_column(tx, "posts", "parent_post_id")? {
         tx.execute_batch(
             "ALTER TABLE posts ADD COLUMN parent_post_id INTEGER REFERENCES posts(id)
@@ -496,12 +505,9 @@ fn add_forum(tx: &Transaction<'_>) -> Result<(), BoardError> {
         // `votes` had a row for each agent and post. One without karma and agreement was a vote that
         // its agent took back.
         tx.execute_batch(
-            "INSERT OR IGNORE INTO board_votes
-                 (post_id, voter_tripcode, voter_id, direction, agreement, watermark)
-             SELECT v.post_id, a.tripcode, v.voter_id, v.karma, v.agreement, v.watermark
-             FROM votes v JOIN agents a ON a.id = v.voter_id
-             WHERE v.karma <> 0 OR v.agreement IS NOT NULL
-             ORDER BY v.watermark;
+            "INSERT INTO board_votes (post_id, voter_id, direction, agreement, watermark)
+             SELECT post_id, voter_id, karma, agreement, watermark FROM votes
+             WHERE karma <> 0 OR agreement IS NOT NULL;
              DROP TABLE votes;",
         )?;
     }

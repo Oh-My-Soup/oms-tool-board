@@ -914,15 +914,35 @@ impl BoardStore {
                     )));
                 }
                 if fk == "post" {
-                    // A replaced DEBUNK no longer contests its claim, the same as a dismissed one.
+                    // A replaced DEBUNK no longer contests its claim, the same as a dismissed one,
+                    // and a replaced warning ranks below the others.
                     let replaced = load_post_from_conn(tx, fid)?;
-                    if replaced.post_type == PostType::Debunk
+                    if (replaced.post_type == PostType::Debunk || replaced.post_type.is_warning())
                         && !agent.is_moderator
                         && replaced.author_handle != agent.handle
                     {
                         return Err(BoardError::PermissionDenied(format!(
-                            "only debunk author `{}` or a moderator may replace DEBUNK {fid}",
-                            replaced.author_handle
+                            "only author `{}` or a moderator may replace {} {fid}",
+                            replaced.author_handle,
+                            replaced.post_type.as_str()
+                        )));
+                    }
+                } else if fk == "claim" && !agent.is_moderator {
+                    // A warning also counts as replaced when its claim is.
+                    let warning: Option<(u64, String)> = tx
+                        .query_row(
+                            "SELECT id, author_handle FROM posts
+                             WHERE claim_id = ?1 AND post_type IN ('PITFALL', 'POSTMORTEM')
+                               AND purged = 0 AND author_id <> ?2
+                             ORDER BY id LIMIT 1",
+                            params![to_db(fid), to_db(agent.id)],
+                            |row| Ok((read_u64(row, 0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((warning_id, author)) = warning {
+                        return Err(BoardError::PermissionDenied(format!(
+                            "warning {warning_id} makes claim {fid}, so only its author `{author}` \
+                             or a moderator may replace the claim"
                         )));
                     }
                 }

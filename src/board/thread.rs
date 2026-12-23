@@ -1,5 +1,7 @@
 //! Threads: creation, listing and heat.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +11,7 @@ use crate::board::{
     identity::AgentAuth,
     post::{BoardPost, load_post_from_conn},
     post_type::PostType,
-    store::{BoardStore, to_db},
+    store::{BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
 };
 
@@ -136,8 +138,8 @@ impl BoardStore {
                 )));
             }
             tx.execute(
-                "INSERT INTO threads (board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark, created_at_ms, board_channel)
-                 VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, ?5, ?4, ?5, ?6)",
+                "INSERT INTO threads (board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark, created_at_ms, board_channel, workspace)
+                 VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, ?5, ?4, ?5, ?6, ?7)",
                 params![
                     i64::try_from(board_id).unwrap_or(1),
                     title_trimmed,
@@ -145,6 +147,7 @@ impl BoardStore {
                     i64::try_from(wm).unwrap_or(i64::MAX),
                     i64::try_from(now_ms).unwrap_or(i64::MAX),
                     board_channel,
+                    self.workspace(),
                 ],
             )?;
             let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
@@ -275,6 +278,18 @@ fn load_thread_by_id(
     now_ms: u64,
 ) -> Result<BoardThread, BoardError> {
     load_thread_from_conn(tx, id, now_ms)
+}
+
+/// The threads that were opened in this workspace.
+pub(super) fn load_threads_of_workspace(
+    conn: &Connection,
+    workspace: Option<&str>,
+) -> Result<BTreeSet<u64>, BoardError> {
+    let ids = conn
+        .prepare_cached("SELECT id FROM threads WHERE workspace = ?1")?
+        .query_map([workspace], |row| read_u64(row, 0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
 }
 
 /// The title and sub-board of a thread.

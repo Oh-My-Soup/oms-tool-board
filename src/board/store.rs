@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    path::PathBuf,
+    path::{self, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
+    blob::sha256_hex,
     error::BoardError,
     identity::{AgentAuth, AgentCredentials, VerifiedIdentity, verify_agent_auth},
     memory::check_count,
@@ -46,6 +47,15 @@ fn system_now_ms() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// What a board stores about a workspace: enough to recognize it, but not where it is, because
+/// agents of other projects can use the same board.
+fn workspace_digest(root: &Path) -> Option<String> {
+    let root = fs::canonicalize(root)
+        .or_else(|_| path::absolute(root))
+        .ok()?;
+    Some(sha256_hex(root.to_string_lossy().as_bytes()))
 }
 
 /// Result of `whoami`.
@@ -154,6 +164,8 @@ pub(super) struct AgentRow {
 pub struct BoardStore {
     pub(super) conn: Arc<Mutex<Connection>>,
     config: BoardStoreConfig,
+    /// [`workspace_digest`] of the workspace root.
+    workspace: Option<String>,
 }
 
 #[expect(
@@ -192,6 +204,7 @@ impl BoardStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            workspace: config.workspace_root.as_deref().and_then(workspace_digest),
             config,
         })
     }
@@ -209,6 +222,11 @@ impl BoardStore {
     /// Borrow the store configuration.
     pub fn config(&self) -> &BoardStoreConfig {
         &self.config
+    }
+
+    /// What threads, posts and votes store about the workspace that they come from.
+    pub(super) fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref()
     }
 
     /// The time of an operation. The wall clock can be set back, but the time of the board does not

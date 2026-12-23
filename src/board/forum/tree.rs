@@ -116,7 +116,8 @@ pub struct CommentNode {
 }
 
 impl BoardStore {
-    /// `thread_tree`: The posts of a thread as a tree of replies.
+    /// `thread_tree`: The posts of a thread and of the threads folded into it, as a tree of
+    /// replies.
     ///
     /// When the thread has more posts than wanted, the best ones are shown together with every post
     /// above them.
@@ -185,8 +186,8 @@ impl Replies {
 
         let mut places: BTreeMap<Option<u64>, Vec<usize>> = BTreeMap::new();
         for (place, post) in posts.iter().enumerate() {
-            // The parent can be in a thread that was folded into this one. In a damaged database, it
-            // can also be a newer post, and following only older ones cannot go round in circles.
+            // The parent can be purged. In a damaged database, it can also be a newer post, and
+            // following only older ones cannot go round in circles.
             let parent = post
                 .parent_post_id
                 .filter(|parent| *parent < post.id && ids.contains(parent));

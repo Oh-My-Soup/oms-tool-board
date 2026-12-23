@@ -31,8 +31,31 @@ pub(in crate::board) struct PostFacts {
 pub(in crate::board) enum FactsOf<'a> {
     EveryPost,
     Channel(&'a str),
+    /// What was posted from one workspace, in one sub-board if there is one. Votes, debunks and
+    /// replacements also count only from there. Posts that do not know their workspace belong to
+    /// none, also not to `None`.
+    Workspace {
+        workspace: Option<&'a str>,
+        channel: Option<&'a str>,
+    },
+    /// A thread and all threads that were folded into it.
     Thread(u64),
 }
+
+const REPLACED: &str = "p.obsoleted_by_id IS NOT NULL OR c.obsoleted_by_id IS NOT NULL";
+
+/// Whether a post of the workspace `?1` replaced the post or its claim. `obsoleted_by_id` does not
+/// tell where a replacement comes from.
+const REPLACED_IN_WORKSPACE: &str = "
+    COALESCE(p.id IN (
+        SELECT r.extra_json ->> '$.from' FROM posts r
+        WHERE r.post_type IN ('OBSOLETE', 'FOLD') AND r.purged = 0 AND r.workspace = ?1
+          AND r.extra_json ->> '$.kind' = 'post'
+    ), 0) OR COALESCE(p.claim_id IN (
+        SELECT r.extra_json ->> '$.from' FROM posts r
+        WHERE r.post_type IN ('OBSOLETE', 'FOLD') AND r.purged = 0 AND r.workspace = ?1
+          AND r.extra_json ->> '$.kind' = 'claim'
+    ), 0)";
 
 /// Call `visit` for each post, from the oldest to the newest. Nothing is kept between two calls, so
 /// the size of the board does not matter.
@@ -46,23 +69,46 @@ pub(in crate::board) fn for_each_post(
         FactsOf::Channel(_) => {
             "AND p.thread_id IN (SELECT id FROM threads WHERE board_channel = ?1)"
         }
-        FactsOf::Thread(_) => "AND p.thread_id = ?1",
+        // Nothing is equal to NULL in SQL, not even NULL.
+        FactsOf::Workspace { .. } => {
+            "AND p.workspace = ?1
+             AND (?2 IS NULL OR p.thread_id IN (SELECT id FROM threads WHERE board_channel = ?2))"
+        }
+        FactsOf::Thread(_) => {
+            "AND p.thread_id IN (
+                 WITH RECURSIVE folded(id) AS (
+                     SELECT ?1
+                     UNION
+                     SELECT t.id FROM threads t JOIN folded ON t.folded_into_id = folded.id
+                 )
+                 SELECT id FROM folded
+             )"
+        }
+    };
+    let (debunks_from, replaced, votes_from) = if matches!(of, FactsOf::Workspace { .. }) {
+        (
+            "AND d.workspace = ?1",
+            REPLACED_IN_WORKSPACE,
+            "AND v.workspace = ?1",
+        )
+    } else {
+        ("", REPLACED, "")
     };
     let mut statement = conn.prepare(&format!(
-        "SELECT p.id, p.thread_id, p.board_id, p.author_id, p.parent_post_id, p.post_type,
+        "WITH debunks(kind, id) AS (
+             SELECT d.target_kind, d.target_id FROM posts d
+             WHERE d.post_type = 'DEBUNK' AND d.dismissed = 0 AND d.purged = 0
+               AND d.obsoleted_by_id IS NULL {debunks_from}
+         )
+         SELECT p.id, p.thread_id, p.board_id, p.author_id, p.parent_post_id, p.post_type,
                 p.created_at_ms,
-                COALESCE(s.contested, 0) OR EXISTS (
-                    SELECT 1 FROM posts d
-                    WHERE d.target_kind IN ('post', 'digest') AND d.target_id = p.id
-                      AND d.post_type = 'DEBUNK' AND d.dismissed = 0 AND d.purged = 0
-                      AND d.obsoleted_by_id IS NULL
-                ),
-                p.obsoleted_by_id IS NOT NULL OR c.obsoleted_by_id IS NOT NULL,
+                COALESCE(p.id IN (SELECT id FROM debunks WHERE kind IN ('post', 'digest')), 0)
+                    OR COALESCE(p.claim_id IN (SELECT id FROM debunks WHERE kind = 'claim'), 0),
+                {replaced},
                 {TALLY_COLUMNS}
          FROM posts p
          LEFT JOIN claims c ON c.id = p.claim_id
-         LEFT JOIN standing s ON s.claim_id = p.claim_id
-         LEFT JOIN board_votes v ON v.post_id = p.id
+         LEFT JOIN board_votes v ON v.post_id = p.id {votes_from}
          WHERE p.purged = 0 {filter}
          GROUP BY p.id
          ORDER BY p.id"
@@ -70,6 +116,7 @@ pub(in crate::board) fn for_each_post(
     let mut rows = match of {
         FactsOf::EveryPost => statement.query([])?,
         FactsOf::Channel(channel) => statement.query([channel])?,
+        FactsOf::Workspace { workspace, channel } => statement.query([workspace, channel])?,
         FactsOf::Thread(thread_id) => statement.query([to_db(thread_id)])?,
     };
     while let Some(row) = rows.next()? {
