@@ -11,15 +11,19 @@ use std::{
 use oms_board_kernel::clock::{
     Watermark as KernelWatermark, WatermarkClock as KernelWatermarkClock,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
     identity::{AgentAuth, AgentCredentials, VerifiedIdentity, verify_agent_auth},
-    schema::{BOARD_DDL, BOARD_SCHEMA_VERSION},
+    memory::check_count,
+    schema::migrate,
     scope::normalize_scope,
 };
+
+/// Most scopes of one question about the board.
+const MAX_WANTED_SCOPES: usize = 64;
 
 /// Monotonic logical watermark stamped on every Board mutation.
 pub type Watermark = u64;
@@ -182,36 +186,9 @@ impl BoardStore {
              PRAGMA temp_store = MEMORY;",
         )?;
 
-        {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let user_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-            if user_version > BOARD_SCHEMA_VERSION {
-                return Err(BoardError::PreconditionFailed(format!(
-                    "Board schema v{user_version} is newer than supported v{BOARD_SCHEMA_VERSION}"
-                )));
-            }
-            if user_version < BOARD_SCHEMA_VERSION {
-                tx.execute_batch(BOARD_DDL)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO clock (id, watermark, ms) VALUES (1, 0, 0)",
-                    [],
-                )?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO boards (id, key, parent_id, name, kind, created_at_watermark)
-                     VALUES (1, '/', NULL, 'root', 'root', 0)",
-                    [],
-                )?;
-                if let Some(root) = &config.workspace_root {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO mounts (path, board_id, created_at_watermark)
-                         VALUES (?1, 1, 0)",
-                        params![root.to_string_lossy().as_ref()],
-                    )?;
-                }
-                tx.execute_batch(&format!("PRAGMA user_version = {BOARD_SCHEMA_VERSION};"))?;
-            }
-            tx.commit()?;
-        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        migrate(&tx, config.workspace_root.as_deref())?;
+        tx.commit()?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -354,6 +331,19 @@ impl BoardStore {
         Ok(out)
     }
 
+    /// Read from one state of the board, even when another process writes at the same time.
+    pub(super) fn with_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Transaction<'_>) -> Result<T, BoardError>,
+    ) -> Result<T, BoardError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let tx = guard.transaction()?;
+        read(&tx)
+    }
+
     fn ensure_agent_in_tx(
         tx: &Transaction<'_>,
         verified: &VerifiedIdentity,
@@ -408,6 +398,21 @@ impl BoardStore {
             return Ok(row);
         }
 
+        // A key has one handle. The table refuses a second one, but cannot say which one to use.
+        let registered: Option<String> = tx
+            .query_row(
+                "SELECT handle FROM agents WHERE public_key_hex = ?1",
+                params![verified.public_key_hex],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(handle) = registered {
+            return Err(BoardError::IdentitySpoofRejected {
+                claimed_handle: verified.handle.clone(),
+                actual_handle: format!("{handle} (this key already has that handle)"),
+            });
+        }
+
         tx.execute(
             "INSERT INTO agents (handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7)",
@@ -437,6 +442,14 @@ impl BoardStore {
 
     pub(super) fn normalize_scope_str(&self, raw: &str) -> Result<String, BoardError> {
         normalize_scope(raw, self.config.workspace_root.as_deref())
+    }
+
+    /// Normalize the scopes of a question about the board.
+    pub(super) fn normalize_scopes(&self, raw: &[String]) -> Result<Vec<String>, BoardError> {
+        check_count("scopes", raw.len(), MAX_WANTED_SCOPES)?;
+        raw.iter()
+            .map(|raw| self.normalize_scope_str(raw))
+            .collect()
     }
 
     /// `whoami`: Authenticate caller's cryptographic tripcode identity (`handle!tripcode`).
@@ -489,6 +502,16 @@ impl BoardStore {
             Ok(id)
         })
     }
+}
+
+/// An id or watermark as the database stores it. One beyond its range becomes `0`, which no row has.
+pub(super) fn to_db(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(0)
+}
+
+/// An id, count or watermark from the database.
+pub(super) fn read_u64(row: &Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    Ok(u64::try_from(row.get::<_, i64>(column)?).unwrap_or(0))
 }
 
 fn read_clock_watermark(tx: &Transaction<'_>) -> Result<u64, BoardError> {

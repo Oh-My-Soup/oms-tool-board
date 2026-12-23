@@ -1,6 +1,6 @@
 //! Search over posts, claims, threads, symbols and queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,26 @@ use crate::board::{
     scope::is_in_wanted_scope,
     store::BoardStore,
 };
+
+/// Most posts and threads that [`load_text_fits`] finds in one index.
+const MAX_TEXT_FITS: usize = 500;
+
+/// Most words of a task description that [`load_text_fits`] looks for.
+const MAX_FIT_WORDS: usize = 64;
+
+/// A text that fits less than this, compared with the best one, only shares a few common words.
+const MIN_TEXT_FIT: f64 = 0.25;
+
+/// The share that the title of a thread counts for each of its posts. They need not all be about it.
+const TITLE_SHARE: f64 = 0.5;
+
+/// Words that are in every task description and say nothing about it.
+const COMMON_WORDS: &[&str] = &[
+    "a", "all", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "for", "from",
+    "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "must", "of", "on", "or",
+    "should", "so", "that", "the", "then", "there", "this", "to", "was", "we", "what", "when",
+    "where", "which", "why", "will", "with", "you", "your",
+];
 
 /// Entity kinds searchable via `BoardStore::search`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -129,7 +149,7 @@ impl BoardStore {
         // 1. Claims (`claims_fts`)
         if kind_allowed(SearchKind::Claim) {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "claims_fts", &fts_match)?
+                fts_lookup(&guard, "claims_fts", &fts_match, usize::MAX)?
             } else {
                 BTreeMap::new()
             };
@@ -187,10 +207,10 @@ impl BoardStore {
             }
         }
 
-        // 2. Posts (`posts_fts`)
+        // 2. Posts (`posts_fts` and `post_memory_fts`)
         if kind_allowed(SearchKind::Post) {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "posts_fts", &fts_match)?
+                post_text_scores(&guard, &fts_match, usize::MAX)?
             } else {
                 BTreeMap::new()
             };
@@ -262,7 +282,7 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "symbols_fts", &fts_match)?
+                fts_lookup(&guard, "symbols_fts", &fts_match, usize::MAX)?
             } else {
                 BTreeMap::new()
             };
@@ -308,7 +328,7 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "threads_fts", &fts_match)?
+                fts_lookup(&guard, "threads_fts", &fts_match, usize::MAX)?
             } else {
                 BTreeMap::new()
             };
@@ -358,7 +378,7 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "queries_fts", &fts_match)?
+                fts_lookup(&guard, "queries_fts", &fts_match, usize::MAX)?
             } else {
                 BTreeMap::new()
             };
@@ -500,52 +520,101 @@ impl BoardStore {
 }
 
 fn build_fts5_match_expr(raw_query: &str) -> String {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    for ch in raw_query.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            current.push(ch.to_ascii_lowercase());
-        } else if !current.is_empty() {
-            if tokens.contains(&current) {
-                current.clear();
-            } else {
-                tokens.push(std::mem::take(&mut current));
-            }
-        }
-    }
-    if !current.is_empty() && !tokens.contains(&current) {
-        tokens.push(current);
-    }
-    tokens
-        .into_iter()
-        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+    match_any(words(raw_query))
+}
+
+/// The distinct words of a text in lower case, in the order of the text.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    let mut seen = BTreeSet::new();
+    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .filter(move |word| seen.insert(word.clone()))
+}
+
+fn match_any(words: impl Iterator<Item = String>) -> String {
+    words
+        .map(|word| format!("\"{word}\""))
         .collect::<Vec<_>>()
         .join(" OR ")
 }
 
+/// How well the text of posts and the titles of threads fit a task, from above `0` to `1`.
+#[derive(Debug, Default)]
+pub(super) struct TextFits {
+    posts: BTreeMap<u64, f64>,
+    threads: BTreeMap<u64, f64>,
+}
+
+impl TextFits {
+    /// The fit of a post or of the title above it. `0` when neither fits.
+    pub(super) fn of(&self, post_id: u64, thread_id: u64) -> f64 {
+        let post = self.posts.get(&post_id).copied().unwrap_or_default();
+        let title = self.threads.get(&thread_id).copied().unwrap_or_default();
+        post.max(TITLE_SHARE * title)
+    }
+}
+
+/// Compare `text` with every post, the errors and evidence of posts, and the titles of threads.
+pub(super) fn load_text_fits(conn: &Connection, text: &str) -> Result<TextFits, BoardError> {
+    let topic = words(text)
+        .filter(|word| !COMMON_WORDS.contains(&word.as_str()))
+        .take(MAX_FIT_WORDS);
+    let match_expr = match_any(topic);
+    let mut posts = post_text_scores(conn, &match_expr, MAX_TEXT_FITS)?;
+    let mut threads = fts_lookup(conn, "threads_fts", &match_expr, MAX_TEXT_FITS)?;
+    let best = posts
+        .values()
+        .chain(threads.values())
+        .copied()
+        .fold(1.0, f64::max);
+    for scores in [&mut posts, &mut threads] {
+        scores.retain(|_, score| {
+            *score /= best;
+            *score >= MIN_TEXT_FIT
+        });
+    }
+    Ok(TextFits { posts, threads })
+}
+
+/// Scores of the posts whose text, errors, evidence or file names match.
+fn post_text_scores(
+    conn: &Connection,
+    match_expr: &str,
+    limit: usize,
+) -> Result<BTreeMap<u64, f64>, BoardError> {
+    let mut scores = fts_lookup(conn, "posts_fts", match_expr, limit)?;
+    for (id, score) in fts_lookup(conn, "post_memory_fts", match_expr, limit)? {
+        let best = scores.entry(id).or_insert(score);
+        *best = best.max(score);
+    }
+    Ok(scores)
+}
+
+/// The rows of a full text index that match, at most `limit` of them, with scores from `1` up.
 fn fts_lookup(
     conn: &Connection,
     table: &str,
     match_expr: &str,
+    limit: usize,
 ) -> Result<BTreeMap<u64, f64>, BoardError> {
     if match_expr.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let sql = format!("SELECT rowid, -bm25({table}) FROM {table} WHERE {table} MATCH ?1");
+    let sql = format!(
+        "SELECT rowid, -bm25({table}) FROM {table} WHERE {table} MATCH ?1 ORDER BY rank LIMIT ?2"
+    );
     let mut stmt = conn.prepare(&sql)?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = stmt
-        .query_map(params![match_expr], |row| {
+        .query_map(params![match_expr, limit], |row| {
             Ok((
                 u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
                 1.0 + row.get::<_, f64>(1)?.max(0.0),
             ))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut map = BTreeMap::new();
-    for (id, score) in rows {
-        map.insert(id, score);
-    }
-    Ok(map)
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    Ok(rows)
 }
 
 pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {

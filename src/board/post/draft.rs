@@ -13,11 +13,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::board::{
     claim::insert_claim_in_tx,
     error::BoardError,
-    post::{PostRequest, load_post_from_conn, parse_typed_numeric_ref, require_post_exists},
+    post::{
+        MAX_COMMENT_DEPTH, PostRequest, load_post_from_conn, parse_typed_numeric_ref,
+        require_post_exists,
+    },
     post_type::{EpistemicBasis, PostType, validate_epistemic_tier},
     rollup::{lookup_rollup_source_watermark, map_rollup_kernel_error},
     scope::{is_lockable_scope, scope_to_turf_scope, scopes_overlap_on_boards},
-    store::{AgentRow, BoardStore},
+    store::{AgentRow, BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
     turf::{
         DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, build_kernel_governance_state, load_active_halt_rows,
@@ -72,6 +75,9 @@ impl BoardStore {
             prev_wm,
             now_ms,
         } = *site;
+        if let Some(parent_post_id) = req.parent_post_id {
+            check_parent(tx, head_thread_id, parent_post_id)?;
+        }
         let mut scopes = normalized_scopes;
         let mut tier_col: Option<i8> = None;
         let mut basis_col: Option<EpistemicBasis> = None;
@@ -99,7 +105,14 @@ impl BoardStore {
         let mut implied_mentions: Vec<String> = Vec::new();
 
         match req.post_type {
-            PostType::Info | PostType::Result | PostType::Answer | PostType::Showerthought => {
+            PostType::Info
+            | PostType::Result
+            | PostType::Answer
+            | PostType::Showerthought
+            | PostType::Lesson
+            | PostType::Pitfall
+            | PostType::Solution
+            | PostType::Postmortem => {
                 let basis = if req.post_type == PostType::Showerthought {
                     EpistemicBasis::Assumed
                 } else {
@@ -285,34 +298,41 @@ impl BoardStore {
             PostType::Debunk => {
                 let raw_target = req.target.as_deref().ok_or_else(|| {
                     BoardError::InvalidArgument(
-                        "DEBUNK requires `target` (`claim:<id>` or `digest:<post_id>`)".into(),
+                        "DEBUNK requires `target` (`claim:<id>`, `post:<id>` or `digest:<post_id>`)"
+                            .into(),
                     )
                 })?;
                 let (tkind, tid) = parse_typed_numeric_ref(raw_target)?;
-                match tkind.as_str() {
-                    "claim" => {
-                        let head_cid = resolve_head(tx, Supersedable::Claim, tid)?;
-                        target_kind_col = Some("claim".to_owned());
-                        target_id_col = Some(head_cid);
-                    }
+                let (target_kind, target_id) = match tkind.as_str() {
+                    "claim" => ("claim", resolve_head(tx, Supersedable::Claim, tid)?),
                     "digest" | "post" => {
                         let post = load_post_from_conn(tx, tid)?;
-                        if !post.post_type.is_digest() {
+                        if post.post_type.is_digest() {
+                            ("digest", tid)
+                        } else if tkind == "post" && post.post_type.is_take() {
+                            if let Some(cid) = post.claim_id {
+                                // Other posts repeat the claim, so the claim becomes contested.
+                                ("claim", resolve_head(tx, Supersedable::Claim, cid)?)
+                            } else {
+                                implied_mentions.push(post.author_handle);
+                                ("post", tid)
+                            }
+                        } else {
                             return Err(BoardError::PreconditionFailed(format!(
-                                "DEBUNK digest target post {} is `{}`, not a digest",
-                                tid,
+                                "DEBUNK target `{raw_target}` is a `{}` post; use `digest:<id>` for \
+                                 a digest and `post:<id>` for a post that asserts something",
                                 post.post_type.as_str()
                             )));
                         }
-                        target_kind_col = Some("digest".to_owned());
-                        target_id_col = Some(tid);
                     }
                     other => {
                         return Err(BoardError::InvalidArgument(format!(
-                            "DEBUNK target kind must be `claim` or `digest`, got `{other}`"
+                            "DEBUNK target kind must be `claim`, `post` or `digest`, got `{other}`"
                         )));
                     }
-                }
+                };
+                target_kind_col = Some(target_kind.to_owned());
+                target_id_col = Some(target_id);
                 let basis = req.basis.unwrap_or(EpistemicBasis::Firsthand);
                 if basis != EpistemicBasis::Firsthand && basis != EpistemicBasis::Deduced {
                     return Err(BoardError::PreconditionFailed(
@@ -960,6 +980,51 @@ impl BoardStore {
             implied_mentions,
         })
     }
+}
+
+/// Check that a post of this thread can get a reply.
+fn check_parent(
+    conn: &Connection,
+    head_thread_id: u64,
+    parent_post_id: u64,
+) -> Result<(), BoardError> {
+    let parent_thread_id = conn
+        .query_row(
+            "SELECT thread_id FROM posts WHERE id = ?1 AND purged = 0",
+            [to_db(parent_post_id)],
+            |row| read_u64(row, 0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            BoardError::NotFound(format!("parent post {parent_post_id} does not exist"))
+        })?;
+    // A thread that was folded into this one is still part of the discussion.
+    if resolve_head(conn, Supersedable::Thread, parent_thread_id)? != head_thread_id {
+        return Err(BoardError::InvalidArgument(format!(
+            "parent post {parent_post_id} is in thread {parent_thread_id}, not in thread \
+             {head_thread_id}"
+        )));
+    }
+    // The limit also ends the walk in a damaged database whose replies form a cycle.
+    let depth: u32 = conn.query_row(
+        "WITH RECURSIVE above(id, depth) AS (
+             SELECT ?1, 1
+             UNION ALL
+             SELECT p.parent_post_id, above.depth + 1
+             FROM above JOIN posts p ON p.id = above.id
+             WHERE p.parent_post_id IS NOT NULL AND above.depth < ?2
+         )
+         SELECT MAX(depth) FROM above",
+        params![to_db(parent_post_id), MAX_COMMENT_DEPTH],
+        |row| row.get(0),
+    )?;
+    if depth >= MAX_COMMENT_DEPTH {
+        return Err(BoardError::PreconditionFailed(format!(
+            "replies to post {parent_post_id} would be nested deeper than {MAX_COMMENT_DEPTH} \
+             levels; reply to a post above it"
+        )));
+    }
+    Ok(())
 }
 
 fn require_query_exists(conn: &Connection, query_id: u64) -> Result<(), BoardError> {

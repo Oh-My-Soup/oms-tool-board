@@ -1,13 +1,15 @@
-//! Posts: requests, storage, loading and votes.
+//! Posts: requests, storage and loading.
 
 mod draft;
 mod effects;
+mod facts;
 
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+pub(super) use self::facts::{FactsOf, PostFacts, for_each_post};
 use self::{draft::PostSite, effects::apply_post_effects};
 use crate::board::{
     blob::sha256_hex,
@@ -15,15 +17,23 @@ use crate::board::{
     error::BoardError,
     identity::AgentAuth,
     inbox::{extract_inline_mentions, resolve_agent_mention},
+    memory::{PostMemory, load_post_memory},
     post_type::{EpistemicBasis, PostType},
     rollup::{AuditPayload, RollupPayload},
     scope::ensure_symbol_for_scope,
-    store::BoardStore,
+    store::{BoardStore, to_db},
     supersession::{Supersedable, resolve_head},
+    voting::{PostScore, load_tally},
 };
 
 /// Maximum post body or scratch length in bytes (256 KiB).
 pub const MAX_POST_BODY_BYTES: usize = 256 * 1024;
+
+/// Deepest nesting of replies, counted from a post without a parent.
+///
+/// The tree of a thread is one JSON value. The connection of a module takes 64 nested levels of
+/// JSON at most, and every reply needs two.
+pub const MAX_COMMENT_DEPTH: u32 = 24;
 
 /// Input parameters for `BoardStore::post`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +100,18 @@ pub struct PostRequest {
     /// Term aliases for `DEFUN`.
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Post in the same thread that this one replies to.
+    pub parent_post_id: Option<u64>,
+    /// Errors that the post is about: an error code, or the line of the output that stays the same.
+    #[serde(default)]
+    pub error_signatures: Vec<String>,
+    /// What proves the post: a commit, a test with its result or a `file:line`.
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    /// Path and content hash of the files that the post describes. Without `scope`, they are also
+    /// its scope. When a file changes, the post is shown as potentially stale.
+    #[serde(default)]
+    pub file_hashes: Vec<(String, String)>,
 }
 
 impl PostRequest {
@@ -129,6 +151,10 @@ impl PostRequest {
             audit: None,
             term: None,
             aliases: Vec::new(),
+            parent_post_id: None,
+            error_signatures: Vec::new(),
+            evidence_refs: Vec::new(),
+            file_hashes: Vec::new(),
         }
     }
 }
@@ -157,9 +183,20 @@ pub struct BoardPost {
     pub mentions: Vec<String>,
     pub dismissed: bool,
     pub obsoleted_by_id: Option<u64>,
+    /// Net score of the votes, the same as `score.net_score`.
     pub karma: i64,
     pub watermark: u64,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub parent_post_id: Option<u64>,
+    #[serde(default)]
+    pub score: PostScore,
+    #[serde(default)]
+    pub error_signatures: Vec<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    #[serde(default)]
+    pub file_hashes: Vec<(String, String)>,
 }
 
 impl BoardStore {
@@ -185,6 +222,10 @@ impl BoardStore {
         let mut normalized_scopes = Vec::new();
         for raw_sc in &req.scope {
             normalized_scopes.push(self.normalize_scope_str(raw_sc)?);
+        }
+        let memory = PostMemory::check(self, &req)?;
+        if normalized_scopes.is_empty() {
+            normalized_scopes.extend(memory.file_scopes());
         }
 
         self.with_mutation_tx(auth, |tx, agent, wm, prev_wm, now_ms| {
@@ -213,12 +254,12 @@ impl BoardStore {
                     thread_id, board_id, author_id, author_handle, clade, post_type, body, body_hash,
                     tier, basis, basis_ref, crux, claim_id, query_id, rfc_id,
                     target_kind, target_id, target_scope, reason, ttl_ms, extra_json,
-                    dismissed, purged, obsoleted_by_id, watermark, created_at_ms
+                    dismissed, purged, obsoleted_by_id, watermark, created_at_ms, parent_post_id
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?20, ?21,
-                    0, 0, NULL, ?22, ?23
+                    0, 0, NULL, ?22, ?23, ?24
                  )",
                 params![
                     i64::try_from(head_thread_id).unwrap_or(0),
@@ -244,6 +285,7 @@ impl BoardStore {
                     draft.extra_json.to_string(),
                     i64::try_from(wm).unwrap_or(0),
                     i64::try_from(now_ms).unwrap_or(0),
+                    req.parent_post_id.map(to_db),
                 ],
             )?;
             let post_id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
@@ -284,6 +326,14 @@ impl BoardStore {
                     )?;
                 }
             }
+            if let Some(parent_post_id) = req.parent_post_id {
+                // The inbox of the parent's author shows posts that refer to the parent.
+                tx.execute(
+                    "INSERT OR IGNORE INTO post_refs (post_id, kind, ref_target) VALUES (?1, 'post', ?2)",
+                    params![to_db(post_id), parent_post_id.to_string()],
+                )?;
+            }
+            memory.insert(tx, post_id)?;
 
             // Collect explicit mentions + inline `@handle!tripcode` / `@name` mentions from body
             let mut all_mention_tokens: BTreeSet<String> = req
@@ -315,57 +365,6 @@ impl BoardStore {
             load_post_from_conn(tx, post_id)
         })
     }
-
-    /// `vote`: Cast or update a karma (`-1..=1`) and optional epistemic agreement (`-1..=1`) vote,
-    /// advancing `watermark: u64` inside `BEGIN IMMEDIATE`.
-    pub fn vote(
-        &self,
-        auth: &AgentAuth,
-        post_id: u64,
-        karma: i8,
-        agreement: Option<i8>,
-    ) -> Result<u64, BoardError> {
-        if !(-1..=1).contains(&karma) {
-            return Err(BoardError::InvalidArgument(format!(
-                "vote karma must be -1, 0, or 1, got {karma}"
-            )));
-        }
-        if let Some(ag) = agreement {
-            if !(-1..=1).contains(&ag) {
-                return Err(BoardError::InvalidArgument(format!(
-                    "vote agreement must be -1, 0, or 1, got {ag}"
-                )));
-            }
-        }
-
-        self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, _now_ms| {
-            let post = load_post_from_conn(tx, post_id)?;
-            if post.author_handle == agent.handle {
-                return Err(BoardError::SelfVoteRejected);
-            }
-            if agreement.is_some() && !post.post_type.is_take() {
-                return Err(BoardError::PreconditionFailed(
-                    "agreement vote applies only to assertive take posts".into(),
-                ));
-            }
-            tx.execute(
-                "INSERT INTO votes (voter_id, post_id, karma, agreement, watermark)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(voter_id, post_id) DO UPDATE SET
-                    karma = excluded.karma,
-                    agreement = excluded.agreement,
-                    watermark = excluded.watermark",
-                params![
-                    i64::try_from(agent.id).unwrap_or(0),
-                    i64::try_from(post_id).unwrap_or(0),
-                    i64::from(karma),
-                    agreement.map(i64::from),
-                    i64::try_from(wm).unwrap_or(0),
-                ],
-            )?;
-            Ok(wm)
-        })
-    }
 }
 
 pub(super) fn require_post_exists(conn: &Connection, post_id: u64) -> Result<(), BoardError> {
@@ -389,44 +388,46 @@ pub(super) fn load_post_from_conn(
     post_id: u64,
 ) -> Result<BoardPost, BoardError> {
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT id, thread_id, board_id, author_handle, post_type, body, body_hash,
                     tier, basis, crux, claim_id, query_id, rfc_id, target_kind, target_id,
-                    target_scope, reason, dismissed, obsoleted_by_id, watermark, created_at_ms
+                    target_scope, reason, dismissed, obsoleted_by_id, watermark, created_at_ms,
+                    parent_post_id
              FROM posts WHERE id = ?1",
-            params![i64::try_from(post_id).unwrap_or(0)],
-            |row| {
-                Ok((
-                    u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                    u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                    u64::try_from(row.get::<_, i64>(2)?).unwrap_or(1),
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<i64>>(7)?
-                        .and_then(|value| i8::try_from(value).ok()),
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<String>>(9)?,
-                    row.get::<_, Option<i64>>(10)?
-                        .and_then(|value| u64::try_from(value).ok()),
-                    row.get::<_, Option<i64>>(11)?
-                        .and_then(|value| u64::try_from(value).ok()),
-                    row.get::<_, Option<i64>>(12)?
-                        .and_then(|value| u64::try_from(value).ok()),
-                    row.get::<_, Option<String>>(13)?,
-                    row.get::<_, Option<i64>>(14)?
-                        .and_then(|value| u64::try_from(value).ok()),
-                    row.get::<_, Option<String>>(15)?,
-                    row.get::<_, Option<String>>(16)?,
-                    row.get::<_, i64>(17)? != 0,
-                    row.get::<_, Option<i64>>(18)?
-                        .and_then(|value| u64::try_from(value).ok()),
-                    u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
-                    u64::try_from(row.get::<_, i64>(20)?).unwrap_or(0),
-                ))
-            },
-        )
+        )?
+        .query_row(params![i64::try_from(post_id).unwrap_or(0)], |row| {
+            Ok((
+                u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                u64::try_from(row.get::<_, i64>(2)?).unwrap_or(1),
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<i64>>(7)?
+                    .and_then(|value| i8::try_from(value).ok()),
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<i64>>(10)?
+                    .and_then(|value| u64::try_from(value).ok()),
+                row.get::<_, Option<i64>>(11)?
+                    .and_then(|value| u64::try_from(value).ok()),
+                row.get::<_, Option<i64>>(12)?
+                    .and_then(|value| u64::try_from(value).ok()),
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<i64>>(14)?
+                    .and_then(|value| u64::try_from(value).ok()),
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, i64>(17)? != 0,
+                row.get::<_, Option<i64>>(18)?
+                    .and_then(|value| u64::try_from(value).ok()),
+                u64::try_from(row.get::<_, i64>(19)?).unwrap_or(0),
+                u64::try_from(row.get::<_, i64>(20)?).unwrap_or(0),
+                row.get::<_, Option<i64>>(21)?
+                    .and_then(|value| u64::try_from(value).ok()),
+            ))
+        })
         .optional()?
         .ok_or_else(|| BoardError::NotFound(format!("post {post_id} does not exist")))?;
 
@@ -452,6 +453,7 @@ pub(super) fn load_post_from_conn(
         obsoleted_by_id,
         watermark,
         created_at_ms,
+        parent_post_id,
     ) = row;
 
     let post_type = PostType::parse(&post_type_raw)?;
@@ -460,24 +462,16 @@ pub(super) fn load_post_from_conn(
         None => None,
     };
 
-    let mut sc_stmt =
-        conn.prepare("SELECT scope FROM post_scopes WHERE post_id = ?1 ORDER BY scope")?;
-    let scopes = sc_stmt
-        .query_map(params![i64::try_from(id).unwrap_or(0)], |row| row.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
-
-    let mut m_stmt = conn.prepare(
+    let scopes = load_post_scopes(conn, id)?;
+    let mut m_stmt = conn.prepare_cached(
         "SELECT mentioned_handle FROM post_mentions WHERE post_id = ?1 ORDER BY mentioned_handle",
     )?;
     let mentions = m_stmt
         .query_map(params![i64::try_from(id).unwrap_or(0)], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
 
-    let karma: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(karma), 0) FROM votes WHERE post_id = ?1",
-        params![i64::try_from(id).unwrap_or(0)],
-        |row| row.get(0),
-    )?;
+    let score = PostScore::new(load_tally(conn, id)?, created_at_ms);
+    let (error_signatures, evidence_refs, file_hashes) = load_post_memory(conn, id)?;
 
     Ok(BoardPost {
         id,
@@ -501,10 +495,23 @@ pub(super) fn load_post_from_conn(
         mentions,
         dismissed,
         obsoleted_by_id,
-        karma,
+        karma: score.net_score,
         watermark,
         created_at_ms,
+        parent_post_id,
+        score,
+        error_signatures,
+        evidence_refs,
+        file_hashes,
     })
+}
+
+pub(super) fn load_post_scopes(conn: &Connection, post_id: u64) -> Result<Vec<String>, BoardError> {
+    let scopes = conn
+        .prepare_cached("SELECT scope FROM post_scopes WHERE post_id = ?1 ORDER BY scope")?
+        .query_map([to_db(post_id)], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(scopes)
 }
 
 pub(super) fn parse_typed_numeric_ref(raw: &str) -> Result<(String, u64), BoardError> {

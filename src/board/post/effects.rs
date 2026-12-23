@@ -47,6 +47,10 @@ pub(super) fn apply_post_effects(
         | PostType::Result
         | PostType::Answer
         | PostType::Showerthought
+        | PostType::Lesson
+        | PostType::Pitfall
+        | PostType::Solution
+        | PostType::Postmortem
         | PostType::CanRepro => {
             if let Some(cid) = claim_id_col {
                 recompute_claim_standing(tx, cid, wm)?;
@@ -62,11 +66,9 @@ pub(super) fn apply_post_effects(
         }
 
         PostType::Debunk => {
-            if let Some(cid) = target_id_col.filter(|_| {
-                req.target
-                    .as_deref()
-                    .is_some_and(|target| target.trim().starts_with("claim:"))
-            }) {
+            if let Some(cid) =
+                target_id_col.filter(|_| draft.target_kind.as_deref() == Some("claim"))
+            {
                 recompute_claim_standing(tx, cid, wm)?;
             }
         }
