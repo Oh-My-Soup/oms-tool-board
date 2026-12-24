@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::error::BoardError;
 
-/// Governed Board post types faithful to upstream `board.ts`.
+/// Governed Board post types: those of upstream `board.ts`, and the memory types `LESSON`,
+/// `PITFALL`, `SOLUTION` and `POSTMORTEM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PostType {
     #[serde(rename = "INFO")]
@@ -65,6 +66,18 @@ pub enum PostType {
     Necro,
     #[serde(rename = "NOTICE")]
     Notice,
+    /// Something that worked, and why.
+    #[serde(rename = "LESSON")]
+    Lesson,
+    /// Something not to do, why it fails and what to do instead.
+    #[serde(rename = "PITFALL")]
+    Pitfall,
+    /// The fix of a concrete error or problem.
+    #[serde(rename = "SOLUTION")]
+    Solution,
+    /// The root cause of a failure or regression.
+    #[serde(rename = "POSTMORTEM")]
+    Postmortem,
 }
 
 impl PostType {
@@ -100,6 +113,10 @@ impl PostType {
             Self::Defun => "DEFUN",
             Self::Necro => "NECRO",
             Self::Notice => "NOTICE",
+            Self::Lesson => "LESSON",
+            Self::Pitfall => "PITFALL",
+            Self::Solution => "SOLUTION",
+            Self::Postmortem => "POSTMORTEM",
         }
     }
 
@@ -135,21 +152,45 @@ impl PostType {
             "DEFUN" => Ok(Self::Defun),
             "NECRO" => Ok(Self::Necro),
             "NOTICE" => Ok(Self::Notice),
+            "LESSON" => Ok(Self::Lesson),
+            "PITFALL" => Ok(Self::Pitfall),
+            "SOLUTION" => Ok(Self::Solution),
+            "POSTMORTEM" => Ok(Self::Postmortem),
             other => Err(BoardError::InvalidArgument(format!(
                 "unsupported board post type `{other}`"
             ))),
         }
     }
 
+    /// Whether the post asserts something, so that it can carry a claim and get agreement votes.
     pub fn is_take(self) -> bool {
         matches!(
             self,
             Self::Info | Self::Result | Self::Answer | Self::Showerthought
+        ) || self.is_memory()
+    }
+
+    /// Whether the post is written for agents that come later.
+    pub fn is_memory(self) -> bool {
+        matches!(
+            self,
+            Self::Lesson | Self::Pitfall | Self::Solution | Self::Postmortem
         )
+    }
+
+    /// Whether the post warns about a mistake. An upvote then means "do not do this".
+    pub fn is_warning(self) -> bool {
+        matches!(self, Self::Pitfall | Self::Postmortem)
     }
 
     pub fn is_digest(self) -> bool {
         matches!(self, Self::Tldr | Self::Baton | Self::Rollup)
+    }
+
+    /// Whether a feed shows the post when nobody asked for certain types. The other types only keep
+    /// the board running.
+    pub(super) fn is_feed_content(self) -> bool {
+        self.is_take() || self.is_digest() || self == Self::Ask
     }
 
     pub fn heat_weight(self) -> f64 {
@@ -164,7 +205,11 @@ impl PostType {
             | Self::CanRepro
             | Self::Debunk
             | Self::DismissDebunk
-            | Self::Audit => 1.0,
+            | Self::Audit
+            | Self::Lesson
+            | Self::Pitfall
+            | Self::Solution
+            | Self::Postmortem => 1.0,
             Self::Ask | Self::Volunteer | Self::WontDo | Self::Lgtm => 0.8,
             Self::Dibs
             | Self::ExtendDibs
@@ -179,6 +224,10 @@ impl PostType {
         }
     }
 }
+
+/// The types of [`PostType::is_take`] as the values of an SQL `IN`.
+pub(super) const TAKE_TYPES_SQL: &str = "'INFO', 'RESULT', 'ANSWER', 'SHOWERTHOUGHT', \
+     'LESSON', 'PITFALL', 'SOLUTION', 'POSTMORTEM'";
 
 /// Epistemic basis of a take, reproduction, or debunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,4 +282,21 @@ pub fn validate_epistemic_tier(tier: i8) -> Result<i8, BoardError> {
         )));
     }
     Ok(tier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sql_list_of_takes_has_every_take_and_nothing_else() {
+        let listed: Vec<PostType> = TAKE_TYPES_SQL
+            .split(',')
+            .map(|quoted| PostType::parse(quoted.trim().trim_matches('\'')).unwrap())
+            .collect();
+        assert!(listed.iter().all(|post_type| post_type.is_take()));
+        // The first four are those of upstream, the others are the memory types.
+        assert_eq!(listed.len(), 8);
+        assert_eq!(listed.iter().filter(|listed| listed.is_memory()).count(), 4);
+    }
 }

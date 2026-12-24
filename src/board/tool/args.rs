@@ -9,6 +9,7 @@ use crate::board::{
     identity::AgentAuth,
     rollup::{AuditPayload, RollupPayload},
     thread::ThreadState,
+    voting::VoteDirection,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -25,6 +26,24 @@ impl StringOrVec {
             Self::Many(values) => values,
         }
     }
+}
+
+/// The content hash of a file. The second form is the one that results show.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(super) enum PathHash {
+    Named { path: String, hash: String },
+    Pair(String, String),
+}
+
+pub(super) fn path_hashes(hashes: Option<Vec<PathHash>>) -> Vec<(String, String)> {
+    hashes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| match entry {
+            PathHash::Named { path, hash } | PathHash::Pair(path, hash) => (path, hash),
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -49,7 +68,7 @@ pub(super) struct BoardToolArgs {
     pub(super) clade: Option<String>,
 
     // Shared query / filter / pagination fields
-    #[serde(default)]
+    #[serde(default, alias = "scopes")]
     pub(super) scope: Option<StringOrVec>,
     #[serde(default)]
     pub(super) query: Option<String>,
@@ -155,6 +174,32 @@ pub(super) struct BoardToolArgs {
     pub(super) kind: Option<String>,
     #[serde(default)]
     pub(super) mime: Option<String>,
+
+    // Forum and memory fields
+    #[serde(default, alias = "boardChannel")]
+    pub(super) board_channel: Option<String>,
+    #[serde(default, alias = "parentPostId")]
+    pub(super) parent_post_id: Option<u64>,
+    #[serde(default, alias = "errorSignatures")]
+    pub(super) error_signatures: Option<StringOrVec>,
+    #[serde(default, alias = "evidenceRefs")]
+    pub(super) evidence_refs: Option<StringOrVec>,
+    #[serde(default, alias = "fileHashes")]
+    pub(super) file_hashes: Option<Vec<PathHash>>,
+    #[serde(default, alias = "currentFileHashes")]
+    pub(super) current_file_hashes: Option<Vec<PathHash>>,
+    #[serde(default)]
+    pub(super) direction: Option<VoteDirection>,
+    #[serde(default, alias = "evidenceRef")]
+    pub(super) evidence_ref: Option<String>,
+    #[serde(default)]
+    pub(super) verified: Option<bool>,
+    #[serde(default)]
+    pub(super) sort: Option<String>,
+    #[serde(default, alias = "maxDepth")]
+    pub(super) max_depth: Option<u32>,
+    #[serde(default)]
+    pub(super) author: Option<String>,
 }
 
 impl std::fmt::Debug for BoardToolArgs {

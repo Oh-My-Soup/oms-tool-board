@@ -9,7 +9,7 @@ use crate::board::{
     error::BoardError,
     identity::AgentAuth,
     post::{BoardPost, load_post_from_conn},
-    post_type::{PostType, validate_epistemic_tier},
+    post_type::{PostType, TAKE_TYPES_SQL, validate_epistemic_tier},
     scope::ensure_symbol_for_scope,
     store::BoardStore,
     supersession::{Supersedable, resolve_head},
@@ -136,9 +136,9 @@ impl BoardStore {
         let head_id = resolve_head(&guard, Supersedable::Claim, claim_id)?;
         let claim = load_claim_from_conn(&guard, head_id)?;
 
-        let mut take_stmt = guard.prepare(
-            "SELECT id FROM posts WHERE claim_id = ?1 AND post_type IN ('INFO', 'RESULT', 'ANSWER', 'SHOWERTHOUGHT') AND purged = 0 ORDER BY watermark ASC",
-        )?;
+        let mut take_stmt = guard.prepare(&format!(
+            "SELECT id FROM posts WHERE claim_id = ?1 AND post_type IN ({TAKE_TYPES_SQL}) AND purged = 0 ORDER BY watermark ASC",
+        ))?;
         let take_ids: Vec<u64> = take_stmt
             .query_map(params![i64::try_from(head_id).unwrap_or(0)], |row| {
                 Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
@@ -348,9 +348,11 @@ pub(super) fn recompute_claim_standing(
 
     // Compute highest grounded tier from assertive takes + independent CAN-REPRO promotions!
     let max_take_tier: Option<i64> = tx.query_row(
-        "SELECT MAX(tier) FROM posts
-         WHERE claim_id = ?1 AND post_type IN ('INFO', 'RESULT', 'ANSWER', 'SHOWERTHOUGHT')
-           AND purged = 0 AND obsoleted_by_id IS NULL",
+        &format!(
+            "SELECT MAX(tier) FROM posts
+             WHERE claim_id = ?1 AND post_type IN ({TAKE_TYPES_SQL})
+               AND purged = 0 AND obsoleted_by_id IS NULL"
+        ),
         params![i64::try_from(head_id).unwrap_or(0)],
         |row| row.get(0),
     )?;

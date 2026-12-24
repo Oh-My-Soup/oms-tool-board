@@ -1,14 +1,17 @@
 //! Threads: creation, listing and heat.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
+    forum::{DEFAULT_BOARD_CHANNEL, normalize_board_channel},
     identity::AgentAuth,
     post::{BoardPost, load_post_from_conn},
     post_type::PostType,
-    store::BoardStore,
+    store::{BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
 };
 
@@ -50,6 +53,13 @@ pub struct BoardThread {
     pub post_count: u64,
     pub last_post_watermark: u64,
     pub watermark: u64,
+    /// The sub-board of the thread.
+    #[serde(default = "default_board_channel")]
+    pub board_channel: String,
+}
+
+fn default_board_channel() -> String {
+    DEFAULT_BOARD_CHANNEL.to_owned()
 }
 
 /// Thread detail view with paged posts.
@@ -67,7 +77,19 @@ impl BoardStore {
         auth: &AgentAuth,
         title: impl AsRef<str>,
     ) -> Result<BoardThread, BoardError> {
-        self.new_thread_on_board(auth, 1, title)
+        self.insert_thread(auth, 1, DEFAULT_BOARD_CHANNEL, title.as_ref())
+    }
+
+    /// `new_thread`: Create a new discussion thread in a sub-board, such as `gotchas`. The sub-board
+    /// exists from its first thread on.
+    pub fn new_thread_in_channel(
+        &self,
+        auth: &AgentAuth,
+        board_channel: &str,
+        title: impl AsRef<str>,
+    ) -> Result<BoardThread, BoardError> {
+        let board_channel = normalize_board_channel(board_channel)?;
+        self.insert_thread(auth, 1, &board_channel, title.as_ref())
     }
 
     /// `new_thread_on_board`: Create a new discussion thread on `board_id`, advancing the monotonic `watermark: u64`.
@@ -77,7 +99,17 @@ impl BoardStore {
         board_id: u64,
         title: impl AsRef<str>,
     ) -> Result<BoardThread, BoardError> {
-        let title_trimmed = title.as_ref().trim().to_owned();
+        self.insert_thread(auth, board_id, DEFAULT_BOARD_CHANNEL, title.as_ref())
+    }
+
+    fn insert_thread(
+        &self,
+        auth: &AgentAuth,
+        board_id: u64,
+        board_channel: &str,
+        title: &str,
+    ) -> Result<BoardThread, BoardError> {
+        let title_trimmed = title.trim();
         if title_trimmed.is_empty() {
             return Err(BoardError::InvalidArgument(
                 "thread title must not be empty".into(),
@@ -106,14 +138,16 @@ impl BoardStore {
                 )));
             }
             tx.execute(
-                "INSERT INTO threads (board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark, created_at_ms)
-                 VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, ?5, ?4, ?5)",
+                "INSERT INTO threads (board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark, created_at_ms, board_channel, workspace)
+                 VALUES (?1, ?2, ?3, 0, 0, NULL, ?4, ?5, ?4, ?5, ?6, ?7)",
                 params![
                     i64::try_from(board_id).unwrap_or(1),
                     title_trimmed,
                     agent.handle,
                     i64::try_from(wm).unwrap_or(i64::MAX),
                     i64::try_from(now_ms).unwrap_or(i64::MAX),
+                    board_channel,
+                    self.workspace(),
                 ],
             )?;
             let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
@@ -128,16 +162,39 @@ impl BoardStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<BoardThread>, BoardError> {
+        self.list_threads(None, states, limit, offset)
+    }
+
+    /// `threads`: List the threads of one sub-board, in the order of [`threads`](Self::threads).
+    pub fn threads_in_channel(
+        &self,
+        board_channel: &str,
+        states: Option<&[ThreadState]>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<BoardThread>, BoardError> {
+        let board_channel = normalize_board_channel(board_channel)?;
+        self.list_threads(Some(&board_channel), states, limit, offset)
+    }
+
+    fn list_threads(
+        &self,
+        board_channel: Option<&str>,
+        states: Option<&[ThreadState]>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<BoardThread>, BoardError> {
         let guard = self
             .conn
             .lock()
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let now_ms = self.now_ms(&guard)?;
         let mut stmt = guard.prepare(
-            "SELECT id FROM threads WHERE board_id = 1 ORDER BY sticky DESC, last_post_watermark DESC, id DESC",
+            "SELECT id FROM threads WHERE board_id = 1 AND (?1 IS NULL OR board_channel = ?1)
+             ORDER BY sticky DESC, last_post_watermark DESC, id DESC",
         )?;
         let ids: Vec<u64> = stmt
-            .query_map([], |row| {
+            .query_map([board_channel], |row| {
                 Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -223,14 +280,37 @@ fn load_thread_by_id(
     load_thread_from_conn(tx, id, now_ms)
 }
 
-fn load_thread_from_conn(
+/// The threads that were opened in this workspace.
+pub(super) fn load_threads_of_workspace(
+    conn: &Connection,
+    workspace: Option<&str>,
+) -> Result<BTreeSet<u64>, BoardError> {
+    let ids = conn
+        .prepare_cached("SELECT id FROM threads WHERE workspace = ?1")?
+        .query_map([workspace], |row| read_u64(row, 0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// The title and sub-board of a thread.
+pub(super) fn load_thread_place(
+    conn: &Connection,
+    id: u64,
+) -> Result<(String, String), BoardError> {
+    let place = conn
+        .prepare_cached("SELECT title, board_channel FROM threads WHERE id = ?1")?
+        .query_row([to_db(id)], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(place)
+}
+
+pub(super) fn load_thread_from_conn(
     conn: &Connection,
     id: u64,
     now_ms: u64,
 ) -> Result<BoardThread, BoardError> {
     let row = conn
         .query_row(
-            "SELECT id, board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark
+            "SELECT id, board_id, title, opener_handle, sticky, saged, folded_into_id, last_post_watermark, last_post_ms, watermark, board_channel
              FROM threads WHERE id = ?1",
             params![i64::try_from(id).unwrap_or(0)],
             |row| {
@@ -246,6 +326,7 @@ fn load_thread_from_conn(
                     u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
                     u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
                     u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                    row.get::<_, String>(10)?,
                 ))
             },
         )
@@ -263,6 +344,7 @@ fn load_thread_from_conn(
         last_post_watermark,
         last_post_ms,
         watermark,
+        board_channel,
     ) = row;
 
     let post_count_i64: i64 = conn.query_row(
@@ -323,5 +405,6 @@ fn load_thread_from_conn(
         post_count: u64::try_from(post_count_i64).unwrap_or(0),
         last_post_watermark,
         watermark,
+        board_channel,
     })
 }

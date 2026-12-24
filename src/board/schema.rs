@@ -1,8 +1,16 @@
-//! SQL schema of the board database.
+//! SQL schema of the board database and its migrations.
 
-pub(super) const BOARD_SCHEMA_VERSION: i64 = 1;
+use std::path::Path;
 
-pub(super) const BOARD_DDL: &str = r"
+use rusqlite::{OptionalExtension, Transaction, params};
+
+use crate::board::error::BoardError;
+
+const BOARD_SCHEMA_VERSION: i64 = 2;
+
+/// Version 1. A new board also starts here and then takes the same steps as an old one, so that
+/// both have the same schema in the end.
+const BOARD_DDL: &str = r"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -374,3 +382,156 @@ CREATE TRIGGER IF NOT EXISTS queries_ai AFTER INSERT ON queries BEGIN
     INSERT INTO queries_fts(rowid, statement) VALUES (new.id, new.statement);
 END;
 ";
+
+/// Version 2: sub-boards, the workspace of threads, posts and votes, replies, votes with evidence
+/// and the memory of a post.
+///
+/// A reply is always newer than its parent, so the check on `parent_post_id` rules out every cycle.
+const FORUM_DDL: &str = r"
+CREATE INDEX IF NOT EXISTS idx_threads_channel ON threads(board_channel);
+CREATE INDEX IF NOT EXISTS idx_posts_parent ON posts(parent_post_id) WHERE parent_post_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id);
+CREATE INDEX IF NOT EXISTS idx_posts_workspace ON posts(workspace);
+
+CREATE TABLE IF NOT EXISTS board_votes (
+    post_id INTEGER NOT NULL REFERENCES posts(id),
+    voter_id INTEGER NOT NULL REFERENCES agents(id),
+    direction INTEGER NOT NULL CHECK (direction BETWEEN -1 AND 1),
+    agreement INTEGER CHECK (agreement IS NULL OR agreement BETWEEN -1 AND 1),
+    verified INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)),
+    evidence_ref TEXT,
+    watermark INTEGER NOT NULL,
+    workspace TEXT,
+    PRIMARY KEY (post_id, voter_id),
+    CHECK (verified = 0 OR (direction <> 0 AND evidence_ref IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS post_error_signatures (
+    post_id INTEGER NOT NULL REFERENCES posts(id),
+    normalized TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    PRIMARY KEY (post_id, normalized)
+);
+CREATE INDEX IF NOT EXISTS idx_post_error_signatures ON post_error_signatures(normalized, post_id);
+
+CREATE TABLE IF NOT EXISTS post_evidence_refs (
+    post_id INTEGER NOT NULL REFERENCES posts(id),
+    evidence_ref TEXT NOT NULL,
+    PRIMARY KEY (post_id, evidence_ref)
+);
+
+CREATE TABLE IF NOT EXISTS post_file_hashes (
+    post_id INTEGER NOT NULL REFERENCES posts(id),
+    path TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    PRIMARY KEY (post_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_post_file_hashes ON post_file_hashes(path);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS post_memory_fts USING fts5(
+    error_signatures,
+    evidence_refs,
+    file_paths,
+    content='',
+    tokenize='unicode61'
+);
+";
+
+/// Bring the database to the current version. Each step can run again on a database that already
+/// has it.
+pub(super) fn migrate(
+    tx: &Transaction<'_>,
+    workspace_root: Option<&Path>,
+) -> Result<(), BoardError> {
+    let found: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if found > BOARD_SCHEMA_VERSION {
+        return Err(BoardError::PreconditionFailed(format!(
+            "Board schema v{found} is newer than supported v{BOARD_SCHEMA_VERSION}"
+        )));
+    }
+    if found == BOARD_SCHEMA_VERSION {
+        return Ok(());
+    }
+    if found < 1 {
+        create_board(tx, workspace_root)?;
+    }
+    add_forum(tx)?;
+    tx.execute_batch(&format!("PRAGMA user_version = {BOARD_SCHEMA_VERSION};"))?;
+    Ok(())
+}
+
+fn create_board(tx: &Transaction<'_>, workspace_root: Option<&Path>) -> Result<(), BoardError> {
+    tx.execute_batch(BOARD_DDL)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO clock (id, watermark, ms) VALUES (1, 0, 0)",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO boards (id, key, parent_id, name, kind, created_at_watermark)
+         VALUES (1, '/', NULL, 'root', 'root', 0)",
+        [],
+    )?;
+    if let Some(root) = workspace_root {
+        tx.execute(
+            "INSERT OR IGNORE INTO mounts (path, board_id, created_at_watermark)
+             VALUES (?1, 1, 0)",
+            params![root.to_string_lossy().as_ref()],
+        )?;
+    }
+    Ok(())
+}
+
+fn add_forum(tx: &Transaction<'_>) -> Result<(), BoardError> {
+    if !has_column(tx, "threads", "board_channel")? {
+        tx.execute_batch(
+            "ALTER TABLE threads ADD COLUMN board_channel TEXT NOT NULL DEFAULT 'general'",
+        )?;
+    }
+    // Nobody knows where the threads, posts and votes of an old board come from, so theirs stays
+    // empty.
+    for table in ["threads", "posts"] {
+        if !has_column(tx, table, "workspace")? {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN workspace TEXT"))?;
+        }
+    }
+    if !has_column(tx, "posts", "parent_post_id")? {
+        tx.execute_batch(
+            "ALTER TABLE posts ADD COLUMN parent_post_id INTEGER REFERENCES posts(id)
+                 CHECK (parent_post_id IS NULL OR parent_post_id < id)",
+        )?;
+    }
+    tx.execute_batch(FORUM_DDL)?;
+    if has_table(tx, "votes")? {
+        // `votes` had a row for each agent and post. One without karma and agreement was a vote that
+        // its agent took back.
+        tx.execute_batch(
+            "INSERT INTO board_votes (post_id, voter_id, direction, agreement, watermark)
+             SELECT post_id, voter_id, karma, agreement, watermark FROM votes
+             WHERE karma <> 0 OR agreement IS NOT NULL;
+             DROP TABLE votes;",
+        )?;
+    }
+    Ok(())
+}
+
+fn has_column(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool, BoardError> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn has_table(tx: &Transaction<'_>, table: &str) -> Result<bool, BoardError> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            params![table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}

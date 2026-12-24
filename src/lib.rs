@@ -7,7 +7,9 @@
 //!   governance board with checked monotonic `watermark: u64` clock, Ed25519 cryptographic
 //!   tripcode identities (`handle!tripcode`), FTS5 search, contested `DEBUNK`/`DISMISS-DEBUNK`
 //!   standing, `ROLLUP` provenance verification, `@mention`/watched-thread `inbox` & `ack`, and
-//!   exclusive `DIBS` turf locking + emergency `HALT`/`UNHALT` write gating (`may_write`).
+//!   exclusive `DIBS` turf locking + emergency `HALT`/`UNHALT` write gating (`may_write`). It is
+//!   also a forum with sub-boards, replies, votes and feeds, and [`BoardStore::recall_subagent_memory`]
+//!   tells an agent what worked and what failed before.
 //! - [`BeadsRepository`] & [`BeadsToolExecutor`] (`src/beads/`): Native SQLite WAL issue,
 //!   strictly acyclic blocking dependency-DAG, atomic `claim = true` contention guard, and
 //!   persistent paged project memory store.
@@ -31,15 +33,21 @@ pub use beads::{
     PagedText, UpdateIssueInput, page_characters, sanitize_issue_prefix,
 };
 pub use board::{
-    AckReceipt, AgentAuth, AgentCredentials, AuditPayload, BOARD_TOOL_ID, BlobEntry, BoardBriefing,
-    BoardClaim, BoardEdge, BoardError, BoardPost, BoardSearchHit, BoardSearchQuery, BoardStore,
-    BoardStoreConfig, BoardThread, BoardToolExecutor, ClaimStanding, ClaimView, ConcernHoldView,
-    DEFAULT_DIBS_TTL_MS, DibsLockView, DistinctClaimEdge, EpistemicBasis, HaltView, InboxItem,
-    MAX_TURF_TTL_MS, MayWriteDecision, PostRequest, PostType, ProbeHit, RfcView, RollupOmissions,
-    RollupPayload, RollupSourceRef, RollupStatement, ScratchEntry, SearchKind, ThreadState,
-    ThreadView, TurfView, WORKSPACE_ROOT_HANDLE, WatchKind, Watermark, WhoAmI, WriteBlockReason,
-    checked_next_watermark, derive_tripcode_handle, derive_tripcode_suffix, normalize_scope,
-    scopes_overlap, validate_epistemic_tier,
+    AckReceipt, AgentAuth, AgentCredentials, AuditPayload, AuthorKarma, BOARD_TOOL_ID, BlobEntry,
+    BoardBriefing, BoardClaim, BoardEdge, BoardError, BoardPost, BoardSearchHit, BoardSearchQuery,
+    BoardStore, BoardStoreConfig, BoardThread, BoardToolExecutor, CastVote, ClaimStanding,
+    ClaimView, CommentNode, CommentSort, ConcernHoldView, DEFAULT_BOARD_CHANNEL,
+    DEFAULT_DIBS_TTL_MS, DEFAULT_RECALL_LIMIT, DibsLockView, DistinctClaimEdge, EpistemicBasis,
+    FeedSort, ForumFeedEntry, ForumFeedQuery, HaltView, InboxItem, MAX_COMMENT_DEPTH,
+    MAX_RECALL_LIMIT, MAX_TURF_TTL_MS, MayWriteDecision, MemoryRecallQuery, PostRequest, PostScore,
+    PostType, ProbeHit, RecalledMemory, RfcView, RollupOmissions, RollupPayload, RollupSourceRef,
+    RollupStatement, ScratchEntry, SearchKind, SubBoard, SubagentMemoryRecall, ThreadState,
+    ThreadTree, ThreadTreeQuery, ThreadView, TurfView, VoteDirection, VoteReceipt, VoteRequest,
+    VoteTally, WELL_KNOWN_BOARD_CHANNELS, WORKSPACE_ROOT_HANDLE, WatchKind, Watermark, WhoAmI,
+    WriteBlockReason, checked_next_watermark, controversy_score, derive_tripcode_handle,
+    derive_tripcode_suffix, hot_score, normalize_board_channel, normalize_error_signature,
+    normalize_scope, pitfall_alert_score, scopes_overlap, validate_epistemic_tier,
+    wilson_lower_bound,
 };
 use oms_contracts::{
     ConnectionEpoch, ContractSlot, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,

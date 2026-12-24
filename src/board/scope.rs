@@ -319,6 +319,43 @@ pub(super) fn is_in_wanted_scope(
         })
 }
 
+/// How closely two overlapping scopes belong together. A later one is closer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ScopeFit {
+    /// One of them is a whole board.
+    Board,
+    /// One of them is a part of the other: a file of a directory, or a symbol of a file.
+    Part,
+    Same,
+}
+
+/// The closest fit between the `wanted` scopes and those of an item, or `None` when none overlap.
+pub(super) fn closest_scope_fit(
+    wanted: &[String],
+    item_scopes: &[String],
+    item_board_id: u64,
+) -> Option<ScopeFit> {
+    let fit = |wanted: &String, actual: &String| {
+        if !scopes_overlap_on_boards(wanted, 1, actual, item_board_id) && wanted != actual {
+            None
+        } else if wanted.starts_with("board:") || actual.starts_with("board:") {
+            Some(ScopeFit::Board)
+        } else if wanted == actual {
+            Some(ScopeFit::Same)
+        } else {
+            Some(ScopeFit::Part)
+        }
+    };
+    wanted
+        .iter()
+        .flat_map(|wanted| {
+            item_scopes
+                .iter()
+                .filter_map(move |actual| fit(wanted, actual))
+        })
+        .max()
+}
+
 /// Check whether two normalized turf scopes overlap for single-writer `DIBS` / `CONCERN` / `HALT`,
 /// backed directly by Verus-verified `oms_board_kernel::turf::scopes_overlap`.
 pub fn scopes_overlap(held: &str, target: &str) -> bool {
