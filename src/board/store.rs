@@ -11,6 +11,7 @@ use std::{
 use oms_board_kernel::clock::{
     Watermark as KernelWatermark, WatermarkClock as KernelWatermarkClock,
 };
+use oms_contracts::{BranchId, SessionId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -270,8 +271,8 @@ impl BoardStore {
     pub(super) fn session_fallback_auth(
         &self,
         name: &str,
-        session_id: u64,
-        branch_id: u64,
+        session_id: SessionId,
+        branch_id: BranchId,
         clade: Option<&str>,
     ) -> Result<AgentAuth, BoardError> {
         let creds = AgentCredentials::from_session_fallback(

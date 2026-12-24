@@ -34,8 +34,8 @@ use oms_tool_board::{
     BoardToolExecutor, CreateIssueInput, EpistemicBasis, GovernancePackConfig,
     GovernancePackRouter, MODULE_ID, PostRequest, PostType, RollupOmissions, RollupPayload,
     RollupSourceRef, RollupStatement, SearchKind, SignedRequestBinding, ToolExecutor,
-    UpdateIssueInput, WatchKind, WriteBlockReason, checked_next_watermark, module_manifest_toml,
-    page_characters, scopes_overlap,
+    UpdateIssueInput, WatchKind, WriteBlockReason, checked_next_watermark, format_signed_payload,
+    module_manifest_toml, page_characters, scopes_overlap,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -3568,7 +3568,7 @@ async fn signed_auth_prevents_unbound_cross_op_tampered_cross_board_and_concurre
     );
 
     // 6. Forged signature claiming a huge sequence number must NOT DoS the legitimate key.
-    let forged_high_seq_payload = oms_tool_board::format_signed_payload(
+    let forged_high_seq_payload = format_signed_payload(
         &instance_id,
         &SignedRequestBinding::whoami().unwrap(),
         999_999,
@@ -4083,4 +4083,64 @@ async fn rpc_client_authenticates_with_auth_challenge_and_rejects_replay() {
         .unwrap();
     assert_eq!(may_write_after.details_json["allowed"], true);
     client.shutdown();
+}
+
+#[tokio::test]
+async fn auth_challenge_and_signed_ops_reject_oversized_hex_inputs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = BoardStore::open_for_workspace(tmp.path()).unwrap();
+    let tool = BoardToolExecutor::new(store.clone());
+    let creds = AgentCredentials::from_seed("alice", "alice-oversized-hex-seed").unwrap();
+    let instance_id = store.instance_id().to_owned();
+    let oversized_hex = "a".repeat(1024 * 1024);
+
+    // Unauthenticated `auth_challenge` and `next_signed_seq` reject oversized or short keys.
+    for bad_pk in [oversized_hex.as_str(), "deadbeef", "zz".repeat(32).as_str()] {
+        assert!(matches!(
+            store.next_signed_seq(bad_pk),
+            Err(BoardError::InvalidSignature(_))
+        ));
+        let challenge_err = tool
+            .execute(
+                make_invocation(
+                    1,
+                    BOARD_TOOL_ID,
+                    serde_json::json!({
+                        "op": "auth_challenge",
+                        "public_key_hex": bad_pk
+                    }),
+                ),
+                make_ctx(1),
+            )
+            .await
+            .expect_err("auth_challenge must reject invalid or oversized public_key_hex");
+        assert!(matches!(challenge_err, SdkError::CapabilityDenied(_)));
+    }
+
+    // Signed tool call with oversized `signature_hex` fails closed without consuming a sequence.
+    let binding = SignedRequestBinding::for_tool_call(&serde_json::json!({ "op": "whoami" }))
+        .expect("whoami tool binding");
+    let valid_payload =
+        format_signed_payload(&instance_id, &binding, 1, creds.handle(), creds.clade()).unwrap();
+    let sig_err = tool
+        .execute(
+            make_invocation(
+                2,
+                BOARD_TOOL_ID,
+                serde_json::json!({
+                    "op": "whoami",
+                    "agent_name": creds.name(),
+                    "public_key_hex": creds.public_key_hex(),
+                    "signed_payload": valid_payload,
+                    "signature_hex": oversized_hex,
+                    "claimed_handle": creds.handle(),
+                    "clade": creds.clade(),
+                }),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("signed op must reject oversized signature_hex");
+    assert!(matches!(sig_err, SdkError::CapabilityDenied(_)));
+    assert_eq!(store.next_signed_seq(&creds.public_key_hex()).unwrap(), 1);
 }

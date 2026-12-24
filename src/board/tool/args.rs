@@ -300,8 +300,8 @@ pub(super) fn resolve_auth(
     let fallback_name = args.agent_name.as_deref().unwrap_or("session");
     store.session_fallback_auth(
         fallback_name,
-        invocation.session_id.as_u64(),
-        invocation.branch_id.as_u64(),
+        invocation.session_id,
+        invocation.branch_id,
         args.clade.as_deref(),
     )
 }

@@ -514,11 +514,15 @@ pub(super) fn read_meta_bytes_32(
     let hex_str = raw.ok_or_else(|| {
         BoardError::PreconditionFailed(format!("board metadata missing required key `{key}`"))
     })?;
-    let decoded = hex::decode(hex_str.trim()).map_err(|error| {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err(BoardError::PreconditionFailed(format!(
+            "board metadata `{key}` must be exactly 64 hex characters (32 bytes)"
+        )));
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(trimmed, &mut bytes).map_err(|error| {
         BoardError::PreconditionFailed(format!("corrupt board metadata `{key}`: {error}"))
-    })?;
-    let bytes: [u8; 32] = decoded.try_into().map_err(|_| {
-        BoardError::PreconditionFailed(format!("board metadata `{key}` must decode to 32 bytes"))
     })?;
     Ok((hex::encode(bytes), bytes))
 }

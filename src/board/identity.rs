@@ -1,28 +1,18 @@
 //! Agent identities: Ed25519 credentials, tripcode handles and request-bound signature checks.
 
+mod binding;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde_json::{Map, Value, json};
+use oms_contracts::{BranchId, SessionId};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::board::{
-    blob::sha256_hex,
-    claim::DistinctClaimEdge,
-    error::BoardError,
-    forum::{DEFAULT_BOARD_CHANNEL, normalize_board_channel},
-    inbox::WatchKind,
-    post::PostRequest,
-    search::BoardSearchQuery,
-    voting::{VoteDirection, VoteRequest},
+pub use self::binding::{
+    MAX_SIGNED_PAYLOAD_BYTES, SIGNED_AUTH_DOMAIN, SignedRequestBinding, SignedSurface,
+    format_signed_payload,
 };
-
-/// Domain tag prefixed to every request-bound [`AgentAuth::Signed`] payload.
-pub const SIGNED_AUTH_DOMAIN: &str = "oms-board-signed-v1";
-
-/// Maximum accepted UTF-8 byte length of an [`AgentAuth::Signed`] payload.
-pub const MAX_SIGNED_PAYLOAD_BYTES: usize = 1024;
-
-/// Maximum nesting depth permitted when canonicalizing JSON arguments for signed request binding.
-const MAX_CANONICAL_JSON_DEPTH: usize = 64;
+use self::binding::{TOOL_AUTH_FIELDS, parse_signed_payload_seq};
+use crate::board::error::BoardError;
 
 /// Maximum UTF-8 byte length of an agent clade tag.
 const MAX_CLADE_BYTES: usize = 64;
@@ -30,346 +20,36 @@ const MAX_CLADE_BYTES: usize = 64;
 /// Domain tag separating session-fallback Ed25519 derivation from caller-supplied `tripcode_seed`.
 const SESSION_FALLBACK_DOMAIN: &[u8] = b"oms-board-session-fallback-v1:";
 
-/// Tool argument keys carrying identity/authentication transport metadata rather than operation
-/// parameters. Excluded from the canonical tool arguments hash because identity fields (`handle`,
-/// `clade`) are explicitly bound in the signed payload envelope.
-const TOOL_AUTH_FIELDS: &[&str] = &[
-    "agent_name",
-    "agentName",
-    "tripcode_seed",
-    "tripcodeSeed",
-    "secret_key_hex",
-    "secretKeyHex",
-    "public_key_hex",
-    "publicKeyHex",
-    "signature_hex",
-    "signatureHex",
-    "signed_payload",
-    "signedPayload",
-    "claimed_handle",
-    "claimedHandle",
-    "clade",
-];
-
-/// Target execution surface bound into a [`SignedRequestBinding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignedSurface {
-    /// Direct Rust [`BoardStore`](super::BoardStore) method call.
-    Store,
-    /// JSON [`BoardToolExecutor`](super::BoardToolExecutor) tool invocation.
-    Tool,
-}
-
-impl SignedSurface {
-    /// Canonical lowercase wire label for this surface.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Store => "store",
-            Self::Tool => "tool",
-        }
-    }
-}
-
-/// Canonical operation name and arguments digest bound into an [`AgentAuth::Signed`] proof.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedRequestBinding {
-    surface: SignedSurface,
-    op: String,
-    args_sha256: String,
-}
-
-impl SignedRequestBinding {
-    /// Build a binding for a [`BoardToolExecutor`](super::BoardToolExecutor) JSON invocation.
-    pub fn for_tool_call(arguments_json: &Value) -> Result<Self, BoardError> {
-        let map = arguments_json.as_object().ok_or_else(|| {
-            BoardError::InvalidArgument(
-                "signed tool request arguments must be a JSON object".into(),
-            )
-        })?;
-        let raw_op = map.get("op").and_then(Value::as_str).ok_or_else(|| {
-            BoardError::InvalidArgument("signed tool request requires string `op`".into())
-        })?;
-        let op = validate_op_name(raw_op)?;
-        let mut filtered = Map::new();
-        for (key, value) in map {
-            if TOOL_AUTH_FIELDS.contains(&key.as_str()) {
-                continue;
-            }
-            if key == "op" {
-                filtered.insert(key.clone(), Value::String(op.clone()));
-            } else {
-                filtered.insert(key.clone(), value.clone());
-            }
-        }
-        let args_sha256 = canonical_json_sha256(&Value::Object(filtered))?;
-        Ok(Self {
-            surface: SignedSurface::Tool,
-            op,
-            args_sha256,
-        })
-    }
-
-    /// Build a binding for a direct [`BoardStore`](super::BoardStore) operation.
-    pub fn for_store_op(op: &str, canonical_args: &Value) -> Result<Self, BoardError> {
-        let valid_op = validate_op_name(op)?;
-        let args_sha256 = canonical_json_sha256(canonical_args)?;
-        Ok(Self {
-            surface: SignedSurface::Store,
-            op: valid_op,
-            args_sha256,
-        })
-    }
-
-    /// Binding for [`BoardStore::whoami`](super::BoardStore::whoami).
-    pub fn whoami() -> Result<Self, BoardError> {
-        Self::for_store_op("whoami", &json!({}))
-    }
-
-    /// Binding for [`BoardStore::create_board`](super::BoardStore::create_board).
-    pub fn create_board(key: &str, name: &str) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "create_board",
-            &json!({ "key": key.trim(), "name": name.trim() }),
-        )
-    }
-
-    /// Binding for [`BoardStore::brief`](super::BoardStore::brief).
-    pub fn brief(scopes: &[String]) -> Result<Self, BoardError> {
-        Self::for_store_op("brief", &json!({ "scopes": scopes }))
-    }
-
-    /// Binding for [`BoardStore::search_as`](super::BoardStore::search_as).
-    pub fn search(query: &BoardSearchQuery) -> Result<Self, BoardError> {
-        Self::for_store_op("search", &serde_json::to_value(query)?)
-    }
-
-    /// Binding for [`BoardStore::inbox`](super::BoardStore::inbox).
-    pub fn inbox(
-        up_to_watermark: Option<u64>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "inbox",
-            &json!({
-                "up_to_watermark": up_to_watermark,
-                "limit": limit,
-                "offset": offset,
-            }),
-        )
-    }
-
-    /// Binding for [`BoardStore::ack`](super::BoardStore::ack).
-    pub fn ack(ids: &[u64], up_to_watermark: Option<u64>) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "ack",
-            &json!({
-                "ids": ids,
-                "up_to_watermark": up_to_watermark,
-            }),
-        )
-    }
-
-    /// Binding for [`BoardStore::watch`](super::BoardStore::watch).
-    pub fn watch(kind: WatchKind, target_id: u64) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "watch",
-            &json!({
-                "kind": kind.as_str(),
-                "target_id": target_id,
-            }),
-        )
-    }
-
-    /// Binding for [`BoardStore::unwatch`](super::BoardStore::unwatch).
-    pub fn unwatch(kind: WatchKind, target_id: u64) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "unwatch",
-            &json!({
-                "kind": kind.as_str(),
-                "target_id": target_id,
-            }),
-        )
-    }
-
-    /// Binding for [`BoardStore::new_thread`](super::BoardStore::new_thread).
-    pub fn new_thread(title: &str) -> Result<Self, BoardError> {
-        Self::for_thread(1, DEFAULT_BOARD_CHANNEL, title)
-    }
-
-    /// Binding for [`BoardStore::new_thread_in_channel`](super::BoardStore::new_thread_in_channel).
-    pub fn new_thread_in_channel(board_channel: &str, title: &str) -> Result<Self, BoardError> {
-        let normalized_channel = normalize_board_channel(board_channel)?;
-        Self::for_thread(1, &normalized_channel, title)
-    }
-
-    /// Binding for [`BoardStore::new_thread_on_board`](super::BoardStore::new_thread_on_board).
-    pub fn new_thread_on_board(board_id: u64, title: &str) -> Result<Self, BoardError> {
-        Self::for_thread(board_id, DEFAULT_BOARD_CHANNEL, title)
-    }
-
-    pub(super) fn for_thread(
-        board_id: u64,
-        board_channel: &str,
-        title: &str,
-    ) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "new_thread",
-            &json!({
-                "board_id": board_id,
-                "board_channel": board_channel,
-                "title": title.trim(),
-            }),
-        )
-    }
-
-    /// Binding for [`BoardStore::post`](super::BoardStore::post).
-    pub fn post(req: &PostRequest) -> Result<Self, BoardError> {
-        Self::for_store_op("post", &serde_json::to_value(req)?)
-    }
-
-    /// Binding for [`BoardStore::create_claim`](super::BoardStore::create_claim).
-    pub fn create_claim(
-        statement: &str,
-        tier: i8,
-        scopes: &[String],
-        distinct: &[DistinctClaimEdge],
-    ) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "create_claim",
-            &json!({
-                "statement": statement.trim(),
-                "tier": tier,
-                "scopes": scopes,
-                "distinct": distinct,
-            }),
-        )
-    }
-
-    /// Binding for [`BoardStore::may_write`](super::BoardStore::may_write).
-    pub fn may_write(scope: &str) -> Result<Self, BoardError> {
-        Self::may_write_on_board(1, scope)
-    }
-
-    /// Binding for [`BoardStore::may_write_on_board`](super::BoardStore::may_write_on_board).
-    pub fn may_write_on_board(board_id: u64, scope: &str) -> Result<Self, BoardError> {
-        Self::for_store_op(
-            "may_write",
-            &json!({
-                "board_id": board_id,
-                "scope": scope.trim(),
-            }),
-        )
-    }
-
-    /// Binding for [`BoardStore::cast_vote`](super::BoardStore::cast_vote).
-    pub fn cast_vote(request: &VoteRequest) -> Result<Self, BoardError> {
-        Self::for_store_op("vote", &serde_json::to_value(request)?)
-    }
-
-    /// Binding for [`BoardStore::vote`](super::BoardStore::vote).
-    pub fn vote(post_id: u64, karma: i8, agreement: Option<i8>) -> Result<Self, BoardError> {
-        let direction = VoteDirection::from_value(karma.into()).ok_or_else(|| {
-            BoardError::InvalidArgument(format!("vote karma must be -1, 0, or 1, got {karma}"))
-        })?;
-        Self::cast_vote(&VoteRequest {
-            agreement,
-            ..VoteRequest::new(post_id, direction)
-        })
-    }
-
-    /// Binding for [`BoardStore::scratch`](super::BoardStore::scratch).
-    pub fn scratch(body: &str) -> Result<Self, BoardError> {
-        Self::for_store_op("scratch", &json!({ "body": body }))
-    }
-
-    /// Binding for [`BoardStore::put_blob`](super::BoardStore::put_blob).
-    pub fn put_blob(bytes: &[u8], mime: &str) -> Result<Self, BoardError> {
-        let mime_clean = if mime.trim().is_empty() {
-            "application/octet-stream"
-        } else {
-            mime.trim()
-        };
-        Self::for_store_op(
-            "blob",
-            &json!({
-                "sha256": sha256_hex(bytes),
-                "mime": mime_clean,
-            }),
-        )
-    }
-
-    /// Target execution surface (`store` or `tool`).
-    pub fn surface(&self) -> SignedSurface {
-        self.surface
-    }
-
-    /// Bound operation name.
-    pub fn op(&self) -> &str {
-        &self.op
-    }
-
-    /// Lowercase SHA-256 hex digest of the canonical request arguments.
-    pub fn args_sha256(&self) -> &str {
-        &self.args_sha256
-    }
-}
-
-/// Format the canonical UTF-8 payload signed by [`AgentAuth::Signed`].
-pub fn format_signed_payload(
-    board_instance_id: &str,
-    binding: &SignedRequestBinding,
-    seq: u64,
-    handle: &str,
-    clade: &str,
-) -> Result<String, BoardError> {
-    let instance_id = validate_hex_32(board_instance_id, "board_instance_id")?;
-    if seq == 0 || i64::try_from(seq).is_err() {
-        return Err(BoardError::InvalidSignature(
-            "signed sequence number must be in 1..=i64::MAX".into(),
-        ));
-    }
-    let valid_clade = normalize_clade(Some(clade))?;
-    let payload = format!(
-        "{SIGNED_AUTH_DOMAIN}\ninstance={instance_id}\nsurface={}\nop={}\nargs={}\nseq={seq}\nhandle={handle}\nclade={valid_clade}",
-        binding.surface.as_str(),
-        binding.op,
-        binding.args_sha256
-    );
-    if payload.len() > MAX_SIGNED_PAYLOAD_BYTES {
-        return Err(BoardError::InvalidSignature(format!(
-            "signed authentication payload exceeds {MAX_SIGNED_PAYLOAD_BYTES} byte limit"
+/// Decode an exact `LEN`-byte hex string (trimmed of surrounding whitespace) into a stack array
+/// without allocating heap memory on oversized or malformed inputs.
+fn decode_hex_array<const LEN: usize>(
+    raw: &str,
+    label: &str,
+    make_err: fn(String) -> BoardError,
+) -> Result<[u8; LEN], BoardError> {
+    let trimmed = raw.trim();
+    let expected_hex_len = LEN
+        .checked_mul(2)
+        .ok_or_else(|| make_err(format!("{label} expected hex length overflow")))?;
+    if trimmed.len() != expected_hex_len {
+        return Err(make_err(format!(
+            "{label} must be exactly {expected_hex_len} hex characters ({LEN} bytes)"
         )));
     }
-    Ok(payload)
+    let mut bytes = [0u8; LEN];
+    hex::decode_to_slice(trimmed, &mut bytes)
+        .map_err(|error| make_err(format!("invalid {label}: {error}")))?;
+    Ok(bytes)
 }
 
-fn validate_op_name(raw: &str) -> Result<String, BoardError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return Err(BoardError::InvalidArgument(
-            "board operation name must be 1..=64 characters".into(),
-        ));
-    }
-    if !trimmed
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-    {
-        return Err(BoardError::InvalidArgument(format!(
-            "board operation name `{trimmed}` contains invalid characters"
-        )));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn validate_hex_32(raw: &str, label: &str) -> Result<String, BoardError> {
-    let trimmed = raw.trim();
-    let decoded = hex::decode(trimmed)
-        .map_err(|error| BoardError::InvalidSignature(format!("invalid {label}: {error}")))?;
-    let bytes: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| BoardError::InvalidSignature(format!("{label} must decode to 32 bytes")))?;
-    Ok(hex::encode(bytes))
+fn parse_verifying_key(public_key_hex: &str) -> Result<VerifyingKey, BoardError> {
+    let pk_arr: [u8; 32] = decode_hex_array(
+        public_key_hex,
+        "public_key_hex",
+        BoardError::InvalidSignature,
+    )?;
+    VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|error| BoardError::InvalidSignature(error.to_string()))
 }
 
 fn normalize_clade(raw: Option<&str>) -> Result<String, BoardError> {
@@ -389,126 +69,8 @@ fn normalize_clade(raw: Option<&str>) -> Result<String, BoardError> {
     Ok(trimmed.to_owned())
 }
 
-fn write_canonical_json(
-    value: &Value,
-    hasher: &mut Sha256,
-    depth: usize,
-) -> Result<(), BoardError> {
-    if depth > MAX_CANONICAL_JSON_DEPTH {
-        return Err(BoardError::InvalidArgument(format!(
-            "signed request arguments exceed maximum nesting depth of {MAX_CANONICAL_JSON_DEPTH}"
-        )));
-    }
-    let next_depth = depth.checked_add(1).ok_or_else(|| {
-        BoardError::InvalidArgument("signed request nesting depth overflow".into())
-    })?;
-    match value {
-        Value::Null => hasher.update(b"null"),
-        Value::Bool(flag) => {
-            hasher.update(if *flag {
-                b"true".as_slice()
-            } else {
-                b"false".as_slice()
-            });
-        }
-        Value::Number(num) => {
-            let encoded = serde_json::to_string(num)?;
-            hasher.update(encoded.as_bytes());
-        }
-        Value::String(text) => {
-            let encoded = serde_json::to_string(text)?;
-            hasher.update(encoded.as_bytes());
-        }
-        Value::Array(items) => {
-            hasher.update(b"[");
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    hasher.update(b",");
-                }
-                write_canonical_json(item, hasher, next_depth)?;
-            }
-            hasher.update(b"]");
-        }
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|left, right| left.0.cmp(right.0));
-            hasher.update(b"{");
-            for (idx, (key, val)) in entries.into_iter().enumerate() {
-                if idx > 0 {
-                    hasher.update(b",");
-                }
-                let encoded_key = serde_json::to_string(key)?;
-                hasher.update(encoded_key.as_bytes());
-                hasher.update(b":");
-                write_canonical_json(val, hasher, next_depth)?;
-            }
-            hasher.update(b"}");
-        }
-    }
-    Ok(())
-}
-
-fn canonical_json_sha256(value: &Value) -> Result<String, BoardError> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"oms-board-args-v1:");
-    write_canonical_json(value, &mut hasher, 0)?;
-    Ok(hex::encode(hasher.finalize()))
-}
-
-fn parse_signed_payload_seq(payload: &str) -> Result<u64, BoardError> {
-    if payload.is_empty() {
-        return Err(BoardError::InvalidSignature(
-            "signed authentication payload must not be empty".into(),
-        ));
-    }
-    if payload.len() > MAX_SIGNED_PAYLOAD_BYTES {
-        return Err(BoardError::InvalidSignature(format!(
-            "signed authentication payload exceeds {MAX_SIGNED_PAYLOAD_BYTES} byte limit"
-        )));
-    }
-    let mut parts = payload.split('\n');
-    let domain = parts.next();
-    let _instance = parts.next();
-    let _surface = parts.next();
-    let _op = parts.next();
-    let _args = parts.next();
-    let seq_line = parts.next();
-    let _handle = parts.next();
-    let _clade = parts.next();
-    if domain != Some(SIGNED_AUTH_DOMAIN) || parts.next().is_some() {
-        return Err(BoardError::InvalidSignature(
-            "signed authentication payload must use canonical request-bound format".into(),
-        ));
-    }
-    let raw_seq = seq_line
-        .and_then(|line| line.strip_prefix("seq="))
-        .ok_or_else(|| {
-            BoardError::InvalidSignature(
-                "signed authentication payload missing monotonic `seq` field".into(),
-            )
-        })?;
-    let seq: u64 = raw_seq.parse().map_err(|_| {
-        BoardError::InvalidSignature(
-            "signed authentication `seq` must be a positive integer".into(),
-        )
-    })?;
-    if seq == 0 || i64::try_from(seq).is_err() || seq.to_string() != raw_seq {
-        return Err(BoardError::InvalidSignature(
-            "signed authentication `seq` must be canonical and in 1..=i64::MAX".into(),
-        ));
-    }
-    Ok(seq)
-}
-
 pub(super) fn normalize_public_key_hex(public_key_hex: &str) -> Result<String, BoardError> {
-    let pk_bytes = hex::decode(public_key_hex.trim()).map_err(|error| {
-        BoardError::InvalidSignature(format!("invalid public_key_hex: {error}"))
-    })?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| BoardError::InvalidSignature("Ed25519 public key must be 32 bytes".into()))?;
-    let verifying_key = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
+    let verifying_key = parse_verifying_key(public_key_hex)?;
     Ok(hex::encode(verifying_key.as_bytes()))
 }
 
@@ -756,15 +318,15 @@ impl AgentCredentials {
     pub(super) fn from_session_fallback(
         name: &str,
         fallback_secret: &[u8; 32],
-        session_id: u64,
-        branch_id: u64,
+        session_id: SessionId,
+        branch_id: BranchId,
         clade: Option<&str>,
     ) -> Result<Self, BoardError> {
         let mut hasher = Sha256::new();
         hasher.update(SESSION_FALLBACK_DOMAIN);
         hasher.update(fallback_secret);
-        hasher.update(session_id.to_le_bytes());
-        hasher.update(branch_id.to_le_bytes());
+        hasher.update(session_id.as_u64().to_le_bytes());
+        hasher.update(branch_id.as_u64().to_le_bytes());
         let secret: [u8; 32] = hasher.finalize().into();
         let mut creds = Self::from_secret_bytes(name, &secret)?;
         creds.clade = normalize_clade(clade)?;
@@ -899,10 +461,9 @@ pub(super) fn verify_credentials(creds: &AgentCredentials) -> Result<VerifiedIde
     let valid_clade = normalize_clade(Some(creds.clade()))?;
     let challenge = format!("oms-board-auth-v1:{}", creds.handle());
     let sig_hex = creds.sign_payload(&challenge);
-    let sig_bytes = hex::decode(&sig_hex)
-        .map_err(|error| BoardError::InvalidSignature(format!("hex decode failed: {error}")))?;
-    let sig = Signature::from_slice(&sig_bytes)
-        .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
+    let sig_arr: [u8; 64] =
+        decode_hex_array(&sig_hex, "signature_hex", BoardError::InvalidSignature)?;
+    let sig = Signature::from_bytes(&sig_arr);
     creds
         .verifying_key()
         .verify_strict(challenge.as_bytes(), &sig)
@@ -958,14 +519,11 @@ pub(super) fn verify_agent_auth(
             claimed_handle,
             clade,
         } => {
-            let raw = hex::decode(secret_key_hex.trim()).map_err(|error| {
-                BoardError::AuthenticationFailed(format!("invalid secret_key_hex: {error}"))
-            })?;
-            let secret: [u8; 32] = raw.try_into().map_err(|_| {
-                BoardError::AuthenticationFailed(
-                    "Ed25519 secret_key_hex must decode to exactly 32 bytes".into(),
-                )
-            })?;
+            let secret: [u8; 32] = decode_hex_array(
+                secret_key_hex,
+                "secret_key_hex",
+                BoardError::AuthenticationFailed,
+            )?;
             let mut creds = AgentCredentials::from_secret_bytes(name, &secret)?;
             creds.clade = normalize_clade(clade.as_deref())?;
             if let Some(claimed) = claimed_handle {
@@ -999,20 +557,10 @@ pub(super) fn verify_agent_auth(
                     "signed authentication payload exceeds {MAX_SIGNED_PAYLOAD_BYTES} byte limit"
                 )));
             }
-            let pk_bytes = hex::decode(public_key_hex.trim()).map_err(|error| {
-                BoardError::InvalidSignature(format!("invalid public_key_hex: {error}"))
-            })?;
-            let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
-                BoardError::InvalidSignature("Ed25519 public key must be 32 bytes".into())
-            })?;
-            let verifying_key = VerifyingKey::from_bytes(&pk_arr)
-                .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
-
-            let sig_bytes = hex::decode(signature_hex.trim()).map_err(|error| {
-                BoardError::InvalidSignature(format!("invalid signature_hex: {error}"))
-            })?;
-            let sig = Signature::from_slice(&sig_bytes)
-                .map_err(|error| BoardError::InvalidSignature(error.to_string()))?;
+            let verifying_key = parse_verifying_key(public_key_hex)?;
+            let sig_arr: [u8; 64] =
+                decode_hex_array(signature_hex, "signature_hex", BoardError::InvalidSignature)?;
+            let sig = Signature::from_bytes(&sig_arr);
 
             verifying_key
                 .verify_strict(payload.as_bytes(), &sig)
@@ -1066,41 +614,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_tool_binding_is_order_independent_and_surface_separated() {
-        let first = json!({
-            "op": "post",
-            "thread": 1,
-            "type": "INFO",
-            "body": "hello",
-            "nested": { "beta": 2, "alpha": 1 },
-            "agent_name": "alice",
-            "public_key_hex": "aa"
-        });
-        let second = json!({
-            "nested": { "alpha": 1, "beta": 2 },
-            "body": "hello",
-            "type": "INFO",
-            "thread": 1,
-            "op": " post ",
-            "signature_hex": "bb"
-        });
-        let first_binding = SignedRequestBinding::for_tool_call(&first).unwrap();
-        let second_binding = SignedRequestBinding::for_tool_call(&second).unwrap();
-        assert_eq!(first_binding, second_binding);
-        assert_eq!(first_binding.surface(), SignedSurface::Tool);
-
-        let store_binding = SignedRequestBinding::for_store_op("whoami", &json!({})).unwrap();
-        let tool_binding = SignedRequestBinding::for_tool_call(&json!({ "op": "whoami" })).unwrap();
-        assert_ne!(store_binding.surface(), tool_binding.surface());
-    }
-
-    #[test]
     fn malformed_or_oversized_signed_payloads_are_rejected() {
         let instance_id = "11".repeat(32);
         let binding = SignedRequestBinding::whoami().unwrap();
         let creds = AgentCredentials::from_seed("alice", "alice-unit-seed").unwrap();
 
-        // Non-canonical seq values and trailing newlines fail closed.
+        // Non-canonical seq values fail closed.
         for bad_seq in ["0", "01", "+1", "9223372036854775808", "abc"] {
             let bad_payload = format!(
                 "{SIGNED_AUTH_DOMAIN}\ninstance={instance_id}\nsurface=store\nop=whoami\nargs={}\nseq={bad_seq}\nhandle={}\nclade=default",
@@ -1129,15 +648,128 @@ mod tests {
             verify_agent_auth(&oversized, &instance_id, &binding),
             Err(BoardError::InvalidSignature(_))
         ));
+    }
 
-        // Excessive JSON nesting depth fails closed.
-        let mut deep = json!(1);
-        for _ in 0..=MAX_CANONICAL_JSON_DEPTH {
-            deep = json!([deep]);
+    #[test]
+    fn session_fallback_distinguishes_swapped_session_and_branch_ids() {
+        let secret = [0x42u8; 32];
+        let first = AgentCredentials::from_session_fallback(
+            "worker",
+            &secret,
+            SessionId::new(1),
+            BranchId::new(2),
+            None,
+        )
+        .unwrap();
+        let swapped = AgentCredentials::from_session_fallback(
+            "worker",
+            &secret,
+            SessionId::new(2),
+            BranchId::new(1),
+            None,
+        )
+        .unwrap();
+        let same = AgentCredentials::from_session_fallback(
+            "worker",
+            &secret,
+            SessionId::new(1),
+            BranchId::new(2),
+            None,
+        )
+        .unwrap();
+
+        assert_ne!(first.public_key_hex(), swapped.public_key_hex());
+        assert_ne!(first.handle(), swapped.handle());
+        assert_eq!(first.public_key_hex(), same.public_key_hex());
+        assert_eq!(first.handle(), same.handle());
+    }
+
+    #[test]
+    fn oversized_or_malformed_hex_credentials_fail_closed() {
+        let instance_id = "22".repeat(32);
+        let binding = SignedRequestBinding::whoami().unwrap();
+        let creds = AgentCredentials::from_seed("alice", "alice-hex-bounds-seed").unwrap();
+        let valid_payload =
+            format_signed_payload(&instance_id, &binding, 1, creds.handle(), "default").unwrap();
+        let valid_sig = creds.sign_payload(&valid_payload);
+
+        let oversized_hex = "a".repeat(1024 * 1024);
+        let short_pk = "aa".repeat(31);
+        let odd_pk = "a".repeat(63);
+        let non_hex_pk = "zz".repeat(32);
+        let multibyte_utf8_pk = "é".repeat(32);
+
+        for bad_pk in [
+            oversized_hex.as_str(),
+            short_pk.as_str(),
+            odd_pk.as_str(),
+            non_hex_pk.as_str(),
+            multibyte_utf8_pk.as_str(),
+            "",
+        ] {
+            assert!(matches!(
+                normalize_public_key_hex(bad_pk),
+                Err(BoardError::InvalidSignature(_))
+            ));
+            let signed_auth = AgentAuth::Signed {
+                name: creds.name().to_owned(),
+                public_key_hex: bad_pk.to_owned(),
+                payload: valid_payload.clone(),
+                signature_hex: valid_sig.clone(),
+                claimed_handle: Some(creds.handle().to_owned()),
+                clade: Some("default".to_owned()),
+            };
+            assert!(matches!(
+                verify_agent_auth(&signed_auth, &instance_id, &binding),
+                Err(BoardError::InvalidSignature(_))
+            ));
         }
-        assert!(matches!(
-            SignedRequestBinding::for_store_op("post", &deep),
-            Err(BoardError::InvalidArgument(_))
-        ));
+
+        // Valid uppercase padded public key normalizes to canonical lowercase.
+        let padded_upper_pk = format!("  {}  ", creds.public_key_hex().to_uppercase());
+        assert_eq!(
+            normalize_public_key_hex(&padded_upper_pk).unwrap(),
+            creds.public_key_hex()
+        );
+
+        let short_sig = "bb".repeat(32);
+        let non_hex_sig = "gg".repeat(64);
+        for bad_sig in [
+            oversized_hex.as_str(),
+            short_sig.as_str(),
+            non_hex_sig.as_str(),
+            "",
+        ] {
+            let signed_auth = AgentAuth::Signed {
+                name: creds.name().to_owned(),
+                public_key_hex: creds.public_key_hex(),
+                payload: valid_payload.clone(),
+                signature_hex: bad_sig.to_owned(),
+                claimed_handle: Some(creds.handle().to_owned()),
+                clade: Some("default".to_owned()),
+            };
+            assert!(matches!(
+                verify_agent_auth(&signed_auth, &instance_id, &binding),
+                Err(BoardError::InvalidSignature(_))
+            ));
+        }
+
+        for bad_sk in [
+            oversized_hex.as_str(),
+            short_pk.as_str(),
+            non_hex_pk.as_str(),
+            "",
+        ] {
+            let secret_auth = AgentAuth::SecretKey {
+                name: "alice".to_owned(),
+                secret_key_hex: bad_sk.to_owned(),
+                claimed_handle: None,
+                clade: None,
+            };
+            assert!(matches!(
+                verify_agent_auth(&secret_auth, &instance_id, &binding),
+                Err(BoardError::AuthenticationFailed(_))
+            ));
+        }
     }
 }
