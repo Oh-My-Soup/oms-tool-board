@@ -12,7 +12,7 @@ pub use self::kernel::{
 };
 use crate::board::{
     error::BoardError,
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     inbox::resolve_agent_mention,
     memory::check_evidence_ref,
     post_type::PostType,
@@ -119,6 +119,14 @@ impl BoardStore {
         auth: &AgentAuth,
         request: &VoteRequest,
     ) -> Result<VoteReceipt, BoardError> {
+        self.cast_vote_with_auth(AuthInput::Public(auth), request)
+    }
+
+    pub(super) fn cast_vote_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        request: &VoteRequest,
+    ) -> Result<VoteReceipt, BoardError> {
         let VoteRequest {
             post_id,
             direction,
@@ -146,7 +154,8 @@ impl BoardStore {
             ));
         }
 
-        self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, _now_ms| {
+        let binding = SignedRequestBinding::cast_vote(request)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, _now_ms| {
             let target = load_vote_target(tx, post_id)?;
             if target.author_id == agent.id {
                 return Err(BoardError::SelfVoteRejected);

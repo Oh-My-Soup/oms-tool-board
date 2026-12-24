@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
     store::{BoardStore, read_clock_watermark_conn},
 };
@@ -142,7 +142,15 @@ impl BoardStore {
         auth: &AgentAuth,
         raw_scope: impl AsRef<str>,
     ) -> Result<MayWriteDecision, BoardError> {
-        self.may_write_on_board(auth, 1, raw_scope)
+        self.may_write_on_board_with_auth(AuthInput::Public(auth), 1, raw_scope)
+    }
+
+    pub(super) fn may_write_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        raw_scope: impl AsRef<str>,
+    ) -> Result<MayWriteDecision, BoardError> {
+        self.may_write_on_board_with_auth(auth, 1, raw_scope)
     }
 
     /// `may_write_on_board`: Evaluate write permission for `auth` targeting `raw_scope` on `board_id`.
@@ -152,9 +160,19 @@ impl BoardStore {
         board_id: u64,
         raw_scope: impl AsRef<str>,
     ) -> Result<MayWriteDecision, BoardError> {
+        self.may_write_on_board_with_auth(AuthInput::Public(auth), board_id, raw_scope)
+    }
+
+    fn may_write_on_board_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        board_id: u64,
+        raw_scope: impl AsRef<str>,
+    ) -> Result<MayWriteDecision, BoardError> {
+        let binding = SignedRequestBinding::may_write_on_board(board_id, raw_scope.as_ref())?;
         let target_scope = self.normalize_scope_str(raw_scope.as_ref())?;
         let effective_board_id = parse_board_scope_id(&target_scope).unwrap_or(board_id);
-        self.with_authenticated_read(auth, |tx, agent, wm, now_ms| {
+        self.with_authenticated_read(auth, &binding, |tx, agent, wm, now_ms| {
             let mut block_reasons = Vec::new();
             let mut reasons = Vec::new();
 

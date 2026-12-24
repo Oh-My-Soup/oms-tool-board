@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     error::BoardError,
     forum::{DEFAULT_BOARD_CHANNEL, normalize_board_channel},
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     post::{BoardPost, load_post_from_conn},
     post_type::PostType,
     store::{BoardStore, read_u64, to_db},
@@ -77,6 +77,19 @@ impl BoardStore {
         auth: &AgentAuth,
         title: impl AsRef<str>,
     ) -> Result<BoardThread, BoardError> {
+        self.insert_thread(
+            AuthInput::Public(auth),
+            1,
+            DEFAULT_BOARD_CHANNEL,
+            title.as_ref(),
+        )
+    }
+
+    pub(super) fn new_thread_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        title: impl AsRef<str>,
+    ) -> Result<BoardThread, BoardError> {
         self.insert_thread(auth, 1, DEFAULT_BOARD_CHANNEL, title.as_ref())
     }
 
@@ -85,6 +98,15 @@ impl BoardStore {
     pub fn new_thread_in_channel(
         &self,
         auth: &AgentAuth,
+        board_channel: &str,
+        title: impl AsRef<str>,
+    ) -> Result<BoardThread, BoardError> {
+        self.new_thread_in_channel_with_auth(AuthInput::Public(auth), board_channel, title)
+    }
+
+    pub(super) fn new_thread_in_channel_with_auth(
+        &self,
+        auth: AuthInput<'_>,
         board_channel: &str,
         title: impl AsRef<str>,
     ) -> Result<BoardThread, BoardError> {
@@ -99,12 +121,17 @@ impl BoardStore {
         board_id: u64,
         title: impl AsRef<str>,
     ) -> Result<BoardThread, BoardError> {
-        self.insert_thread(auth, board_id, DEFAULT_BOARD_CHANNEL, title.as_ref())
+        self.insert_thread(
+            AuthInput::Public(auth),
+            board_id,
+            DEFAULT_BOARD_CHANNEL,
+            title.as_ref(),
+        )
     }
 
     fn insert_thread(
         &self,
-        auth: &AgentAuth,
+        auth: AuthInput<'_>,
         board_id: u64,
         board_channel: &str,
         title: &str,
@@ -124,7 +151,8 @@ impl BoardStore {
             return Err(BoardError::InvalidArgument("board_id must be >= 1".into()));
         }
 
-        self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, now_ms| {
+        let binding = SignedRequestBinding::for_thread(board_id, board_channel, title_trimmed)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM boards WHERE id = ?1",

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     claim::{ClaimStanding, load_claim_from_conn, load_claim_post_types},
     error::BoardError,
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     post::load_post_from_conn,
     post_type::{PostType, validate_epistemic_tier},
     scope::is_in_wanted_scope,
@@ -137,7 +137,16 @@ impl BoardStore {
         auth: &AgentAuth,
         request: &BoardSearchQuery,
     ) -> Result<Vec<BoardSearchHit>, BoardError> {
-        self.with_authenticated_read(auth, |tx, agent, _wm, _now_ms| {
+        self.search_with_auth(AuthInput::Public(auth), request)
+    }
+
+    pub(super) fn search_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        request: &BoardSearchQuery,
+    ) -> Result<Vec<BoardSearchHit>, BoardError> {
+        let binding = SignedRequestBinding::search(request)?;
+        self.with_authenticated_read(auth, &binding, |tx, agent, _wm, _now_ms| {
             self.search_with_conn(tx, request, Some(agent.id))
         })
     }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     claim::{BoardClaim, load_claim_from_conn},
     error::BoardError,
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     inbox::load_inbox_for_agent,
     post::{BoardPost, load_post_from_conn},
     post_type::PostType,
@@ -59,6 +59,16 @@ impl BoardStore {
         auth: &AgentAuth,
         raw_scopes: &[String],
     ) -> Result<BoardBriefing, BoardError> {
+        self.brief_with_auth(AuthInput::Public(auth), raw_scopes)
+    }
+
+    pub(super) fn brief_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        raw_scopes: &[String],
+    ) -> Result<BoardBriefing, BoardError> {
+        let binding = SignedRequestBinding::brief(raw_scopes)?;
+        let verified = self.resolve_auth_input(auth, &binding)?;
         let mut scopes = Vec::new();
         for sc in raw_scopes {
             scopes.push(self.normalize_scope_str(sc)?);
@@ -82,29 +92,33 @@ impl BoardStore {
             ..Default::default()
         })?;
 
-        self.with_authenticated_read(auth, |tx, agent, wm, _now_ms| {
-            let unread = load_inbox_for_agent(tx, agent, None, usize::MAX / 2, 0)?.len();
-            let contested_claims = contested_hits
-                .iter()
-                .map(|hit| load_claim_from_conn(tx, hit.id))
-                .collect::<Result<_, _>>()?;
-            let latest_rollup = load_latest_rollup(tx, &scopes)?;
-            Ok(BoardBriefing {
-                scope: scopes,
-                active_halts: turf.halts,
-                active_locks: turf.locks.into_iter().filter(|lock| !lock.stale).collect(),
-                active_holds: turf.holds,
-                open_rfcs: turf
-                    .rfcs
-                    .into_iter()
-                    .filter(|rfc| rfc.phase == "open")
-                    .collect(),
-                contested_claims,
-                latest_rollup,
-                top_hits,
-                unread_inbox_count: unread,
-                watermark: wm,
-            })
-        })
+        self.with_authenticated_read(
+            AuthInput::PreVerified(&verified),
+            &binding,
+            |tx, agent, wm, _now_ms| {
+                let unread = load_inbox_for_agent(tx, agent, None, usize::MAX / 2, 0)?.len();
+                let contested_claims = contested_hits
+                    .iter()
+                    .map(|hit| load_claim_from_conn(tx, hit.id))
+                    .collect::<Result<_, _>>()?;
+                let latest_rollup = load_latest_rollup(tx, &scopes)?;
+                Ok(BoardBriefing {
+                    scope: scopes,
+                    active_halts: turf.halts,
+                    active_locks: turf.locks.into_iter().filter(|lock| !lock.stale).collect(),
+                    active_holds: turf.holds,
+                    open_rfcs: turf
+                        .rfcs
+                        .into_iter()
+                        .filter(|rfc| rfc.phase == "open")
+                        .collect(),
+                    contested_claims,
+                    latest_rollup,
+                    top_hits,
+                    unread_inbox_count: unread,
+                    watermark: wm,
+                })
+            },
+        )
     }
 }

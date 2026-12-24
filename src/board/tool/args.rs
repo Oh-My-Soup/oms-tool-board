@@ -8,6 +8,7 @@ use crate::board::{
     error::BoardError,
     identity::AgentAuth,
     rollup::{AuditPayload, RollupPayload},
+    store::BoardStore,
     thread::ThreadState,
     voting::VoteDirection,
 };
@@ -229,9 +230,10 @@ impl std::fmt::Debug for BoardToolArgs {
 pub(super) fn resolve_auth(
     args: &BoardToolArgs,
     invocation: &ToolInvocation,
+    store: &BoardStore,
 ) -> Result<AgentAuth, BoardError> {
     let inferred_name = match &args.agent_name {
-        Some(n) => Some(n.clone()),
+        Some(name) => Some(name.clone()),
         None => args
             .claimed_handle
             .as_deref()
@@ -261,6 +263,12 @@ pub(super) fn resolve_auth(
         });
     }
 
+    if args.signature_hex.is_some() || args.signed_payload.is_some() {
+        return Err(BoardError::InvalidSignature(
+            "`signature_hex` and `signed_payload` require `public_key_hex`".into(),
+        ));
+    }
+
     if let Some(sk_hex) = &args.secret_key_hex {
         let name = inferred_name.unwrap_or_else(|| "agent".to_owned());
         return Ok(AgentAuth::SecretKey {
@@ -287,20 +295,13 @@ pub(super) fn resolve_auth(
         });
     }
 
-    // Session-bound fallback identity for single-agent interactive calls (cannot spoof any named key).
-    let fallback_name = args
-        .agent_name
-        .clone()
-        .unwrap_or_else(|| "session".to_owned());
-    let fallback_seed = format!(
-        "oms-session-default:{}:{}",
+    // Session-bound fallback identity for single-agent interactive calls, domain-separated from
+    // user-supplied `tripcode_seed` and keyed by the store's per-database CSPRNG secret.
+    let fallback_name = args.agent_name.as_deref().unwrap_or("session");
+    store.session_fallback_auth(
+        fallback_name,
         invocation.session_id.as_u64(),
-        invocation.branch_id.as_u64()
-    );
-    Ok(AgentAuth::Seed {
-        name: fallback_name,
-        seed: fallback_seed,
-        claimed_handle: None,
-        clade: args.clade.clone(),
-    })
+        invocation.branch_id.as_u64(),
+        args.clade.as_deref(),
+    )
 }

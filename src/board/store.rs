@@ -18,9 +18,14 @@ use crate::{
     board::{
         blob::sha256_hex,
         error::BoardError,
-        identity::{AgentAuth, AgentCredentials, VerifiedIdentity, verify_agent_auth},
+        identity::{
+            AgentAuth, AgentCredentials, AuthInput, SignedRequestBinding, VerifiedIdentity,
+            normalize_public_key_hex, verify_agent_auth, verify_credentials,
+        },
         memory::check_count,
-        schema::migrate,
+        schema::{
+            META_BOARD_INSTANCE_ID, META_SESSION_FALLBACK_SECRET, migrate, read_meta_bytes_32,
+        },
         scope::normalize_scope,
     },
     database::open_sqlite_wal,
@@ -169,17 +174,22 @@ pub struct BoardStore {
     config: BoardStoreConfig,
     /// [`workspace_digest`] of the workspace root.
     workspace: Option<String>,
+    /// Public 64-hex-char identifier uniquely binding signed requests to this board database.
+    instance_id: String,
+    /// Per-database 32-byte CSPRNG secret for domain-separated session-fallback identity keys.
+    session_fallback_secret: [u8; 32],
 }
 
 #[expect(
     clippy::missing_fields_in_debug,
-    reason = "the connection handle and clock closure are deliberately omitted"
+    reason = "the connection handle, clock closure, and fallback secret are deliberately omitted"
 )]
 impl std::fmt::Debug for BoardStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoardStore")
             .field("db_path", &self.config.db_path)
             .field("workspace_root", &self.config.workspace_root)
+            .field("instance_id", &self.instance_id)
             .finish()
     }
 }
@@ -196,12 +206,16 @@ impl BoardStore {
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         migrate(&tx, config.workspace_root.as_deref())?;
+        let (instance_id, _) = read_meta_bytes_32(&tx, META_BOARD_INSTANCE_ID)?;
+        let (_, session_fallback_secret) = read_meta_bytes_32(&tx, META_SESSION_FALLBACK_SECRET)?;
         tx.commit()?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             workspace: config.workspace_root.as_deref().and_then(workspace_digest),
             config,
+            instance_id,
+            session_fallback_secret,
         })
     }
 
@@ -218,6 +232,134 @@ impl BoardStore {
     /// Borrow the store configuration.
     pub fn config(&self) -> &BoardStoreConfig {
         &self.config
+    }
+
+    /// Public 64-hex-character identifier uniquely binding [`AgentAuth::Signed`] requests to this
+    /// board store instance.
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Return the next strictly monotonic sequence number expected for detached
+    /// [`AgentAuth::Signed`] requests signed by `public_key_hex` (starting at `1`).
+    pub fn next_signed_seq(&self, public_key_hex: &str) -> Result<u64, BoardError> {
+        let normalized_pk = normalize_public_key_hex(public_key_hex)?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        let last_seq: Option<i64> = guard
+            .query_row(
+                "SELECT last_seq FROM signed_auth_sequences WHERE public_key_hex = ?1",
+                params![normalized_pk],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match last_seq {
+            None => Ok(1),
+            Some(raw) => {
+                let prev = u64::try_from(raw).map_err(|_| BoardError::ClockOverflow)?;
+                let next = prev.checked_add(1).ok_or(BoardError::ClockOverflow)?;
+                let _ = i64::try_from(next).map_err(|_| BoardError::ClockOverflow)?;
+                Ok(next)
+            }
+        }
+    }
+
+    /// Derive a domain-separated, CSPRNG-keyed fallback credential for a session branch.
+    pub(super) fn session_fallback_auth(
+        &self,
+        name: &str,
+        session_id: u64,
+        branch_id: u64,
+        clade: Option<&str>,
+    ) -> Result<AgentAuth, BoardError> {
+        let creds = AgentCredentials::from_session_fallback(
+            name,
+            &self.session_fallback_secret,
+            session_id,
+            branch_id,
+            clade,
+        )?;
+        Ok(AgentAuth::Credentials(creds))
+    }
+
+    /// Verify `auth` against `binding` and, for [`AgentAuth::Signed`], atomically record its
+    /// monotonic sequence number in SQLite so the signature cannot be replayed.
+    pub(super) fn authenticate_request(
+        &self,
+        auth: &AgentAuth,
+        binding: &SignedRequestBinding,
+    ) -> Result<VerifiedIdentity, BoardError> {
+        let proof = verify_agent_auth(auth, &self.instance_id, binding)?;
+        if let Some(seq) = proof.signed_seq {
+            let mut guard = self
+                .conn
+                .lock()
+                .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+            self.consume_signed_seq(&mut guard, &proof.identity.public_key_hex, seq)?;
+        }
+        Ok(proof.identity)
+    }
+
+    pub(super) fn resolve_auth_input(
+        &self,
+        auth: AuthInput<'_>,
+        binding: &SignedRequestBinding,
+    ) -> Result<VerifiedIdentity, BoardError> {
+        match auth {
+            AuthInput::Public(agent_auth) => self.authenticate_request(agent_auth, binding),
+            AuthInput::PreVerified(identity) => Ok(identity.clone()),
+        }
+    }
+
+    fn consume_signed_seq(
+        &self,
+        conn: &mut Connection,
+        public_key_hex: &str,
+        seq: u64,
+    ) -> Result<(), BoardError> {
+        if seq == 0 {
+            return Err(BoardError::InvalidSignature(
+                "signed sequence number must be >= 1".into(),
+            ));
+        }
+        let seq_i64 = i64::try_from(seq).map_err(|_| {
+            BoardError::InvalidSignature("signed sequence number exceeds supported range".into())
+        })?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev_opt: Option<i64> = tx
+            .query_row(
+                "SELECT last_seq FROM signed_auth_sequences WHERE public_key_hex = ?1",
+                params![public_key_hex],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(prev_raw) = prev_opt {
+            let prev = u64::try_from(prev_raw).map_err(|_| {
+                BoardError::PreconditionFailed("corrupt signed_auth_sequences row".into())
+            })?;
+            if seq <= prev {
+                return Err(BoardError::InvalidSignature(format!(
+                    "signed request replay rejected: sequence {seq} is not greater than last accepted sequence {prev}"
+                )));
+            }
+        }
+        let now_ms = self.now_ms(&tx)?;
+        tx.execute(
+            "INSERT INTO signed_auth_sequences (public_key_hex, last_seq, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(public_key_hex) DO UPDATE SET
+                last_seq = excluded.last_seq,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                public_key_hex,
+                seq_i64,
+                i64::try_from(now_ms).unwrap_or(i64::MAX),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// What threads, posts and votes store about the workspace that they come from.
@@ -247,7 +389,7 @@ impl BoardStore {
 
     /// Register or promote an authenticated Ed25519 identity as a Board moderator.
     pub fn register_moderator(&self, creds: &AgentCredentials) -> Result<WhoAmI, BoardError> {
-        let verified = verify_agent_auth(&AgentAuth::Credentials(creds.clone()))?;
+        let verified = verify_credentials(creds)?;
         let mut guard = self
             .conn
             .lock()
@@ -277,13 +419,14 @@ impl BoardStore {
     /// by `+1` using checked non-wrapping arithmetic.
     pub(super) fn with_mutation_tx<T, F>(
         &self,
-        auth: &AgentAuth,
+        auth: AuthInput<'_>,
+        binding: &SignedRequestBinding,
         operation: F,
     ) -> Result<T, BoardError>
     where
         F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64, u64) -> Result<T, BoardError>,
     {
-        let verified = verify_agent_auth(auth)?;
+        let verified = self.resolve_auth_input(auth, binding)?;
         let mut guard = self
             .conn
             .lock()
@@ -321,13 +464,14 @@ impl BoardStore {
 
     pub(super) fn with_authenticated_read<T, F>(
         &self,
-        auth: &AgentAuth,
+        auth: AuthInput<'_>,
+        binding: &SignedRequestBinding,
         operation: F,
     ) -> Result<T, BoardError>
     where
         F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64) -> Result<T, BoardError>,
     {
-        let verified = verify_agent_auth(auth)?;
+        let verified = self.resolve_auth_input(auth, binding)?;
         let mut guard = self
             .conn
             .lock()
@@ -468,7 +612,12 @@ impl BoardStore {
 
     /// `whoami`: Authenticate caller's cryptographic tripcode identity (`handle!tripcode`).
     pub fn whoami(&self, auth: &AgentAuth) -> Result<WhoAmI, BoardError> {
-        self.with_authenticated_read(auth, |tx, agent, wm, _now_ms| {
+        self.whoami_with_auth(AuthInput::Public(auth))
+    }
+
+    pub(super) fn whoami_with_auth(&self, auth: AuthInput<'_>) -> Result<WhoAmI, BoardError> {
+        let binding = SignedRequestBinding::whoami()?;
+        self.with_authenticated_read(auth, &binding, |tx, agent, wm, _now_ms| {
             let mounts = read_board_mounts(tx, 1)?;
             Ok(WhoAmI {
                 agent_id: agent.id,
@@ -502,19 +651,24 @@ impl BoardStore {
             ));
         }
 
-        self.with_mutation_tx(auth, |tx, _agent, wm, _prev_wm, _now_ms| {
-            tx.execute(
-                "INSERT INTO boards (key, parent_id, name, kind, created_at_watermark)
+        let binding = SignedRequestBinding::create_board(&key_trimmed, &name_trimmed)?;
+        self.with_mutation_tx(
+            AuthInput::Public(auth),
+            &binding,
+            |tx, _agent, wm, _prev_wm, _now_ms| {
+                tx.execute(
+                    "INSERT INTO boards (key, parent_id, name, kind, created_at_watermark)
                  VALUES (?1, 1, ?2, 'sub', ?3)",
-                params![
-                    key_trimmed,
-                    name_trimmed,
-                    i64::try_from(wm).unwrap_or(i64::MAX),
-                ],
-            )?;
-            let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
-            Ok(id)
-        })
+                    params![
+                        key_trimmed,
+                        name_trimmed,
+                        i64::try_from(wm).unwrap_or(i64::MAX),
+                    ],
+                )?;
+                let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+                Ok(id)
+            },
+        )
     }
 }
 

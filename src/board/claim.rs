@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     post::{BoardPost, load_post_from_conn},
     post_type::{PostType, TAKE_TYPES_SQL, validate_epistemic_tier},
     scope::ensure_symbol_for_scope,
@@ -93,6 +93,17 @@ impl BoardStore {
         scopes: &[String],
         distinct: &[DistinctClaimEdge],
     ) -> Result<BoardClaim, BoardError> {
+        self.create_claim_with_auth(AuthInput::Public(auth), statement, tier, scopes, distinct)
+    }
+
+    pub(super) fn create_claim_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        statement: impl AsRef<str>,
+        tier: i8,
+        scopes: &[String],
+        distinct: &[DistinctClaimEdge],
+    ) -> Result<BoardClaim, BoardError> {
         validate_epistemic_tier(tier)?;
         let stmt_trimmed = statement.as_ref().trim().to_owned();
         if stmt_trimmed.is_empty() {
@@ -108,7 +119,8 @@ impl BoardStore {
             norm_scopes.push("board:1".to_owned());
         }
 
-        self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, now_ms| {
+        let binding = SignedRequestBinding::create_claim(&stmt_trimmed, tier, scopes, distinct)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
             let claim_id = insert_claim_in_tx(
                 tx,
                 1,

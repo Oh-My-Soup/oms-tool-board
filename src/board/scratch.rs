@@ -4,7 +4,10 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
-    error::BoardError, identity::AgentAuth, post::MAX_POST_BODY_BYTES, store::BoardStore,
+    error::BoardError,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    post::MAX_POST_BODY_BYTES,
+    store::BoardStore,
 };
 
 /// Scratch stream record returned by `scratch`.
@@ -24,6 +27,14 @@ impl BoardStore {
         auth: &AgentAuth,
         body: impl AsRef<str>,
     ) -> Result<ScratchEntry, BoardError> {
+        self.scratch_with_auth(AuthInput::Public(auth), body)
+    }
+
+    pub(super) fn scratch_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        body: impl AsRef<str>,
+    ) -> Result<ScratchEntry, BoardError> {
         let text = body.as_ref();
         if text.trim().is_empty() {
             return Err(BoardError::InvalidArgument(
@@ -36,7 +47,8 @@ impl BoardStore {
             )));
         }
 
-        self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, now_ms| {
+        let binding = SignedRequestBinding::scratch(text)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
             tx.execute(
                 "INSERT INTO streams (agent_id, agent_handle, kind, body, watermark, created_at_ms)
                  VALUES (?1, ?2, 'scratch', ?3, ?4, ?5)",
