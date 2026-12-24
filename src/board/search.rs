@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     claim::{ClaimStanding, load_claim_from_conn, load_claim_post_types},
     error::BoardError,
+    identity::AgentAuth,
     post::load_post_from_conn,
     post_type::{PostType, validate_epistemic_tier},
     scope::is_in_wanted_scope,
-    store::{BoardStore, read_u64},
+    store::{BoardStore, read_u64, to_db},
 };
 
 /// Most posts and threads that [`load_text_fits`] finds in one index.
@@ -111,7 +112,48 @@ pub struct BoardSearchHit {
 impl BoardStore {
     /// `search`: SQLite FTS5 lexical search with governance filters on `types`, `kinds`,
     /// `min_tier: -1..=3`, `contested: bool`, and `scope` (`path:<p>`, `sym:<p#s>`, `term:<w>`, `board:<id>`).
+    ///
+    /// Searching private scratchpad streams ([`SearchKind::Stream`]) requires caller authentication
+    /// via [`search_as`](Self::search_as); passing [`SearchKind::Stream`] here fails closed with
+    /// [`BoardError::AuthenticationFailed`].
     pub fn search(&self, request: &BoardSearchQuery) -> Result<Vec<BoardSearchHit>, BoardError> {
+        if request.kinds.contains(&SearchKind::Stream) {
+            return Err(BoardError::AuthenticationFailed(
+                "searching private scratch streams requires caller authentication via `search_as`"
+                    .into(),
+            ));
+        }
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        self.search_with_conn(&guard, request, None)
+    }
+
+    /// `search_as`: Authenticated variant of [`search`](Self::search) that scopes private
+    /// [`SearchKind::Stream`] scratchpad results strictly to the authenticated caller.
+    pub fn search_as(
+        &self,
+        auth: &AgentAuth,
+        request: &BoardSearchQuery,
+    ) -> Result<Vec<BoardSearchHit>, BoardError> {
+        self.with_authenticated_read(auth, |tx, agent, _wm, _now_ms| {
+            self.search_with_conn(tx, request, Some(agent.id))
+        })
+    }
+
+    pub(super) fn search_with_conn(
+        &self,
+        conn: &Connection,
+        request: &BoardSearchQuery,
+        caller_agent_id: Option<u64>,
+    ) -> Result<Vec<BoardSearchHit>, BoardError> {
+        if request.kinds.contains(&SearchKind::Stream) && caller_agent_id.is_none() {
+            return Err(BoardError::AuthenticationFailed(
+                "searching private scratch streams requires caller authentication via `search_as`"
+                    .into(),
+            ));
+        }
         if let Some(min_t) = request.min_tier {
             validate_epistemic_tier(min_t)?;
         }
@@ -139,21 +181,16 @@ impl BoardStore {
             is_in_wanted_scope(&norm_scopes, item_scopes, item_board_id)
         };
 
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
-
         let mut hits: Vec<BoardSearchHit> = Vec::new();
 
         // 1. Claims (`claims_fts`)
         if kind_allowed(SearchKind::Claim) {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "claims_fts", &fts_match, None)?
+                fts_lookup(conn, "claims_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
-            let mut stmt = guard.prepare("SELECT id FROM claims ORDER BY watermark DESC")?;
+            let mut stmt = conn.prepare("SELECT id FROM claims ORDER BY watermark DESC")?;
             let ids: Vec<u64> = stmt
                 .query_map([], |row| {
                     Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
@@ -163,7 +200,7 @@ impl BoardStore {
                 if has_query && !fts_scores.contains_key(&id) {
                     continue;
                 }
-                let claim = load_claim_from_conn(&guard, id)?;
+                let claim = load_claim_from_conn(conn, id)?;
                 if !request.include_obsolete && claim.obsoleted_by_id.is_some() {
                     continue;
                 }
@@ -181,7 +218,7 @@ impl BoardStore {
                     }
                 }
                 if !request.types.is_empty() {
-                    let take_types = load_claim_post_types(&guard, claim.id)?;
+                    let take_types = load_claim_post_types(conn, claim.id)?;
                     if !request
                         .types
                         .iter()
@@ -210,12 +247,12 @@ impl BoardStore {
         // 2. Posts (`posts_fts` and `post_memory_fts`)
         if kind_allowed(SearchKind::Post) {
             let fts_scores = if has_query {
-                post_text_scores(&guard, &fts_match, None)?
+                post_text_scores(conn, &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
             let mut stmt =
-                guard.prepare("SELECT id FROM posts WHERE purged = 0 ORDER BY watermark DESC")?;
+                conn.prepare("SELECT id FROM posts WHERE purged = 0 ORDER BY watermark DESC")?;
             let ids: Vec<u64> = stmt
                 .query_map([], |row| {
                     Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0))
@@ -225,7 +262,7 @@ impl BoardStore {
                 if has_query && !fts_scores.contains_key(&id) {
                     continue;
                 }
-                let post = load_post_from_conn(&guard, id)?;
+                let post = load_post_from_conn(conn, id)?;
                 if !request.include_obsolete && post.obsoleted_by_id.is_some() {
                     continue;
                 }
@@ -236,7 +273,7 @@ impl BoardStore {
                     continue;
                 }
                 let standing = match post.claim_id {
-                    Some(cid) => Some(load_claim_from_conn(&guard, cid)?.standing),
+                    Some(cid) => Some(load_claim_from_conn(conn, cid)?.standing),
                     None => None,
                 };
                 if let Some(min_t) = request.min_tier {
@@ -282,11 +319,11 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "symbols_fts", &fts_match, None)?
+                fts_lookup(conn, "symbols_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
-            let mut stmt = guard.prepare(
+            let mut stmt = conn.prepare(
                     "SELECT id, board_id, canonical_scope, watermark FROM symbols ORDER BY watermark DESC",
                 )?;
             let rows = stmt
@@ -328,11 +365,11 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "threads_fts", &fts_match, None)?
+                fts_lookup(conn, "threads_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
-            let mut stmt = guard.prepare(
+            let mut stmt = conn.prepare(
                     "SELECT id, board_id, title, folded_into_id, watermark FROM threads ORDER BY watermark DESC",
                 )?;
             let rows = stmt
@@ -378,11 +415,11 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let fts_scores = if has_query {
-                fts_lookup(&guard, "queries_fts", &fts_match, None)?
+                fts_lookup(conn, "queries_fts", &fts_match, None)?
             } else {
                 BTreeMap::new()
             };
-            let mut stmt = guard.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT id, board_id, statement, watermark FROM queries ORDER BY watermark DESC",
             )?;
             let rows = stmt
@@ -424,7 +461,7 @@ impl BoardStore {
             && request.min_tier.unwrap_or(-1) <= -1
         {
             let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
-            let mut stmt = guard.prepare(
+            let mut stmt = conn.prepare(
                     "SELECT id, board_id, scope, action, watermark FROM rulings ORDER BY watermark DESC",
                 )?;
             let rows = stmt
@@ -461,36 +498,51 @@ impl BoardStore {
             }
         }
 
-        // 7. Streams (only when explicitly requested via `kinds` containing `Stream`)
-        if request.kinds.contains(&SearchKind::Stream) && request.contested.is_none() {
-            let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
-            let mut stmt = guard.prepare(
-                "SELECT id, body, watermark FROM streams WHERE kind = 'scratch' ORDER BY watermark DESC",
-            )?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
-                        row.get::<_, String>(1)?,
-                        u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            for (id, body, wm) in rows {
-                if !needle.is_empty() && !body.to_lowercase().contains(&needle) {
-                    continue;
+        // 7. Streams (only when explicitly requested via `kinds` containing `Stream`, strictly scoped to caller)
+        if request.kinds.contains(&SearchKind::Stream)
+            && request.types.is_empty()
+            && request.contested.is_none()
+            && request.min_tier.unwrap_or(-1) <= -1
+        {
+            let Some(agent_id) = caller_agent_id else {
+                return Err(BoardError::AuthenticationFailed(
+                    "searching private scratch streams requires caller authentication via `search_as`"
+                        .into(),
+                ));
+            };
+            let sc_vec = vec!["board:1".to_owned()];
+            if scope_matches(&sc_vec, 1) {
+                let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
+                let mut stmt = conn.prepare(
+                    "SELECT id, body, watermark FROM streams
+                     WHERE kind = 'scratch' AND agent_id = ?1
+                     ORDER BY watermark DESC",
+                )?;
+                let rows = stmt
+                    .query_map([to_db(agent_id)], |row| {
+                        Ok((
+                            read_u64(row, 0)?,
+                            row.get::<_, String>(1)?,
+                            read_u64(row, 2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (id, body, wm) in rows {
+                    if !needle.is_empty() && !body.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    hits.push(BoardSearchHit {
+                        kind: SearchKind::Stream,
+                        id,
+                        board_id: 1,
+                        score: 1.0,
+                        text: body,
+                        post_type: None,
+                        standing: None,
+                        scopes: sc_vec.clone(),
+                        watermark: wm,
+                    });
                 }
-                hits.push(BoardSearchHit {
-                    kind: SearchKind::Stream,
-                    id,
-                    board_id: 1,
-                    score: 1.0,
-                    text: body,
-                    post_type: None,
-                    standing: None,
-                    scopes: vec!["board:1".to_owned()],
-                    watermark: wm,
-                });
             }
         }
 

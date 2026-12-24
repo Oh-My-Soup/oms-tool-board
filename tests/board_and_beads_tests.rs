@@ -3175,3 +3175,169 @@ fn a_new_issue_database_can_be_opened_many_times_at_once() {
         });
     }
 }
+
+// ============================================================================
+// Private scratchpad search isolation
+// ============================================================================
+
+#[tokio::test]
+async fn private_scratch_entries_are_isolated_per_agent_in_search() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mod_creds = AgentCredentials::from_seed("govmod", "mod-scratch-seed").unwrap();
+    let alice_creds = AgentCredentials::from_seed("alice", "alice-scratch-seed").unwrap();
+    let bob_creds = AgentCredentials::from_seed("bob", "bob-scratch-seed").unwrap();
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
+    let tool = BoardToolExecutor::new(store.clone());
+
+    let run = |call_id: u64, args: serde_json::Value| {
+        let tool = tool.clone();
+        async move {
+            tool.execute(
+                make_invocation(call_id, BOARD_TOOL_ID, args),
+                make_ctx(call_id),
+            )
+            .await
+        }
+    };
+
+    run(
+        1,
+        serde_json::json!({
+            "op": "scratch",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "body": "alice-private-key-hypothesis"
+        }),
+    )
+    .await
+    .unwrap();
+
+    run(
+        2,
+        serde_json::json!({
+            "op": "scratch",
+            "agent_name": "bob",
+            "tripcode_seed": "bob-scratch-seed",
+            "body": "bob-own-scratch-note"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Agent A can search her own scratchpad entries (proving stream search works for the owner),
+    // and never sees Agent B's entries.
+    let alice_hits = run(
+        3,
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"]
+        }),
+    )
+    .await
+    .unwrap();
+    let alice_texts: Vec<&str> = alice_hits.details_json["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(alice_texts, vec!["alice-private-key-hypothesis"]);
+
+    // Agent B searching stream entries (unfiltered or targeting Alice's text) must never see Alice's notes.
+    let bob_hits = run(
+        4,
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "bob",
+            "tripcode_seed": "bob-scratch-seed",
+            "kinds": ["stream"]
+        }),
+    )
+    .await
+    .unwrap();
+    let bob_texts: Vec<&str> = bob_hits.details_json["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(bob_texts, vec!["bob-own-scratch-note"]);
+
+    let bob_targeted = run(
+        5,
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "bob",
+            "tripcode_seed": "bob-scratch-seed",
+            "kinds": ["stream"],
+            "query": "alice-private-key-hypothesis"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bob_targeted.details_json["hits"].as_array().unwrap().len(),
+        0
+    );
+
+    // Direct `BoardStore::search_as` isolates scratch entries per agent (even for moderators).
+    let stream_query = BoardSearchQuery {
+        kinds: vec![SearchKind::Stream],
+        ..Default::default()
+    };
+    let alice_direct = store.search_as(&alice_creds.into(), &stream_query).unwrap();
+    assert_eq!(alice_direct.len(), 1);
+    assert_eq!(alice_direct[0].text, "alice-private-key-hypothesis");
+
+    let bob_direct = store.search_as(&bob_creds.into(), &stream_query).unwrap();
+    assert_eq!(bob_direct.len(), 1);
+    assert_eq!(bob_direct[0].text, "bob-own-scratch-note");
+
+    let mod_direct = store.search_as(&mod_creds.into(), &stream_query).unwrap();
+    assert_eq!(mod_direct.len(), 0);
+
+    // Query filters (`types`, `min_tier`, `scope`) must apply consistently to stream hits.
+    for filtered_args in [
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"],
+            "types": ["INFO"]
+        }),
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"],
+            "min_tier": 0
+        }),
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"],
+            "scope": ["board:2"]
+        }),
+    ] {
+        let filtered = run(6, filtered_args).await.unwrap();
+        assert_eq!(filtered.details_json["hits"].as_array().unwrap().len(), 0);
+    }
+
+    // Unauthenticated BoardStore::search must fail closed when requesting private streams
+    // (even with punctuation-only query).
+    for query in [None, Some("!!!".to_owned())] {
+        assert!(matches!(
+            store.search(&BoardSearchQuery {
+                query,
+                kinds: vec![SearchKind::Stream],
+                ..Default::default()
+            }),
+            Err(BoardError::AuthenticationFailed(_))
+        ));
+    }
+}

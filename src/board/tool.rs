@@ -164,7 +164,6 @@ impl BoardToolExecutor {
             }
 
             "search" => {
-                let _ = store.whoami(&auth)?;
                 let mut parsed_kinds = Vec::new();
                 if let Some(ks) = &args.kinds {
                     for kind_name in ks {
@@ -177,17 +176,20 @@ impl BoardToolExecutor {
                         parsed_types.push(PostType::parse(type_name)?);
                     }
                 }
-                let hits = store.search(&BoardSearchQuery {
-                    query: args.query,
-                    kinds: parsed_kinds,
-                    types: parsed_types,
-                    min_tier: args.min_tier,
-                    contested: args.contested,
-                    scope: scopes_vec,
-                    include_obsolete: args.include_obsolete.unwrap_or(false),
-                    limit: args.limit,
-                    offset: args.offset,
-                })?;
+                let hits = store.search_as(
+                    &auth,
+                    &BoardSearchQuery {
+                        query: args.query,
+                        kinds: parsed_kinds,
+                        types: parsed_types,
+                        min_tier: args.min_tier,
+                        contested: args.contested,
+                        scope: scopes_vec,
+                        include_obsolete: args.include_obsolete.unwrap_or(false),
+                        limit: args.limit,
+                        offset: args.offset,
+                    },
+                )?;
                 let txt = if hits.is_empty() {
                     "No search hits.".to_owned()
                 } else {
