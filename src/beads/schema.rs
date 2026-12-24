@@ -1,6 +1,4 @@
-//! SQL schema of the issue database, opening and migration.
-
-use std::path::Path;
+//! SQL schema of the issue database and its migration.
 
 use rusqlite::{Connection, Transaction};
 
@@ -69,16 +67,4 @@ pub(super) fn ensure_issues_rev_column(tx: &Transaction<'_>) -> Result<(), Beads
         tx.execute_batch("ALTER TABLE issues ADD COLUMN rev INTEGER NOT NULL DEFAULT 1;")?;
     }
     Ok(())
-}
-
-pub(super) fn open_sqlite_wal(db_path: &Path) -> Result<Connection, BeadsError> {
-    let conn = Connection::open(db_path)?;
-    conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
-         PRAGMA foreign_keys = ON;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;",
-    )?;
-    Ok(conn)
 }

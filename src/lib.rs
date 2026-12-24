@@ -21,6 +21,7 @@
 
 pub mod beads;
 pub mod board;
+mod database;
 mod tool_call;
 
 use std::{path::PathBuf, sync::Arc};

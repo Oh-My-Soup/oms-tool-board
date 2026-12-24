@@ -11,6 +11,7 @@ use std::{
         Arc, Barrier,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
     time::Duration,
 };
 
@@ -1082,7 +1083,7 @@ fn test_7_beads_atomic_claim_contention_fails_closed_without_overwriting_assigne
     let mut winners = Vec::new();
     let mut rejections = 0_usize;
 
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let mut handles = Vec::new();
         for idx in 0..8 {
             let root = tmp.path().to_path_buf();
@@ -3138,4 +3139,39 @@ fn debug_output_of_agent_auth_redacts_secrets() {
     let sk_dbg = format!("{sk_auth:?}");
     assert!(!sk_dbg.contains("deadbeefcafebabe"), "{sk_dbg}");
     assert!(sk_dbg.contains("[REDACTED]"), "{sk_dbg}");
+}
+
+/// SQLite does not wait for other connections when it switches a new database to WAL mode.
+#[test]
+fn a_new_board_can_be_opened_many_times_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = Barrier::new(8);
+    for round in 0..50 {
+        let path = tmp.path().join(round.to_string());
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    BoardStore::open_for_workspace(&path).unwrap();
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn a_new_issue_database_can_be_opened_many_times_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = Barrier::new(8);
+    for round in 0..50 {
+        let path = tmp.path().join(round.to_string());
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    BeadsRepository::initialize(&path, None).unwrap();
+                });
+            }
+        });
+    }
 }

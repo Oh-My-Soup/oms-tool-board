@@ -18,9 +18,10 @@ use crate::{
         render::collapse_whitespace,
         schema::{
             BEADS_DDL, MIN_SUPPORTED_BEADS_SCHEMA_VERSION, NATIVE_BEADS_SCHEMA_VERSION,
-            ensure_issues_rev_column, has_issues_rev_column, open_sqlite_wal,
+            ensure_issues_rev_column, has_issues_rev_column,
         },
     },
+    database::open_sqlite_wal,
     tool_call::truncate_preview,
 };
 
