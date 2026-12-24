@@ -14,13 +14,16 @@ use oms_board_kernel::clock::{
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::board::{
-    blob::sha256_hex,
-    error::BoardError,
-    identity::{AgentAuth, AgentCredentials, VerifiedIdentity, verify_agent_auth},
-    memory::check_count,
-    schema::migrate,
-    scope::normalize_scope,
+use crate::{
+    board::{
+        blob::sha256_hex,
+        error::BoardError,
+        identity::{AgentAuth, AgentCredentials, VerifiedIdentity, verify_agent_auth},
+        memory::check_count,
+        schema::migrate,
+        scope::normalize_scope,
+    },
+    database::open_sqlite_wal,
 };
 
 /// Most scopes of one question about the board.
@@ -189,14 +192,7 @@ impl BoardStore {
                 fs::create_dir_all(parent)?;
             }
         }
-        let mut conn = Connection::open(&config.db_path)?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;",
-        )?;
+        let mut conn = open_sqlite_wal(&config.db_path)?;
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         migrate(&tx, config.workspace_root.as_deref())?;
