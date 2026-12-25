@@ -1,5 +1,5 @@
 //! Hierarchical multi-board mounting, `vis(c)` visibility scope resolution, symbol `alias_root`
-//! equivalence classes, and `board://<board>/<thread>` URI resolution (docs/board.md §1.13, §2).
+//! equivalence classes, and `board://<board>/<thread>` URI resolution.
 
 mod identity;
 mod uri;
@@ -25,7 +25,8 @@ use self::{
 use crate::board::{
     error::BoardError,
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
-    scope::{ensure_symbol_for_scope, normalize_scope},
+    moderation::{AgentPerm, enforce_agent_perm, enforce_and_record_tripcode_budget},
+    scope::{ensure_symbol_for_scope, normalize_scope, scopes_overlap_on_boards},
     store::{BoardStore, read_u64, to_db},
     turf::load_all_lock_rows,
 };
@@ -99,7 +100,15 @@ impl BoardMountTable {
         self.store.with_mutation_tx(
             AuthInput::Public(auth),
             &binding,
-            |tx, _agent, wm, _prev_wm, _now_ms| {
+            |tx, agent, wm, _prev_wm, now_ms| {
+                enforce_agent_perm(agent, AgentPerm::Garden)?;
+                enforce_and_record_tripcode_budget(
+                    tx,
+                    agent,
+                    self.store.config().rate_limit,
+                    wm,
+                    now_ms,
+                )?;
                 if let Some((_existing_path, existing_board_id)) = find_mount_in_conn(tx, dir_path)?
                 {
                     let existing_board = load_board_node(tx, existing_board_id)?;
@@ -163,7 +172,15 @@ impl BoardMountTable {
         self.store.with_mutation_tx(
             AuthInput::Public(auth),
             &binding,
-            |tx, _agent, wm, _prev_wm, _now_ms| {
+            |tx, agent, wm, _prev_wm, now_ms| {
+                enforce_agent_perm(agent, AgentPerm::Garden)?;
+                enforce_and_record_tripcode_budget(
+                    tx,
+                    agent,
+                    self.store.config().rate_limit,
+                    wm,
+                    now_ms,
+                )?;
                 let parent = load_board_node(tx, parent_board_id)?;
                 let key = format!("child:{}/{clean_name}", parent.key);
                 let board_id = if let Some(existing) = find_board_by_key_conn(tx, &key)? {
@@ -244,7 +261,7 @@ impl BoardMountTable {
             .with_snapshot(|tx| board_descendants_conn(tx, board_id))
     }
 
-    /// Visibility set `vis(c) = anc*(c) ∪ desc(c)` (docs/board.md §1.13).
+    /// Visibility set `vis(c) = anc*(c) ∪ desc(c)`.
     ///
     /// Sibling boards are NOT included in `vis(c)`.
     pub fn vis(&self, board_id: u64) -> Result<Vec<u64>, BoardError> {
@@ -297,7 +314,11 @@ impl BoardMountTable {
     }
 
     /// Merge two symbol alias classes (`alias_root`), enforcing Board Algebra T5 (refusing to
-    /// merge two classes that both carry live `DIBS` locks owned by different agents).
+    /// merge two classes whose overlapping live `DIBS` locks are held by different agents).
+    ///
+    /// Infers the target board from existing symbol rows when present, defaulting to root board
+    /// `1` when neither symbol exists yet. Use [`merge_alias_classes_on_board`](Self::merge_alias_classes_on_board)
+    /// to specify a non-root board explicitly.
     pub fn merge_alias_classes(
         &self,
         auth: &AgentAuth,
@@ -314,7 +335,67 @@ impl BoardMountTable {
             AuthInput::Public(auth),
             &binding,
             |tx, agent, wm, prev_wm, now_ms| {
-                merge_alias_classes_in_tx(tx, 1, &left, &right, &agent.handle, wm, prev_wm, now_ms)
+                enforce_agent_perm(agent, AgentPerm::Garden)?;
+                enforce_and_record_tripcode_budget(
+                    tx,
+                    agent,
+                    self.store.config().rate_limit,
+                    wm,
+                    now_ms,
+                )?;
+                let inferred_board_id = infer_alias_board_id(tx, &left, &right)?.unwrap_or(1);
+                merge_alias_classes_in_tx(
+                    tx,
+                    inferred_board_id,
+                    &left,
+                    &right,
+                    &agent.handle,
+                    wm,
+                    prev_wm,
+                    now_ms,
+                )
+            },
+        )
+    }
+
+    /// Merge two symbol alias classes (`alias_root`) on an explicit `board_id`, enforcing Board
+    /// Algebra T5 across directory, file, and symbol `DIBS` overlaps.
+    pub fn merge_alias_classes_on_board(
+        &self,
+        auth: &AgentAuth,
+        board_id: u64,
+        scope_left: &str,
+        scope_right: &str,
+    ) -> Result<u64, BoardError> {
+        let left = self.store.normalize_scope_str(scope_left)?;
+        let right = self.store.normalize_scope_str(scope_right)?;
+        let binding = SignedRequestBinding::for_store_op(
+            "merge_alias_classes_on_board",
+            &serde_json::json!({ "board_id": board_id, "left": left, "right": right }),
+        )?;
+        self.store.with_mutation_tx(
+            AuthInput::Public(auth),
+            &binding,
+            |tx, agent, wm, prev_wm, now_ms| {
+                enforce_agent_perm(agent, AgentPerm::Garden)?;
+                enforce_and_record_tripcode_budget(
+                    tx,
+                    agent,
+                    self.store.config().rate_limit,
+                    wm,
+                    now_ms,
+                )?;
+                let _ = load_board_node(tx, board_id)?;
+                merge_alias_classes_in_tx(
+                    tx,
+                    board_id,
+                    &left,
+                    &right,
+                    &agent.handle,
+                    wm,
+                    prev_wm,
+                    now_ms,
+                )
             },
         )
     }
@@ -644,9 +725,29 @@ pub(super) fn load_alias_class_scopes(
     Ok(scopes)
 }
 
+fn infer_alias_board_id(
+    conn: &Connection,
+    scope_left: &str,
+    scope_right: &str,
+) -> Result<Option<u64>, BoardError> {
+    for scope in [scope_left, scope_right] {
+        let board_id: Option<u64> = conn
+            .query_row(
+                "SELECT board_id FROM symbols WHERE canonical_scope = ?1",
+                params![scope],
+                |row| read_u64(row, 0),
+            )
+            .optional()?;
+        if let Some(bid) = board_id {
+            return Ok(Some(bid));
+        }
+    }
+    Ok(None)
+}
+
 /// Merge the `alias_root` equivalence classes of `scope_left` and `scope_right` inside a
-/// transaction, enforcing Board Algebra T5 (refusing to alias two classes that carry live `DIBS`
-/// locks owned by different agents).
+/// transaction, enforcing Board Algebra T5 (refusing to alias two classes whose overlapping live
+/// `DIBS` locks are held by different agents across directory, file, and symbol granularities).
 #[expect(
     clippy::too_many_arguments,
     reason = "internal transactional helper threading board, scopes, actor, and clock"
@@ -689,23 +790,49 @@ pub(super) fn merge_alias_classes_in_tx(
         return Ok(root_left);
     }
 
-    let mut class_scopes = BTreeSet::new();
-    for sc in load_alias_class_scopes(tx, scope_left)? {
-        class_scopes.insert(sc);
-    }
-    for sc in load_alias_class_scopes(tx, scope_right)? {
-        class_scopes.insert(sc);
-    }
+    let left_class = load_alias_class_scopes(tx, scope_left)?;
+    let right_class = load_alias_class_scopes(tx, scope_right)?;
     let lock_rows = load_all_lock_rows(tx, now_ms, prev_wm)?;
-    let mut live_owners = BTreeSet::new();
+
+    let mut left_owners_by_board: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let mut right_owners_by_board: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     for lock in &lock_rows {
-        if !lock.view.stale && class_scopes.contains(&lock.view.scope) {
-            live_owners.insert(lock.view.holder.clone());
+        if lock.view.stale {
+            continue;
+        }
+        if left_class
+            .iter()
+            .any(|sc| scopes_overlap_on_boards(&lock.view.scope, lock.board_id, sc, lock.board_id))
+        {
+            left_owners_by_board
+                .entry(lock.board_id)
+                .or_default()
+                .insert(lock.view.holder.clone());
+        }
+        if right_class
+            .iter()
+            .any(|sc| scopes_overlap_on_boards(&lock.view.scope, lock.board_id, sc, lock.board_id))
+        {
+            right_owners_by_board
+                .entry(lock.board_id)
+                .or_default()
+                .insert(lock.view.holder.clone());
         }
     }
-    if live_owners.len() > 1 {
+    let has_conflicting_owners = left_owners_by_board.iter().any(|(lock_bid, left_owners)| {
+        right_owners_by_board
+            .get(lock_bid)
+            .is_some_and(|right_owners| {
+                left_owners.iter().any(|left_owner| {
+                    right_owners
+                        .iter()
+                        .any(|right_owner| right_owner != left_owner)
+                })
+            })
+    });
+    if has_conflicting_owners {
         return Err(BoardError::PreconditionFailed(format!(
-            "cannot alias `{scope_left}` with `{scope_right}`: both classes carry live DIBS locks held by different agents"
+            "cannot alias `{scope_left}` with `{scope_right}`: both classes carry overlapping live DIBS locks held by different agents"
         )));
     }
 

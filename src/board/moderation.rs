@@ -3,6 +3,7 @@
 //! enforcement (`CS-37`).
 
 mod budget;
+mod rfc;
 
 use std::collections::BTreeSet;
 
@@ -10,32 +11,34 @@ use ed25519_dalek::VerifyingKey;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-pub(super) use self::budget::enforce_and_record_tripcode_budget;
-pub use self::budget::{
-    DEFAULT_RATE_LIMIT_MAX_POSTS, DEFAULT_RATE_LIMIT_WINDOW_MS, MAX_RATE_LIMIT_EVENTS_PER_AGENT,
-    TripcodeBudget, TripcodeRateLimitConfig,
+pub(super) use self::rfc::{
+    RfcCommitContext, commit_rfc_in_tx, find_active_grant_for_agent,
+    rfc_requires_moderator_signoff, validate_rfc_action,
+};
+pub use self::{
+    budget::{
+        DEFAULT_RATE_LIMIT_MAX_POSTS, DEFAULT_RATE_LIMIT_WINDOW_MS,
+        MAX_RATE_LIMIT_EVENTS_PER_AGENT, TripcodeBudget, TripcodeRateLimitConfig,
+    },
+    rfc::{DEFAULT_GRANT_VALIDITY_MS, RfcGrant},
 };
 use crate::board::{
     claim::recompute_claim_standing,
     error::BoardError,
-    hierarchy::load_alias_class_scopes,
     identity::derive_tripcode_handle,
+    memory::purge_post_memory,
     post::{
         PostRequest,
         draft::{PostDraft, PostSite},
         load_post_from_conn, parse_typed_numeric_ref,
     },
     post_type::PostType,
-    scope::scopes_overlap_on_boards,
+    scope::is_lockable_scope,
     store::{AgentRow, BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
-    turf::DEFAULT_DIBS_TTL_MS,
 };
 
-/// Default validity window of a persisted RFC `write` / `delete` grant (4 hours, docs/board.md §1.15).
-pub const DEFAULT_GRANT_VALIDITY_MS: u64 = 4 * 3_600_000;
-
-/// Capability flags governed by maintainer `CHMOD` posts (docs/board.md §1.14).
+/// Capability flags governed by maintainer `CHMOD` posts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentPerm {
@@ -112,23 +115,6 @@ pub fn parse_agent_perms(csv: &str) -> Vec<AgentPerm> {
     out.into_iter().collect()
 }
 
-/// Persisted RFC write/delete grant stored in the SQLite `grants` table (docs/board.md §1.10, §4.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RfcGrant {
-    pub id: u64,
-    pub agent_id: u64,
-    pub agent_handle: String,
-    pub board_id: u64,
-    pub scope: String,
-    /// `"write"` or `"delete"`.
-    pub kind: String,
-    pub from_ms: u64,
-    pub until_ms: u64,
-    pub rfc_id: u64,
-    pub granted_by: String,
-    pub watermark: u64,
-}
-
 /// Verify that `agent` holds registered moderator authority backed by a valid Ed25519 tripcode.
 fn verify_moderator_authority(agent: &AgentRow, op_label: &str) -> Result<(), BoardError> {
     if !agent.is_moderator {
@@ -166,6 +152,18 @@ fn verify_moderator_authority(agent: &AgentRow, op_label: &str) -> Result<(), Bo
     Ok(())
 }
 
+/// Enforce sliding-window rate limits and optional finite budget for `agent` inside a mutation
+/// transaction (`CS-37`).
+pub(super) fn enforce_and_record_tripcode_budget(
+    tx: &Transaction<'_>,
+    agent: &AgentRow,
+    defaults: TripcodeRateLimitConfig,
+    wm: u64,
+    now_ms: u64,
+) -> Result<(), BoardError> {
+    budget::enforce_and_record_tripcode_budget(tx, agent, defaults, wm, now_ms)
+}
+
 /// Check that `agent` holds `required` capability.
 pub(super) fn enforce_agent_perm(agent: &AgentRow, required: AgentPerm) -> Result<(), BoardError> {
     if !agent.perms.contains(&required) {
@@ -192,6 +190,7 @@ pub(super) fn enforce_post_permission(
         | PostType::DropDibs
         | PostType::Concern
         | PostType::Rfc
+        | PostType::Lgtm
         | PostType::Nack
         | PostType::Halt => AgentPerm::Turf,
         PostType::Xref
@@ -261,17 +260,22 @@ pub(super) fn draft_moderation_post(
                     "PURGE requires non-empty `reason`".into(),
                 ));
             }
-            let target_post = load_post_from_conn(tx, target_post_id)?;
-            let already_purged: bool = tx.query_row(
-                "SELECT purged FROM posts WHERE id = ?1",
-                params![to_db(target_post_id)],
-                |row| Ok(row.get::<_, i64>(0)? != 0),
-            )?;
+            let already_purged: bool = tx
+                .query_row(
+                    "SELECT purged FROM posts WHERE id = ?1",
+                    params![to_db(target_post_id)],
+                    |row| Ok(row.get::<_, i64>(0)? != 0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    BoardError::NotFound(format!("post {target_post_id} does not exist"))
+                })?;
             if already_purged {
                 return Err(BoardError::PreconditionFailed(format!(
                     "post {target_post_id} is already purged"
                 )));
             }
+            let target_post = load_post_from_conn(tx, target_post_id)?;
             implied_mentions.push(target_post.author_handle);
             (Some("post".to_owned()), Some(target_post.id))
         }
@@ -335,11 +339,16 @@ pub(super) fn draft_moderation_post(
 
         PostType::Signoff => {
             if let Some(rid) = req.rfc_id {
-                let (phase, proposer_handle, rfc_scope): (String, String, String) = tx
+                let (phase, proposer_handle, rfc_scope, rfc_action): (
+                    String,
+                    String,
+                    String,
+                    String,
+                ) = tx
                     .query_row(
-                        "SELECT phase, proposer_handle, scope FROM rfcs WHERE id = ?1",
+                        "SELECT phase, proposer_handle, scope, action FROM rfcs WHERE id = ?1",
                         params![to_db(rid)],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()?
                     .ok_or_else(|| BoardError::NotFound(format!("RFC {rid} not found")))?;
@@ -348,8 +357,16 @@ pub(super) fn draft_moderation_post(
                         "SIGNOFF requires an open RFC; RFC {rid} is `{phase}`"
                     )));
                 }
+                if let Some(transfer_target) = rfc_action.strip_prefix("transfer:") {
+                    if !is_lockable_scope(&rfc_scope) {
+                        return Err(BoardError::PreconditionFailed(format!(
+                            "RFC transfer scope `{rfc_scope}` is not lockable"
+                        )));
+                    }
+                    let _ = resolve_target_agent(tx, transfer_target)?;
+                }
                 let beneficiary = match req.target.as_deref() {
-                    Some(raw) => Some(resolve_target_agent(tx, raw)?.1),
+                    Some(raw) => Some(resolve_target_agent(tx, raw)?),
                     None => None,
                 };
                 rfc_id_col = Some(rid);
@@ -357,9 +374,18 @@ pub(super) fn draft_moderation_post(
                 if !scopes.contains(&rfc_scope) {
                     scopes.push(rfc_scope);
                 }
-                extra_json = serde_json::json!({
-                    "beneficiary": beneficiary,
-                });
+                extra_json = match &beneficiary {
+                    Some((ben_id, ben_handle)) => {
+                        implied_mentions.push(ben_handle.clone());
+                        serde_json::json!({
+                            "beneficiary_id": ben_id,
+                            "beneficiary": ben_handle,
+                        })
+                    }
+                    None => serde_json::json!({
+                        "beneficiary": serde_json::Value::Null,
+                    }),
+                };
                 implied_mentions.push(proposer_handle);
                 (Some("rfc".to_owned()), Some(rid))
             } else if let Some(ask_pid) = req.target_post_id {
@@ -449,6 +475,7 @@ pub(super) fn apply_moderation_effects(
                     to_db(target_pid),
                 ],
             )?;
+            purge_post_memory(tx, target_pid)?;
 
             let mut affected_claims = BTreeSet::new();
             if let Some(cid) = target.claim_id {
@@ -542,6 +569,20 @@ pub(super) fn apply_moderation_effects(
 
         PostType::Signoff => {
             if let Some(rid) = draft.rfc_id {
+                let beneficiary = match (
+                    draft
+                        .extra_json
+                        .get("beneficiary_id")
+                        .and_then(serde_json::Value::as_u64),
+                    draft
+                        .extra_json
+                        .get("beneficiary")
+                        .and_then(serde_json::Value::as_str),
+                ) {
+                    (Some(ben_id), Some(ben_handle)) => Some((ben_id, ben_handle.to_owned())),
+                    (None, Some(ben_handle)) => Some(resolve_target_agent(tx, ben_handle)?),
+                    _ => None,
+                };
                 tx.execute(
                     "INSERT OR REPLACE INTO rfc_acks (rfc_id, agent_id, agent_handle, kind, post_id, reason, watermark)
                      VALUES (?1, ?2, ?3, 'signoff', ?4, ?5, ?6)",
@@ -556,12 +597,17 @@ pub(super) fn apply_moderation_effects(
                 )?;
                 commit_rfc_in_tx(
                     tx,
-                    rid,
-                    site.board_id,
-                    &agent.handle,
-                    post_id,
-                    site.wm,
-                    site.now_ms,
+                    &RfcCommitContext {
+                        rfc_id: rid,
+                        fallback_board_id: site.board_id,
+                        committer: agent,
+                        via_signoff: true,
+                        beneficiary,
+                        ack_post_id: post_id,
+                        wm: site.wm,
+                        prev_wm: site.prev_wm,
+                        now_ms: site.now_ms,
+                    },
                 )?;
             } else if let Some(ask_pid) = draft.target_id {
                 tx.execute(
@@ -583,180 +629,7 @@ pub(super) fn apply_moderation_effects(
     Ok(())
 }
 
-/// Commit an open RFC inside the active transaction, recording its `rulings` row, applying turf
-/// lock effects (`release` / `transfer`), and persisting an RFC grant in the SQLite `grants` table
-/// when `action` is `"write"` or `"delete"`.
-pub(super) fn commit_rfc_in_tx(
-    tx: &Transaction<'_>,
-    rfc_id: u64,
-    fallback_board_id: u64,
-    granted_by_handle: &str,
-    ack_post_id: u64,
-    wm: u64,
-    now_ms: u64,
-) -> Result<(), BoardError> {
-    let (proposer_id, proposer_handle, rfc_board_id, thread_id, rfc_scope, rfc_action): (
-        u64,
-        String,
-        u64,
-        u64,
-        String,
-        String,
-    ) = tx.query_row(
-        "SELECT proposer_id, proposer_handle, board_id, thread_id, scope, action
-         FROM rfcs WHERE id = ?1",
-        params![to_db(rfc_id)],
-        |row| {
-            Ok((
-                read_u64(row, 0)?,
-                row.get(1)?,
-                read_u64(row, 2)?,
-                read_u64(row, 3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        },
-    )?;
-
-    let effective_board_id = if rfc_board_id > 0 {
-        rfc_board_id
-    } else {
-        fallback_board_id
-    };
-
-    tx.execute(
-        "UPDATE rfcs SET phase = 'committed' WHERE id = ?1",
-        params![to_db(rfc_id)],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO rulings (rfc_id, board_id, scope, action, rationale_json, watermark)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            to_db(rfc_id),
-            to_db(effective_board_id),
-            rfc_scope,
-            rfc_action,
-            serde_json::json!([ack_post_id]).to_string(),
-            to_db(wm),
-        ],
-    )?;
-
-    match rfc_action.as_str() {
-        "write" | "delete" => {
-            let until_ms = now_ms.saturating_add(DEFAULT_GRANT_VALIDITY_MS);
-            tx.execute(
-                "INSERT INTO grants (agent_id, agent_handle, board_id, scope, kind, from_ms, until_ms, rfc_id, granted_by_handle, watermark)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    to_db(proposer_id),
-                    proposer_handle,
-                    to_db(effective_board_id),
-                    rfc_scope,
-                    rfc_action,
-                    to_db(now_ms),
-                    to_db(until_ms),
-                    to_db(rfc_id),
-                    granted_by_handle,
-                    to_db(wm),
-                ],
-            )?;
-        }
-        "release" => {
-            tx.execute(
-                "DELETE FROM dibs_locks WHERE scope = ?1 AND board_id = ?2",
-                params![rfc_scope, to_db(effective_board_id)],
-            )?;
-        }
-        other => {
-            if let Some(target_raw) = other.strip_prefix("transfer:") {
-                let (recipient_id, recipient_handle) = resolve_target_agent(tx, target_raw)?;
-                let expires_at_ms = now_ms.saturating_add(DEFAULT_DIBS_TTL_MS);
-                tx.execute(
-                    "INSERT INTO dibs_locks (scope, board_id, holder_id, holder_handle, thread_id, post_id, expires_at_ms, expires_at_watermark, watermark)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
-                     ON CONFLICT(scope) DO UPDATE SET
-                        board_id = excluded.board_id,
-                        holder_id = excluded.holder_id,
-                        holder_handle = excluded.holder_handle,
-                        thread_id = excluded.thread_id,
-                        post_id = excluded.post_id,
-                        expires_at_ms = excluded.expires_at_ms,
-                        expires_at_watermark = NULL,
-                        watermark = excluded.watermark",
-                    params![
-                        rfc_scope,
-                        to_db(effective_board_id),
-                        to_db(recipient_id),
-                        recipient_handle,
-                        to_db(thread_id),
-                        to_db(ack_post_id),
-                        to_db(expires_at_ms),
-                        to_db(wm),
-                    ],
-                )?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Look up an active persisted RFC grant (`write` or `delete`) for `agent_id` covering
-/// `target_scope` (or any of its `alias_root` equivalents) on `board_id` at `now_ms`.
-pub(super) fn find_active_grant_for_agent(
-    conn: &Connection,
-    agent_id: u64,
-    board_id: u64,
-    target_scope: &str,
-    now_ms: u64,
-) -> Result<Option<RfcGrant>, BoardError> {
-    let aliases = load_alias_class_scopes(conn, target_scope)?;
-    let mut stmt = conn.prepare(
-        "SELECT id, agent_id, agent_handle, board_id, scope, kind, from_ms, until_ms, rfc_id, granted_by_handle, watermark
-         FROM grants
-         WHERE agent_id = ?1 AND from_ms <= ?2 AND until_ms > ?2
-         ORDER BY until_ms DESC, id DESC",
-    )?;
-    let grants = stmt
-        .query_map(params![to_db(agent_id), to_db(now_ms)], map_grant_row)?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    for grant in grants {
-        if aliases.iter().any(|candidate| {
-            scopes_overlap_on_boards(&grant.scope, grant.board_id, candidate, board_id)
-        }) {
-            return Ok(Some(grant));
-        }
-    }
-    Ok(None)
-}
-
 impl BoardStore {
-    /// List persisted RFC `write` / `delete` grants from the SQLite `grants` table.
-    pub fn list_grants(
-        &self,
-        agent_handle: Option<&str>,
-        active_only: bool,
-    ) -> Result<Vec<RfcGrant>, BoardError> {
-        self.with_snapshot(|tx| {
-            let now_ms = self.now_ms(tx)?;
-            let mut stmt = tx.prepare(
-                "SELECT id, agent_id, agent_handle, board_id, scope, kind, from_ms, until_ms, rfc_id, granted_by_handle, watermark
-                 FROM grants
-                 WHERE (?1 IS NULL OR agent_handle = ?1)
-                   AND (?2 = 0 OR (from_ms <= ?3 AND until_ms > ?3))
-                 ORDER BY id ASC",
-            )?;
-            let rows = stmt
-                .query_map(
-                    params![agent_handle, i64::from(active_only), to_db(now_ms)],
-                    map_grant_row,
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-    }
-
     /// Inspect the active permission set stored for `handle`.
     pub fn agent_perms(&self, handle: &str) -> Result<Vec<AgentPerm>, BoardError> {
         self.with_snapshot(|tx| {
@@ -772,22 +645,6 @@ impl BoardStore {
             Ok(parse_agent_perms(&csv))
         })
     }
-}
-
-fn map_grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RfcGrant> {
-    Ok(RfcGrant {
-        id: read_u64(row, 0)?,
-        agent_id: read_u64(row, 1)?,
-        agent_handle: row.get(2)?,
-        board_id: read_u64(row, 3)?,
-        scope: row.get(4)?,
-        kind: row.get(5)?,
-        from_ms: read_u64(row, 6)?,
-        until_ms: read_u64(row, 7)?,
-        rfc_id: read_u64(row, 8)?,
-        granted_by: row.get(9)?,
-        watermark: read_u64(row, 10)?,
-    })
 }
 
 fn resolve_target_agent(conn: &Connection, raw_target: &str) -> Result<(u64, String), BoardError> {

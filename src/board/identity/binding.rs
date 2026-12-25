@@ -262,6 +262,17 @@ impl SignedRequestBinding {
         )
     }
 
+    /// Binding for
+    /// [`BoardWriteGuard::may_write_authenticated`](crate::board::BoardWriteGuard::may_write_authenticated).
+    pub fn write_guard_may_write(path: &str) -> Result<Self, BoardError> {
+        Self::for_store_op(
+            "write_guard_may_write",
+            &json!({
+                "path": path.trim(),
+            }),
+        )
+    }
+
     /// Binding for [`BoardStore::cast_vote`](crate::board::BoardStore::cast_vote).
     pub fn cast_vote(request: &VoteRequest) -> Result<Self, BoardError> {
         Self::for_store_op("vote", &serde_json::to_value(request)?)

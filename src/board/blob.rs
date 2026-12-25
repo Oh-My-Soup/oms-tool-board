@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::board::{
     error::BoardError,
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    moderation::{AgentPerm, enforce_agent_perm, enforce_and_record_tripcode_budget},
     store::BoardStore,
 };
 
@@ -58,7 +59,9 @@ impl BoardStore {
         };
 
         let binding = SignedRequestBinding::put_blob(bytes, mime_clean)?;
-        self.with_mutation_tx(auth, &binding, |tx, _agent, wm, _prev_wm, _now_ms| {
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Post)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
             tx.execute(
                 "INSERT OR IGNORE INTO blobs (hash, size, mime, data, watermark)
                  VALUES (?1, ?2, ?3, ?4, ?5)",

@@ -57,7 +57,7 @@ pub struct BoardIdentity {
 }
 
 /// Normalize a Git remote URL so HTTPS, SSH, SCP, and `.git`-suffixed variants hash to the same
-/// stable board key (faithful to `docs/board.md` §2 & `boards.ts`).
+/// stable board key.
 pub fn normalize_remote_url(raw_url: &str) -> String {
     let mut value = raw_url.trim().to_owned();
     if !value.contains("://") {
@@ -297,9 +297,11 @@ fn read_bounded_text(path: &Path) -> Result<String, BoardError> {
 }
 
 pub(super) fn resolve_dir(dir: &Path) -> Result<PathBuf, BoardError> {
-    match fs::canonicalize(dir) {
+    match oms_platform_user::canonicalize(dir) {
         Ok(canon) => Ok(canon),
-        Err(_) => path::absolute(dir).map_err(BoardError::Io),
+        Err(_) => path::absolute(dir)
+            .map(|abs| oms_platform_user::shell_path(&abs))
+            .map_err(BoardError::Io),
     }
 }
 

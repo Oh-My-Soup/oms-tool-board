@@ -7,22 +7,19 @@ use oms_board_kernel::{
     clock::AgentId as KernelAgentId,
     turf::{TurfScope as KernelTurfScope, WriteGateDecision as KernelWriteGateDecision},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
-    hierarchy::{
-        board_ancestors_conn, find_mount_in_conn, load_alias_class_scopes,
-        relative_path_scope_in_conn,
-    },
-    identity::AgentAuth,
+    hierarchy::{find_mount_in_conn, relative_path_scope_in_conn},
+    identity::{AgentAuth, SignedRequestBinding},
     moderation::{RfcGrant, find_active_grant_for_agent},
     scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
     store::{BoardStore, read_clock_watermark_conn, read_u64},
     turf::{
-        WriteBlockReason, build_kernel_governance_state, load_active_halt_rows,
-        load_active_hold_rows, load_all_lock_rows, matching_halts_for_target,
+        WriteBlockReason, build_kernel_governance_state, load_active_hold_rows, load_all_lock_rows,
+        matching_halts_with_ancestors_and_aliases,
     },
 };
 
@@ -132,7 +129,7 @@ impl BoardWriteGuard {
         self
     }
 
-    /// Toggle turf enforcement (`false` mirrors upstream `board.enforceTurf = false`).
+    /// Toggle turf lock/concern enforcement while preserving emergency `HALT` and ban hard stops.
     pub fn with_enforce_turf(mut self, enforce: bool) -> Self {
         self.enforce_turf = enforce;
         self
@@ -146,7 +143,7 @@ impl BoardWriteGuard {
     /// Evaluate whether `caller_tripcode` (e.g. `"worker!8f3a1c2b"`) may mutate `path`.
     ///
     /// Resolves `path` against registered board mounts (`BoardMountTable`) when inside a mounted
-    /// board, falling back to `store`'s workspace root on board `1`.
+    /// board, falling back to `store`'s workspace root on board `1`, all within one snapshot.
     pub fn may_write(
         &self,
         path: impl AsRef<Path>,
@@ -154,8 +151,19 @@ impl BoardWriteGuard {
     ) -> Result<WriteGuardDecision, BoardError> {
         let caller = validate_caller_tripcode(caller_tripcode)?;
         let raw_path = path.as_ref();
-        let (board_id, target_scope) = self.resolve_path_target(raw_path)?;
-        self.evaluate(board_id, target_scope, caller)
+        self.store.with_snapshot(|tx| {
+            let (board_id, target_scope) = self.resolve_path_target_in_conn(tx, raw_path)?;
+            let (caller_id_opt, is_moderator, is_banned) = lookup_agent_flags_in_conn(tx, &caller)?;
+            self.evaluate_in_conn(
+                tx,
+                board_id,
+                target_scope,
+                caller,
+                caller_id_opt,
+                is_moderator,
+                is_banned,
+            )
+        })
     }
 
     /// Evaluate whether `caller_tripcode` may mutate a canonical or raw board scope string
@@ -168,20 +176,55 @@ impl BoardWriteGuard {
         let caller = validate_caller_tripcode(caller_tripcode)?;
         let target_scope = self.store.normalize_scope_str(raw_scope)?;
         let board_id = parse_board_scope_id(&target_scope).unwrap_or(1);
-        self.evaluate(board_id, target_scope, caller)
+        self.store.with_snapshot(|tx| {
+            let (caller_id_opt, is_moderator, is_banned) = lookup_agent_flags_in_conn(tx, &caller)?;
+            self.evaluate_in_conn(
+                tx,
+                board_id,
+                target_scope,
+                caller,
+                caller_id_opt,
+                is_moderator,
+                is_banned,
+            )
+        })
     }
 
-    /// Cryptographically authenticate `auth` and evaluate whether the caller may mutate `path`.
+    /// Cryptographically authenticate `auth` with a path-bound request
+    /// ([`SignedRequestBinding::write_guard_may_write`]) and evaluate whether the caller may
+    /// mutate `path` in one atomic snapshot.
     pub fn may_write_authenticated(
         &self,
         path: impl AsRef<Path>,
         auth: &AgentAuth,
     ) -> Result<WriteGuardDecision, BoardError> {
-        let who = self.store.whoami(auth)?;
-        self.may_write(path, &who.handle)
+        let raw_path = path.as_ref();
+        let normalized_path = oms_platform_user::shell_path(raw_path);
+        let path_binding = normalized_path.to_string_lossy();
+        let binding = SignedRequestBinding::write_guard_may_write(&path_binding)?;
+        self.store.with_authenticated_snapshot(
+            auth,
+            &binding,
+            |tx, caller_handle, caller_id_opt, is_moderator, is_banned| {
+                let (board_id, target_scope) = self.resolve_path_target_in_conn(tx, raw_path)?;
+                self.evaluate_in_conn(
+                    tx,
+                    board_id,
+                    target_scope,
+                    caller_handle.to_owned(),
+                    caller_id_opt,
+                    is_moderator,
+                    is_banned,
+                )
+            },
+        )
     }
 
-    fn resolve_path_target(&self, raw_path: &Path) -> Result<(u64, String), BoardError> {
+    fn resolve_path_target_in_conn(
+        &self,
+        conn: &Connection,
+        raw_path: &Path,
+    ) -> Result<(u64, String), BoardError> {
         let raw_str = raw_path.to_string_lossy();
         if raw_str.starts_with("path:")
             || raw_str.starts_with("sym:")
@@ -193,15 +236,10 @@ impl BoardWriteGuard {
             return Ok((board_id, normalized));
         }
 
-        let mounted = self.store.with_snapshot(|tx| {
-            let Some((_mount_path, board_id)) = find_mount_in_conn(tx, raw_path)? else {
-                return Ok(None);
-            };
-            let rel_scope = relative_path_scope_in_conn(tx, board_id, raw_path)?;
-            Ok(rel_scope.map(|scope| (board_id, scope)))
-        })?;
-        if let Some((board_id, scope)) = mounted {
-            return Ok((board_id, scope));
+        if let Some((_mount_path, board_id)) = find_mount_in_conn(conn, raw_path)? {
+            if let Some(scope) = relative_path_scope_in_conn(conn, board_id, raw_path)? {
+                return Ok((board_id, scope));
+            }
         }
 
         let normalized = self.store.normalize_scope_str(&raw_str)?;
@@ -209,134 +247,91 @@ impl BoardWriteGuard {
         Ok((board_id, normalized))
     }
 
-    fn evaluate(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-snapshot evaluator receiving resolved path and agent flags"
+    )]
+    fn evaluate_in_conn(
         &self,
+        tx: &Connection,
         board_id: u64,
         target_scope: String,
         caller: String,
+        caller_id_opt: Option<u64>,
+        is_moderator: bool,
+        is_banned: bool,
     ) -> Result<WriteGuardDecision, BoardError> {
-        self.store.with_snapshot(|tx| {
-            let now_ms = self.store.now_ms(tx)?;
-            let wm = read_clock_watermark_conn(tx)?;
+        let now_ms = self.store.now_ms(tx)?;
+        let wm = read_clock_watermark_conn(tx)?;
 
-            let caller_row: Option<(u64, bool, bool)> = tx
-                .query_row(
-                    "SELECT id, is_moderator, banned FROM agents WHERE handle = ?1",
-                    params![caller],
-                    |row| {
-                        Ok((
-                            read_u64(row, 0)?,
-                            row.get::<_, i64>(1)? != 0,
-                            row.get::<_, i64>(2)? != 0,
-                        ))
-                    },
-                )
-                .optional()?;
+        let mut block_reasons = Vec::new();
+        let mut warnings = Vec::new();
+        let mut reasons = Vec::new();
+        let mut hard_stop = false;
 
-            let (caller_id_opt, is_moderator, is_banned) = match caller_row {
-                Some((id, is_mod, banned)) => (Some(id), is_mod, banned),
-                None => (None, false, false),
-            };
+        if is_banned {
+            hard_stop = true;
+            reasons.push(format!("Agent `{caller}` is banned."));
+            block_reasons.push(WriteBlockReason::AgentBanned {
+                handle: caller.clone(),
+            });
+        }
 
-            let mut block_reasons = Vec::new();
-            let mut warnings = Vec::new();
-            let mut reasons = Vec::new();
-            let mut hard_stop = false;
+        // 1. Always validate `board_id` existence and enforce emergency HALT hard stops across
+        //    scope aliases and ancestor boards, even when `enforce_turf == false` (`CS-33`, `CS-34`).
+        let (candidate_scopes, matching_halts) =
+            matching_halts_with_ancestors_and_aliases(tx, &caller, &target_scope, board_id)?;
 
-            if is_banned {
-                hard_stop = true;
-                reasons.push(format!("Agent `{caller}` is banned."));
-                block_reasons.push(WriteBlockReason::AgentBanned {
-                    handle: caller.clone(),
+        let lock_rows = if self.enforce_turf {
+            load_all_lock_rows(tx, now_ms, wm)?
+        } else {
+            Vec::new()
+        };
+        let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
+        let target_turf = scope_to_turf_scope(&target_scope, board_id)
+            .unwrap_or(KernelTurfScope::WholeBoard { board_id });
+        let kernel_decision = gov.evaluate_may_write(
+            KernelAgentId::new(caller_id_opt.unwrap_or(0)),
+            is_moderator,
+            target_turf,
+        );
+
+        if matches!(kernel_decision, KernelWriteGateDecision::BlockedByHalt) {
+            hard_stop = true;
+            for halt in &matching_halts {
+                let detail = match &halt.view.reason {
+                    Some(halt_reason) => format!(
+                        "HARD STOP: active HALT on `{}` by `{}`: {halt_reason}",
+                        halt.view.scope, halt.view.halted_by
+                    ),
+                    None => format!(
+                        "HARD STOP: active HALT on `{}` by `{}`",
+                        halt.view.scope, halt.view.halted_by
+                    ),
+                };
+                reasons.push(detail);
+                block_reasons.push(WriteBlockReason::BlockedByHalt {
+                    scope: halt.view.scope.clone(),
+                    halted_by: halt.view.halted_by.clone(),
+                    reason: halt.view.reason.clone(),
+                    halt_post_id: halt.view.post_id,
                 });
             }
+        }
 
-            if !self.enforce_turf && !is_banned {
-                return Ok(WriteGuardDecision {
-                    outcome: WriteGuardOutcome::Allow,
-                    allowed: true,
-                    hard_stop: false,
-                    caller,
-                    board_id,
-                    target_scope,
-                    block_reasons,
-                    warnings,
-                    active_grant: None,
-                    reasons,
-                    watermark: wm,
-                });
-            }
-
-            let candidate_scopes = load_alias_class_scopes(tx, &target_scope)?;
-            let ancestor_boards = board_ancestors_conn(tx, board_id).unwrap_or_else(|_| vec![board_id]);
-
-            // 1. Emergency HALT hard-stop check across scope aliases and ancestor boards.
-            let active_halts = load_active_halt_rows(tx)?;
-            let mut matching_halts = Vec::new();
-            for candidate in &candidate_scopes {
-                for halt in matching_halts_for_target(&active_halts, &caller, candidate, board_id) {
-                    if !matching_halts
-                        .iter()
-                        .any(|existing: &crate::board::turf::HaltRow| existing.view.id == halt.view.id)
-                    {
-                        matching_halts.push(halt);
-                    }
-                }
-            }
-            for &anc_board_id in &ancestor_boards {
-                let board_scope = format!("board:{anc_board_id}");
-                for halt in
-                    matching_halts_for_target(&active_halts, &caller, &board_scope, anc_board_id)
-                {
-                    if !matching_halts
-                        .iter()
-                        .any(|existing: &crate::board::turf::HaltRow| existing.view.id == halt.view.id)
-                    {
-                        matching_halts.push(halt);
-                    }
-                }
-            }
-
-            let lock_rows = load_all_lock_rows(tx, now_ms, wm)?;
-            let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
-            let target_turf = scope_to_turf_scope(&target_scope, board_id)
-                .unwrap_or(KernelTurfScope::WholeBoard { board_id });
-            let kernel_decision = gov.evaluate_may_write(
-                KernelAgentId::new(caller_id_opt.unwrap_or(0)),
-                is_moderator,
-                target_turf,
-            );
-
-            if matches!(kernel_decision, KernelWriteGateDecision::BlockedByHalt) {
-                hard_stop = true;
-                for halt in &matching_halts {
-                    let detail = match &halt.view.reason {
-                        Some(halt_reason) => format!(
-                            "HARD STOP: active HALT on `{}` by `{}`: {halt_reason}",
-                            halt.view.scope, halt.view.halted_by
-                        ),
-                        None => format!(
-                            "HARD STOP: active HALT on `{}` by `{}`",
-                            halt.view.scope, halt.view.halted_by
-                        ),
-                    };
-                    reasons.push(detail);
-                    block_reasons.push(WriteBlockReason::BlockedByHalt {
-                        scope: halt.view.scope.clone(),
-                        halted_by: halt.view.halted_by.clone(),
-                        reason: halt.view.reason.clone(),
-                        halt_post_id: halt.view.post_id,
-                    });
-                }
-            }
-
+        let active_grant = if self.enforce_turf {
             // 2. Exclusive foreign DIBS turf locks across scope aliases and directory prefixes.
             let mut reported_dibs = false;
             for lock in &lock_rows {
                 if !lock.view.stale
                     && lock.view.holder != caller
                     && candidate_scopes.iter().any(|candidate| {
-                        scopes_overlap_on_boards(&lock.view.scope, lock.board_id, candidate, board_id)
+                        scopes_overlap_on_boards(
+                            &lock.view.scope,
+                            lock.board_id,
+                            candidate,
+                            board_id,
+                        )
                     })
                 {
                     reported_dibs = true;
@@ -390,13 +385,13 @@ impl BoardWriteGuard {
                 })
                 .collect();
 
-            let active_grant = if let Some(agent_id) = caller_id_opt {
+            let grant = if let Some(agent_id) = caller_id_opt {
                 find_active_grant_for_agent(tx, agent_id, board_id, &target_scope, now_ms)?
             } else {
                 None
             };
 
-            if !foreign_holds.is_empty() && active_grant.is_none() {
+            if !foreign_holds.is_empty() && grant.is_none() {
                 for hold in foreign_holds {
                     match self.concern_mode {
                         ConcernEnforcementMode::Advisory => {
@@ -427,30 +422,56 @@ impl BoardWriteGuard {
                     }
                 }
             }
+            grant
+        } else {
+            None
+        };
 
-            let (outcome, allowed) = if !block_reasons.is_empty() {
-                (WriteGuardOutcome::Deny, false)
-            } else if !warnings.is_empty() {
-                (WriteGuardOutcome::Warn, true)
-            } else {
-                (WriteGuardOutcome::Allow, true)
-            };
+        let (outcome, allowed) = if !block_reasons.is_empty() {
+            (WriteGuardOutcome::Deny, false)
+        } else if !warnings.is_empty() {
+            (WriteGuardOutcome::Warn, true)
+        } else {
+            (WriteGuardOutcome::Allow, true)
+        };
 
-            Ok(WriteGuardDecision {
-                outcome,
-                allowed,
-                hard_stop,
-                caller,
-                board_id,
-                target_scope,
-                block_reasons,
-                warnings,
-                active_grant,
-                reasons,
-                watermark: wm,
-            })
+        Ok(WriteGuardDecision {
+            outcome,
+            allowed,
+            hard_stop,
+            caller,
+            board_id,
+            target_scope,
+            block_reasons,
+            warnings,
+            active_grant,
+            reasons,
+            watermark: wm,
         })
     }
+}
+
+fn lookup_agent_flags_in_conn(
+    conn: &Connection,
+    caller: &str,
+) -> Result<(Option<u64>, bool, bool), BoardError> {
+    let row: Option<(u64, bool, bool)> = conn
+        .query_row(
+            "SELECT id, is_moderator, banned FROM agents WHERE handle = ?1",
+            params![caller],
+            |row| {
+                Ok((
+                    read_u64(row, 0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match row {
+        Some((id, is_mod, banned)) => (Some(id), is_mod, banned),
+        None => (None, false, false),
+    })
 }
 
 fn validate_caller_tripcode(raw: &str) -> Result<String, BoardError> {

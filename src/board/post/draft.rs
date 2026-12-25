@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::board::{
     claim::insert_claim_in_tx,
     error::BoardError,
-    moderation::draft_moderation_post,
+    moderation::{draft_moderation_post, validate_rfc_action},
     post::{
         MAX_COMMENT_DEPTH, PostRequest, load_post_from_conn, parse_typed_numeric_ref,
         require_post_exists,
@@ -23,7 +23,7 @@ use crate::board::{
     scope::is_lockable_scope,
     store::{AgentRow, BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
-    turf::{DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS},
+    turf::{DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, matching_halts_with_ancestors_and_aliases},
 };
 
 /// Place in the board and on the clock where one post is written.
@@ -548,6 +548,7 @@ impl BoardStore {
                                 .into(),
                         )
                     })?;
+                validate_rfc_action(action)?;
                 let window_ms = req.window_ms.unwrap_or(60_000);
                 if window_ms == 0 {
                     return Err(BoardError::InvalidArgument(
@@ -574,11 +575,25 @@ impl BoardStore {
                         req.post_type.as_str()
                     ))
                 })?;
-                let (phase, proposer_handle): (String, String) = tx
+                let (phase, proposer_id, proposer_handle, rfc_board_id, rfc_scope): (
+                    String,
+                    u64,
+                    String,
+                    u64,
+                    String,
+                ) = tx
                     .query_row(
-                        "SELECT phase, proposer_handle FROM rfcs WHERE id = ?1",
-                        params![i64::try_from(rid).unwrap_or(0)],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        "SELECT phase, proposer_id, proposer_handle, board_id, scope FROM rfcs WHERE id = ?1",
+                        params![to_db(rid)],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                read_u64(row, 1)?,
+                                row.get(2)?,
+                                read_u64(row, 3)?,
+                                row.get(4)?,
+                            ))
+                        },
                     )
                     .optional()?
                     .ok_or_else(|| BoardError::NotFound(format!("RFC {rid} not found")))?;
@@ -586,6 +601,29 @@ impl BoardStore {
                     return Err(BoardError::PreconditionFailed(format!(
                         "RFC {rid} is `{phase}`, not open"
                     )));
+                }
+                if req.post_type == PostType::Lgtm {
+                    if proposer_id == agent.id {
+                        return Err(BoardError::PermissionDenied(
+                            "RFC proposer cannot self-LGTM their own RFC".into(),
+                        ));
+                    }
+                    let effective_rfc_board = if rfc_board_id > 0 {
+                        rfc_board_id
+                    } else {
+                        board_id
+                    };
+                    let (_candidates, matching_halts) = matching_halts_with_ancestors_and_aliases(
+                        tx,
+                        &agent.handle,
+                        &rfc_scope,
+                        effective_rfc_board,
+                    )?;
+                    if !matching_halts.is_empty() && !agent.is_moderator {
+                        return Err(BoardError::PermissionDenied(format!(
+                            "cannot LGTM RFC {rid} on `{rfc_scope}`: board/scope is frozen by active HALT"
+                        )));
+                    }
                 }
                 if req.post_type == PostType::Nack && reason_col.is_none() {
                     return Err(BoardError::InvalidArgument(

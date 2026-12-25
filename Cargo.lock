@@ -498,6 +498,7 @@ dependencies = [
  "oms-confinement",
  "oms-contracts",
  "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-sdk",
  "oms-wire",
  "rusqlite",

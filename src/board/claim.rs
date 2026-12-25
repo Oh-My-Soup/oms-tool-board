@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     error::BoardError,
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    moderation::{AgentPerm, enforce_agent_perm, enforce_and_record_tripcode_budget},
     post::{BoardPost, load_post_from_conn},
     post_type::{PostType, TAKE_TYPES_SQL, validate_epistemic_tier},
     scope::ensure_symbol_for_scope,
@@ -121,6 +122,8 @@ impl BoardStore {
 
         let binding = SignedRequestBinding::create_claim(&stmt_trimmed, tier, scopes, distinct)?;
         self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Post)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
             let claim_id = insert_claim_in_tx(
                 tx,
                 1,

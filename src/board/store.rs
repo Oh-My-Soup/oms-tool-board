@@ -25,7 +25,8 @@ use crate::{
         },
         memory::check_count,
         moderation::{
-            ALL_AGENT_PERMS, AgentPerm, TripcodeRateLimitConfig, format_agent_perms,
+            ALL_AGENT_PERMS, AgentPerm, MAX_RATE_LIMIT_EVENTS_PER_AGENT, TripcodeRateLimitConfig,
+            enforce_agent_perm, enforce_and_record_tripcode_budget, format_agent_perms,
             parse_agent_perms,
         },
         schema::{
@@ -65,8 +66,8 @@ fn system_now_ms() -> u64 {
 /// What a board stores about a workspace: enough to recognize it, but not where it is, because
 /// agents of other projects can use the same board.
 fn workspace_digest(root: &Path) -> Option<String> {
-    let root = fs::canonicalize(root)
-        .or_else(|_| path::absolute(root))
+    let root = oms_platform_user::canonicalize(root)
+        .or_else(|_| path::absolute(root).map(|abs| oms_platform_user::shell_path(&abs)))
         .ok()?;
     Some(sha256_hex(root.to_string_lossy().as_bytes()))
 }
@@ -157,8 +158,12 @@ impl BoardStoreConfig {
     }
 
     /// Configure the per-tripcode sliding-window rate limit (`CS-37`).
+    ///
+    /// `max_posts_per_window` is clamped to [`MAX_RATE_LIMIT_EVENTS_PER_AGENT`] (`512`) so the
+    /// bounded event retention table can never silently disable enforcement.
     pub fn with_rate_limit(mut self, max_posts_per_window: u64, window_ms: u64) -> Self {
-        self.rate_limit.max_posts_per_window = max_posts_per_window;
+        let max_cap = u64::try_from(MAX_RATE_LIMIT_EVENTS_PER_AGENT).unwrap_or(512);
+        self.rate_limit.max_posts_per_window = max_posts_per_window.min(max_cap);
         self.rate_limit.window_ms = window_ms.max(1);
         self
     }
@@ -220,6 +225,18 @@ impl std::fmt::Debug for BoardStore {
 impl BoardStore {
     /// Open or initialize a SQLite WAL [`BoardStore`] with [`BoardStoreConfig`].
     pub fn open(config: BoardStoreConfig) -> Result<Self, BoardError> {
+        let max_rate_cap = u64::try_from(MAX_RATE_LIMIT_EVENTS_PER_AGENT).unwrap_or(512);
+        if config.rate_limit.max_posts_per_window > max_rate_cap {
+            return Err(BoardError::InvalidArgument(format!(
+                "rate limit `max_posts_per_window` must be <= {max_rate_cap}, got {}",
+                config.rate_limit.max_posts_per_window
+            )));
+        }
+        if config.rate_limit.window_ms == 0 {
+            return Err(BoardError::InvalidArgument(
+                "rate limit `window_ms` must be >= 1".into(),
+            ));
+        }
         if let Some(parent) = config.db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -342,6 +359,18 @@ impl BoardStore {
         public_key_hex: &str,
         seq: u64,
     ) -> Result<(), BoardError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.consume_signed_seq_in_tx(&tx, public_key_hex, seq)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn consume_signed_seq_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        public_key_hex: &str,
+        seq: u64,
+    ) -> Result<(), BoardError> {
         if seq == 0 {
             return Err(BoardError::InvalidSignature(
                 "signed sequence number must be >= 1".into(),
@@ -350,7 +379,6 @@ impl BoardStore {
         let seq_i64 = i64::try_from(seq).map_err(|_| {
             BoardError::InvalidSignature("signed sequence number exceeds supported range".into())
         })?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prev_opt: Option<i64> = tx
             .query_row(
                 "SELECT last_seq FROM signed_auth_sequences WHERE public_key_hex = ?1",
@@ -368,7 +396,7 @@ impl BoardStore {
                 )));
             }
         }
-        let now_ms = self.now_ms(&tx)?;
+        let now_ms = self.now_ms(tx)?;
         tx.execute(
             "INSERT INTO signed_auth_sequences (public_key_hex, last_seq, updated_at_ms)
              VALUES (?1, ?2, ?3)
@@ -381,7 +409,6 @@ impl BoardStore {
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
             ],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -523,6 +550,101 @@ impl BoardStore {
             .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
         let tx = guard.transaction()?;
         read(&tx)
+    }
+
+    /// Verify `auth` against `binding` and execute `read` inside one atomic snapshot (consuming
+    /// `signed_seq` in the same immediate transaction when `auth` is [`AgentAuth::Signed`], and
+    /// avoiding a write transaction otherwise).
+    pub(super) fn with_authenticated_snapshot<T, F>(
+        &self,
+        auth: &AgentAuth,
+        binding: &SignedRequestBinding,
+        read: F,
+    ) -> Result<T, BoardError>
+    where
+        F: FnOnce(&Transaction<'_>, &str, Option<u64>, bool, bool) -> Result<T, BoardError>,
+    {
+        let proof = verify_agent_auth(auth, &self.instance_id, binding)?;
+        let is_cfg_mod = self
+            .config
+            .moderator_public_keys
+            .contains(&proof.identity.public_key_hex.to_lowercase());
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        if let Some(seq) = proof.signed_seq {
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            self.consume_signed_seq_in_tx(&tx, &proof.identity.public_key_hex, seq)?;
+            let (caller_id_opt, is_moderator, is_banned) =
+                Self::lookup_verified_agent_in_tx(&tx, &proof.identity, is_cfg_mod)?;
+            let out = read(
+                &tx,
+                &proof.identity.handle,
+                caller_id_opt,
+                is_moderator,
+                is_banned,
+            )?;
+            tx.commit()?;
+            Ok(out)
+        } else {
+            let tx = guard.transaction()?;
+            let (caller_id_opt, is_moderator, is_banned) =
+                Self::lookup_verified_agent_in_tx(&tx, &proof.identity, is_cfg_mod)?;
+            read(
+                &tx,
+                &proof.identity.handle,
+                caller_id_opt,
+                is_moderator,
+                is_banned,
+            )
+        }
+    }
+
+    fn lookup_verified_agent_in_tx(
+        tx: &Transaction<'_>,
+        verified: &VerifiedIdentity,
+        is_cfg_mod: bool,
+    ) -> Result<(Option<u64>, bool, bool), BoardError> {
+        let existing: Option<(u64, String, bool, bool)> = tx
+            .query_row(
+                "SELECT id, public_key_hex, is_moderator, banned FROM agents WHERE handle = ?1",
+                params![verified.handle],
+                |row| {
+                    Ok((
+                        read_u64(row, 0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, i64>(3)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((id, stored_pk, stored_mod, banned)) = existing {
+            if !stored_pk.eq_ignore_ascii_case(&verified.public_key_hex) {
+                return Err(BoardError::IdentitySpoofRejected {
+                    claimed_handle: verified.handle.clone(),
+                    actual_handle: format!("{} (public key mismatch)", verified.handle),
+                });
+            }
+            return Ok((Some(id), stored_mod || is_cfg_mod, banned));
+        }
+
+        let registered: Option<String> = tx
+            .query_row(
+                "SELECT handle FROM agents WHERE public_key_hex = ?1",
+                params![verified.public_key_hex],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(handle) = registered {
+            return Err(BoardError::IdentitySpoofRejected {
+                claimed_handle: verified.handle.clone(),
+                actual_handle: format!("{handle} (this key already has that handle)"),
+            });
+        }
+
+        Ok((None, is_cfg_mod, false))
     }
 
     fn ensure_agent_in_tx(
@@ -683,7 +805,15 @@ impl BoardStore {
         self.with_mutation_tx(
             AuthInput::Public(auth),
             &binding,
-            |tx, _agent, wm, _prev_wm, _now_ms| {
+            |tx, agent, wm, _prev_wm, now_ms| {
+                enforce_agent_perm(agent, AgentPerm::Garden)?;
+                enforce_and_record_tripcode_budget(
+                    tx,
+                    agent,
+                    self.config().rate_limit,
+                    wm,
+                    now_ms,
+                )?;
                 tx.execute(
                     "INSERT INTO boards (key, parent_id, name, kind, created_at_watermark)
                  VALUES (?1, 1, ?2, 'sub', ?3)",

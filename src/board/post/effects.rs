@@ -7,7 +7,10 @@ use crate::board::{
     claim::recompute_claim_standing,
     error::BoardError,
     hierarchy::merge_alias_classes_in_tx,
-    moderation::{apply_moderation_effects, commit_rfc_in_tx},
+    moderation::{
+        RfcCommitContext, apply_moderation_effects, commit_rfc_in_tx,
+        rfc_requires_moderator_signoff,
+    },
     post::{
         PostRequest,
         draft::{PostDraft, PostSite},
@@ -15,7 +18,7 @@ use crate::board::{
     },
     post_type::PostType,
     scope::{parse_board_scope_id, scopes_overlap_on_boards},
-    store::AgentRow,
+    store::{AgentRow, read_u64, to_db},
     supersession::{Supersedable, supersede},
     turf::{DEFAULT_DIBS_TTL_MS, load_active_halt_rows},
 };
@@ -285,26 +288,60 @@ pub(super) fn apply_post_effects(
                     "INSERT OR REPLACE INTO rfc_acks (rfc_id, agent_id, agent_handle, kind, post_id, reason, watermark)
                              VALUES (?1, ?2, ?3, 'lgtm', ?4, NULL, ?5)",
                     params![
-                        i64::try_from(rid).unwrap_or(0),
-                        i64::try_from(agent.id).unwrap_or(0),
+                        to_db(rid),
+                        to_db(agent.id),
                         agent.handle,
-                        i64::try_from(post_id).unwrap_or(0),
-                        i64::try_from(wm).unwrap_or(0),
+                        to_db(post_id),
+                        to_db(wm),
                     ],
                 )?;
-                // Commit RFC, record Ruling, and persist `grants` when a moderator LGTMs or the
-                // review window has elapsed without NACK.
-                let (opened_ms, win_ms): (i64, i64) = tx.query_row(
-                    "SELECT opened_at_ms, window_ms FROM rfcs WHERE id = ?1",
-                    params![i64::try_from(rid).unwrap_or(0)],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                // Privileged/irreversible RFC actions (`delete`, `release`, `transfer:*`, or
+                // `irreversible = true`) ALWAYS require explicit signed moderator `SIGNOFF`.
+                // Reversible `write` RFCs require moderator authority (`SIGNOFF` or moderator
+                // `LGTM`). Reversible `custom:*` RFCs may commit on moderator `LGTM` or after the
+                // review window elapses with a non-proposer `LGTM`.
+                let (proposer_id, action, irreversible, opened_ms, win_ms): (
+                    u64,
+                    String,
+                    bool,
+                    u64,
+                    u64,
+                ) = tx.query_row(
+                    "SELECT proposer_id, action, irreversible, opened_at_ms, window_ms FROM rfcs WHERE id = ?1",
+                    params![to_db(rid)],
+                    |row| {
+                        Ok((
+                            read_u64(row, 0)?,
+                            row.get(1)?,
+                            row.get::<_, i64>(2)? != 0,
+                            read_u64(row, 3)?,
+                            read_u64(row, 4)?,
+                        ))
+                    },
                 )?;
-                let elapsed = now_ms
-                    >= u64::try_from(opened_ms)
-                        .unwrap_or(0)
-                        .saturating_add(u64::try_from(win_ms).unwrap_or(0));
-                if agent.is_moderator || elapsed {
-                    commit_rfc_in_tx(tx, rid, board_id, &agent.handle, post_id, wm, now_ms)?;
+                let elapsed = now_ms >= opened_ms.saturating_add(win_ms);
+                let should_commit = if rfc_requires_moderator_signoff(&action, irreversible) {
+                    false
+                } else if action == "write" {
+                    agent.is_moderator
+                } else {
+                    agent.is_moderator || (elapsed && agent.id != proposer_id)
+                };
+                if should_commit {
+                    commit_rfc_in_tx(
+                        tx,
+                        &RfcCommitContext {
+                            rfc_id: rid,
+                            fallback_board_id: board_id,
+                            committer: agent,
+                            via_signoff: false,
+                            beneficiary: None,
+                            ack_post_id: post_id,
+                            wm,
+                            prev_wm: site.prev_wm,
+                            now_ms,
+                        },
+                    )?;
                 }
             }
         }

@@ -54,7 +54,7 @@ pub struct TripcodeBudget {
 /// Enforce sliding-window rate limits and optional finite budget for `agent` inside a mutation
 /// transaction (`CS-37`). Registered moderators are exempt so emergency moderation (`HALT`, `BAN`,
 /// `PURGE`) is never throttled.
-pub(in crate::board) fn enforce_and_record_tripcode_budget(
+pub(super) fn enforce_and_record_tripcode_budget(
     tx: &Transaction<'_>,
     agent: &AgentRow,
     defaults: TripcodeRateLimitConfig,
@@ -65,6 +65,7 @@ pub(in crate::board) fn enforce_and_record_tripcode_budget(
         return Ok(());
     }
 
+    let max_rate_cap = u64::try_from(MAX_RATE_LIMIT_EVENTS_PER_AGENT).unwrap_or(512);
     let override_row: Option<(u64, u64, Option<u64>)> = tx
         .query_row(
             "SELECT max_posts_per_window, window_ms, remaining_budget
@@ -79,7 +80,7 @@ pub(in crate::board) fn enforce_and_record_tripcode_budget(
         )
         .optional()?;
 
-    let (max_posts, window_ms, remaining_budget) = match override_row {
+    let (raw_max_posts, window_ms, remaining_budget) = match override_row {
         Some(row) => row,
         None => (
             defaults.max_posts_per_window,
@@ -87,6 +88,7 @@ pub(in crate::board) fn enforce_and_record_tripcode_budget(
             defaults.default_budget,
         ),
     };
+    let max_posts = raw_max_posts.min(max_rate_cap);
 
     let cutoff_ms = now_ms.saturating_sub(window_ms);
     tx.execute(
@@ -191,7 +193,8 @@ impl BoardStore {
                 )
                 .optional()?;
 
-            let (max_posts, window_ms, remaining_budget, updated_watermark) = match row {
+            let max_rate_cap = u64::try_from(MAX_RATE_LIMIT_EVENTS_PER_AGENT).unwrap_or(512);
+            let (raw_max_posts, window_ms, remaining_budget, updated_watermark) = match row {
                 Some(entry) => entry,
                 None => (
                     defaults.max_posts_per_window,
@@ -200,6 +203,7 @@ impl BoardStore {
                     0,
                 ),
             };
+            let max_posts = raw_max_posts.min(max_rate_cap);
             let cutoff_ms = now_ms.saturating_sub(window_ms);
             let used_in_window: u64 = tx.query_row(
                 "SELECT COUNT(*) FROM tripcode_rate_events WHERE agent_id = ?1 AND event_ms > ?2",
@@ -232,6 +236,12 @@ impl BoardStore {
             return Err(BoardError::InvalidArgument(
                 "rate limit `window_ms` must be >= 1".into(),
             ));
+        }
+        let max_rate_cap = u64::try_from(MAX_RATE_LIMIT_EVENTS_PER_AGENT).unwrap_or(512);
+        if max_posts_per_window > max_rate_cap {
+            return Err(BoardError::InvalidArgument(format!(
+                "rate limit `max_posts_per_window` must be <= {max_rate_cap}, got {max_posts_per_window}"
+            )));
         }
         let binding = SignedRequestBinding::for_store_op(
             "set_tripcode_budget",

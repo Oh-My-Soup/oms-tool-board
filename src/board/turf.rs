@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
-    hierarchy::load_alias_class_scopes,
+    hierarchy::{board_ancestors_conn, load_alias_class_scopes},
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
     moderation::find_active_grant_for_agent,
     scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
@@ -186,25 +186,13 @@ impl BoardStore {
             }
 
             // 1. Evaluate Verus-verified `BoardGovernanceState::evaluate_may_write` (Theorems 1 & 2),
-            //    honoring symbol `alias_root` equivalence classes.
-            let candidate_scopes = load_alias_class_scopes(tx, &target_scope)?;
-            let active_halts = load_active_halt_rows(tx)?;
-            let mut matching_halts = Vec::new();
-            for candidate in &candidate_scopes {
-                for halt in matching_halts_for_target(
-                    &active_halts,
-                    &agent.handle,
-                    candidate,
-                    effective_board_id,
-                ) {
-                    if !matching_halts
-                        .iter()
-                        .any(|existing: &HaltRow| existing.view.id == halt.view.id)
-                    {
-                        matching_halts.push(halt);
-                    }
-                }
-            }
+            //    honoring symbol `alias_root` equivalence classes and ancestor-board HALTs.
+            let (candidate_scopes, matching_halts) = matching_halts_with_ancestors_and_aliases(
+                tx,
+                &agent.handle,
+                &target_scope,
+                effective_board_id,
+            )?;
             let lock_rows = load_all_lock_rows(tx, now_ms, wm)?;
             let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
             let target_turf = scope_to_turf_scope(&target_scope, effective_board_id).unwrap_or(
@@ -427,27 +415,35 @@ pub(super) struct HaltRow {
     pub(super) view: HaltView,
 }
 
-pub(super) fn matching_halts_for_target(
-    active_halts: &[HaltRow],
+/// Collect `alias_root` candidate scopes and all active `HALT` rows covering `target_scope` on
+/// `board_id`, including aliased scopes, global/agent HALTs, and ancestor whole-board HALTs.
+///
+/// Fails closed with [`BoardError::NotFound`] if `board_id` does not exist.
+pub(super) fn matching_halts_with_ancestors_and_aliases(
+    conn: &Connection,
     agent_handle: &str,
     target_scope: &str,
-    target_board_id: u64,
-) -> Vec<HaltRow> {
+    board_id: u64,
+) -> Result<(Vec<String>, Vec<HaltRow>), BoardError> {
+    let ancestor_boards = board_ancestors_conn(conn, board_id)?;
+    let candidate_scopes = load_alias_class_scopes(conn, target_scope)?;
+    let active_halts = load_active_halt_rows(conn)?;
     let agent_scope = format!("agent:{agent_handle}");
-    active_halts
-        .iter()
-        .filter(|halt| {
-            halt.view.scope == "board:*"
-                || halt.view.scope == agent_scope
-                || scopes_overlap_on_boards(
-                    &halt.view.scope,
-                    halt.board_id,
-                    target_scope,
-                    target_board_id,
-                )
-        })
-        .cloned()
-        .collect()
+
+    let mut matching_halts = Vec::new();
+    for halt in active_halts {
+        let matches = halt.view.scope == "board:*"
+            || halt.view.scope == agent_scope
+            || parse_board_scope_id(&halt.view.scope)
+                .is_some_and(|halt_board_id| ancestor_boards.contains(&halt_board_id))
+            || candidate_scopes.iter().any(|candidate| {
+                scopes_overlap_on_boards(&halt.view.scope, halt.board_id, candidate, board_id)
+            });
+        if matches {
+            matching_halts.push(halt);
+        }
+    }
+    Ok((candidate_scopes, matching_halts))
 }
 
 pub(super) fn build_kernel_governance_state(

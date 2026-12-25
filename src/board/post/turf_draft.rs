@@ -5,14 +5,13 @@ use rusqlite::Transaction;
 
 use crate::board::{
     error::BoardError,
-    hierarchy::load_alias_class_scopes,
     post::{PostRequest, draft::PostSite},
     post_type::PostType,
     scope::{is_lockable_scope, scope_to_turf_scope, scopes_overlap_on_boards},
     store::{AgentRow, BoardStore},
     turf::{
-        DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, build_kernel_governance_state, load_active_halt_rows,
-        load_all_lock_rows, matching_halts_for_target,
+        DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, build_kernel_governance_state, load_all_lock_rows,
+        matching_halts_with_ancestors_and_aliases,
     },
 };
 
@@ -51,10 +50,8 @@ pub(super) fn draft_dibs_or_extend(
         )));
     }
 
-    let candidate_scopes = load_alias_class_scopes(tx, &lock_scope)?;
-    let active_halts = load_active_halt_rows(tx)?;
-    let matching_halts =
-        matching_halts_for_target(&active_halts, &agent.handle, &lock_scope, site.board_id);
+    let (candidate_scopes, matching_halts) =
+        matching_halts_with_ancestors_and_aliases(tx, &agent.handle, &lock_scope, site.board_id)?;
     let lock_rows = load_all_lock_rows(tx, site.now_ms, site.prev_wm)?;
     let lock_turf = scope_to_turf_scope(&lock_scope, site.board_id).ok_or_else(|| {
         BoardError::PreconditionFailed(format!(
@@ -181,9 +178,8 @@ pub(super) fn draft_drop_dibs(
         ))
     })?;
 
-    let active_halts = load_active_halt_rows(tx)?;
-    let matching_halts =
-        matching_halts_for_target(&active_halts, &agent.handle, &lock_scope, site.board_id);
+    let (_candidate_scopes, matching_halts) =
+        matching_halts_with_ancestors_and_aliases(tx, &agent.handle, &lock_scope, site.board_id)?;
     let lock_rows = load_all_lock_rows(tx, site.now_ms, site.prev_wm)?;
     let mut gov =
         build_kernel_governance_state(site.prev_wm, !matching_halts.is_empty(), &lock_rows);
