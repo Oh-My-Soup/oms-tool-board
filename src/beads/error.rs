@@ -51,6 +51,15 @@ pub enum BeadsError {
         cycle_path: Vec<String>,
     },
 
+    #[error("beads configuration error: {0}")]
+    Config(String),
+
+    #[error("beads interchange error: {0}")]
+    Interchange(String),
+
+    #[error("beads git sync failed: {0}")]
+    SyncFailed(String),
+
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 }
@@ -66,10 +75,13 @@ impl From<BeadsError> for SdkError {
             | BeadsError::InvalidClaimState { .. }
             | BeadsError::DependencyCycleDetected { .. }
             | BeadsError::NotInitialized(_)
+            | BeadsError::Config(_)
+            | BeadsError::Interchange(_)
             | BeadsError::InvalidArgument(_) => Self::InvalidArgument(err.to_string()),
-            BeadsError::Sqlite(_) | BeadsError::Json(_) | BeadsError::Io(_) => {
-                Self::Internal(err.to_string())
-            }
+            BeadsError::Sqlite(_)
+            | BeadsError::Json(_)
+            | BeadsError::Io(_)
+            | BeadsError::SyncFailed(_) => Self::Internal(err.to_string()),
         }
     }
 }

@@ -12,8 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     beads::{
+        config::{BeadsConfig, discover_beads_root, load_beads_config},
         error::BeadsError,
         graph::load_beads_graph_state,
+        interchange::{
+            BEADS_INTERCHANGE_JOURNAL_FILE, ensure_native_beads_gitignore,
+            import_initial_interchange_if_needed, recover_interchange_publication,
+        },
         issue::BeadsIssueStatus,
         render::collapse_whitespace,
         schema::{
@@ -103,18 +108,12 @@ impl BeadsRepository {
         let root = workspace_root.into();
         let beads_dir = root.join(BEADS_DIR_NAME);
         fs::create_dir_all(&beads_dir)?;
-        let gitignore_path = beads_dir.join(".gitignore");
-        if !gitignore_path.exists() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the .gitignore is a convenience; initialization does not depend on it"
-            )]
-            let _ = fs::write(&gitignore_path, "oms-beads.sqlite*\n");
-        }
+        ensure_native_beads_gitignore(&beads_dir);
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
+        let config = load_beads_config(&beads_dir)?;
         let derived_prefix = match prefix {
             Some(requested) => sanitize_issue_prefix(requested),
-            None => "bd".to_owned(),
+            None => config.effective_prefix(),
         };
 
         let mut conn = open_sqlite_wal(&db_path)?;
@@ -126,9 +125,10 @@ impl BeadsRepository {
                     "Beads schema v{version} is newer than supported v{NATIVE_BEADS_SCHEMA_VERSION}"
                 )));
             }
+            recover_interchange_publication(&tx, &beads_dir)?;
             tx.execute_batch(BEADS_DDL)?;
             ensure_issues_rev_column(&tx)?;
-            if prefix.is_some() {
+            if prefix.is_some() || config.issue_prefix.is_some() {
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('issue_prefix', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -147,6 +147,7 @@ impl BeadsRepository {
             tx.execute_batch(&format!(
                 "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
             ))?;
+            import_initial_interchange_if_needed(&tx, &beads_dir)?;
             tx.commit()?;
         }
 
@@ -172,12 +173,19 @@ impl BeadsRepository {
         if !(MIN_SUPPORTED_BEADS_SCHEMA_VERSION..=NATIVE_BEADS_SCHEMA_VERSION).contains(&version) {
             return Err(BeadsError::NotInitialized(root));
         }
-        if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&conn)? {
+        let needs_recovery = beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE).is_file();
+        if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&conn)? || needs_recovery
+        {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_issues_rev_column(&tx)?;
-            tx.execute_batch(&format!(
-                "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
-            ))?;
+            if needs_recovery {
+                recover_interchange_publication(&tx, &beads_dir)?;
+            }
+            if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&tx)? {
+                ensure_issues_rev_column(&tx)?;
+                tx.execute_batch(&format!(
+                    "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
+                ))?;
+            }
             tx.commit()?;
         }
         Ok(Self {
@@ -186,6 +194,24 @@ impl BeadsRepository {
             db_path,
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Discover the nearest ancestor `.beads/` workspace starting from `start_dir` (cleanly
+    /// confined within `confinement_root` when provided) and open its [`BeadsRepository`].
+    pub fn open_discovered(
+        start_dir: impl AsRef<Path>,
+        confinement_root: Option<&Path>,
+    ) -> Result<Self, BeadsError> {
+        let start = start_dir.as_ref();
+        let Some(root) = discover_beads_root(start, confinement_root)? else {
+            return Err(BeadsError::NotInitialized(start.to_path_buf()));
+        };
+        Self::open(root)
+    }
+
+    /// Load `.beads/config.yaml` (or `.beads/config.yml`) settings for this repository.
+    pub fn config(&self) -> Result<BeadsConfig, BeadsError> {
+        load_beads_config(&self.beads_dir)
     }
 
     /// Project workspace root directory.

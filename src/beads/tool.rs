@@ -23,6 +23,7 @@ use crate::{
         },
         render::{format_issue_detail, format_issue_line},
         repository::BeadsRepository,
+        sync::BeadsSyncOptions,
     },
     tool_call::{bounded_details, run_blocking, truncate_preview},
 };
@@ -91,6 +92,10 @@ struct BeadsToolArgs {
     actor: Option<String>,
     #[serde(default, alias = "depType")]
     dep_type: Option<String>,
+    #[serde(default)]
+    remote: Option<String>,
+    #[serde(default, alias = "syncBranch")]
+    sync_branch: Option<String>,
 }
 
 /// Slot 3 [`oms_sdk::Tool`] executor for the native Beads project issue & dependency-DAG tracker.
@@ -491,6 +496,23 @@ impl BeadsToolExecutor {
                 )
             }
 
+            "sync" => {
+                let repo = self.open_or_cached_repo()?;
+                let report = repo.sync(&BeadsSyncOptions {
+                    remote: args.remote,
+                    sync_ref: args.sync_branch,
+                    ..BeadsSyncOptions::default()
+                })?;
+                (
+                    report.summary.clone(),
+                    serde_json::json!({
+                        "op": "sync",
+                        "report": report,
+                        "text": report.summary,
+                    }),
+                )
+            }
+
             other => {
                 return Err(SdkError::InvalidArgument(format!(
                     "unsupported beads operation `{other}`"
@@ -579,7 +601,7 @@ impl Tool for BeadsToolExecutor {
                         "enum": [
                             "init", "create", "update", "close", "show", "list",
                             "ready", "blocked", "dep_add", "dep_tree",
-                            "remember", "memory", "prime", "stats"
+                            "remember", "memory", "prime", "stats", "sync"
                         ],
                         "description": "Native Beads operation."
                     },
@@ -629,7 +651,15 @@ impl Tool for BeadsToolExecutor {
                     "query": { "type": "string" },
                     "prefix": { "type": "string" },
                     "actor": { "type": "string" },
-                    "dep_type": { "type": "string" }
+                    "dep_type": { "type": "string" },
+                    "remote": {
+                        "type": "string",
+                        "description": "Optional Git remote name for `sync` (defaults to `.beads/config.yaml` or `origin`)."
+                    },
+                    "sync_branch": {
+                        "type": "string",
+                        "description": "Optional Git branch/ref for `sync` (defaults to `refs/heads/oms-beads`)."
+                    }
                 },
                 "required": ["op"]
             }),
