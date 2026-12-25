@@ -20,7 +20,7 @@ use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, ToolExecutionContext,
 };
 use oms_tool_board::{
-    AgentAuth, AgentCredentials, AgentPerm, BEADS_GIT_PROGRAM_HANDLE,
+    AgentAuth, AgentCredentials, AgentPerm, BEADS_DATABASE_FILE, BEADS_GIT_PROGRAM_HANDLE,
     BEADS_INTERCHANGE_JOURNAL_FILE, BEADS_ISSUES_JSONL_FILE, BEADS_MEMORIES_JSONL_FILE,
     BEADS_TOOL_ID, BeadsError, BeadsInterchangeSnapshot, BeadsRepository, BeadsSyncOptions,
     BeadsToolExecutor, BoardError, BoardKind, BoardSearchQuery, BoardStore, BoardStoreConfig,
@@ -2126,5 +2126,559 @@ fn beads_interchange_merge_rejects_issue_revision_overflow() {
             repo.merge_interchange(&newer_winning, ""),
             Err(BeadsError::Interchange(_))
         ));
+    }
+}
+
+#[test]
+fn unprivileged_alias_merges_and_xref_cannot_amplify_narrow_rfc_grants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now_ms = Arc::new(AtomicU64::new(1_850_000_000_000));
+    let clock_ref = Arc::clone(&now_ms);
+
+    let mod_creds = AgentCredentials::from_seed("janny", "alias-grant-mod").unwrap();
+    let worker = AgentCredentials::from_seed("worker", "alias-grant-worker").unwrap();
+    let reviewer = AgentCredentials::from_seed("reviewer", "alias-grant-reviewer").unwrap();
+    let worker_auth: AgentAuth = worker.clone().into();
+    let reviewer_auth: AgentAuth = reviewer.clone().into();
+
+    {
+        let cfg = BoardStoreConfig::for_workspace(tmp.path())
+            .with_moderator(&mod_creds)
+            .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+        let store = BoardStore::open(cfg).unwrap();
+        let mounts = store.mount_table();
+        let strict_guard = BoardWriteGuard::new(store.clone())
+            .with_concern_mode(ConcernEnforcementMode::RequireGrant);
+        let advisory_guard = BoardWriteGuard::new(store.clone());
+
+        let root_thread = store
+            .new_thread(&worker_auth, "Alias grant checks")
+            .unwrap();
+        let child_board = mounts
+            .create_child_board(&worker_auth, 1, "child-vault", None)
+            .unwrap();
+        let child_thread = store
+            .new_thread_on_board(&worker_auth, child_board.id, "Child alias grant checks")
+            .unwrap();
+
+        // Reviewer places CONCERN holds on protected paths and enclosing parent directory.
+        for scope in [
+            "path:src/vault.rs",
+            "path:src",
+            "path:src/pre_vault.rs",
+            "path:src/secret.rs",
+        ] {
+            let mut concern =
+                PostRequest::new(root_thread.id, PostType::Concern, format!("Hold {scope}"));
+            concern.symbol = Some(scope.to_owned());
+            concern.reason = Some(format!("Review required for {scope}"));
+            store.post(&reviewer_auth, concern).unwrap();
+        }
+        let mut child_concern =
+            PostRequest::new(child_thread.id, PostType::Concern, "Hold child vault");
+        child_concern.symbol = Some("path:src/child_vault.rs".to_owned());
+        child_concern.reason = Some("Child review required".to_owned());
+        store.post(&reviewer_auth, child_concern).unwrap();
+
+        // Helper to mint a moderator-signed RFC write grant for `worker`.
+        let mint_write_grant = |thread_id: u64, scope: &str| {
+            let mut rfc = PostRequest::new(thread_id, PostType::Rfc, format!("Grant {scope}"));
+            rfc.symbol = Some(scope.to_owned());
+            rfc.action = Some("write".to_owned());
+            let rfc_id = store.post(&worker_auth, rfc).unwrap().rfc_id.unwrap();
+            let mut signoff =
+                PostRequest::new(thread_id, PostType::Signoff, format!("Approve {scope}"));
+            signoff.rfc_id = Some(rfc_id);
+            let signed = sign_post(&store, &mod_creds, &signoff);
+            store.post(&signed, signoff).unwrap();
+        };
+
+        // 1. Pre-grant alias attack: non-moderator aliases `pre_safe.rs` <-> `pre_vault.rs` BEFORE
+        //    receiving a narrow moderator-signed grant on `pre_safe.rs`.
+        mounts
+            .merge_alias_classes(
+                &worker_auth,
+                "path:src/pre_safe.rs",
+                "path:src/pre_vault.rs",
+            )
+            .unwrap();
+        mint_write_grant(root_thread.id, "path:src/pre_safe.rs");
+
+        assert!(
+            !store
+                .may_write(&worker_auth, "path:src/pre_vault.rs")
+                .unwrap()
+                .allowed,
+            "pre-grant alias must not amplify grant from pre_safe.rs onto pre_vault.rs"
+        );
+        let pre_strict = strict_guard
+            .may_write("src/pre_vault.rs", worker.handle())
+            .unwrap();
+        assert_eq!(pre_strict.outcome, WriteGuardOutcome::Deny);
+        assert!(pre_strict.active_grant.is_none());
+
+        // 2. Post-grant cross-kind `merge_alias_classes`: worker receives a narrow symbol grant
+        //    `sym:src/vault.rs#helper` and aliases it to `path:src/vault.rs` and `path:src`.
+        mint_write_grant(root_thread.id, "sym:src/vault.rs#helper");
+        mounts
+            .merge_alias_classes(&worker_auth, "sym:src/vault.rs#helper", "path:src/vault.rs")
+            .unwrap();
+        mounts
+            .merge_alias_classes(&worker_auth, "sym:src/vault.rs#helper", "path:src")
+            .unwrap();
+
+        // Direct granted symbol remains permitted.
+        assert!(
+            store
+                .may_write(&worker_auth, "sym:src/vault.rs#helper")
+                .unwrap()
+                .allowed
+        );
+
+        // Aliased file and parent directory MUST stay blocked by CONCERN with no active grant.
+        for target in ["path:src/vault.rs", "path:src", "sym:src/vault.rs#other"] {
+            let may = store.may_write(&worker_auth, target).unwrap();
+            assert!(
+                !may.allowed,
+                "unprivileged merge_alias_classes must not amplify grant onto `{target}`"
+            );
+            assert!(
+                may.block_reasons
+                    .iter()
+                    .any(|reason| matches!(reason, WriteBlockReason::BlockedByConcern { .. }))
+            );
+
+            let strict = strict_guard
+                .may_write_scope(target, worker.handle())
+                .unwrap();
+            assert_eq!(strict.outcome, WriteGuardOutcome::Deny);
+            assert!(strict.active_grant.is_none());
+
+            let advisory = advisory_guard
+                .may_write_scope(target, worker.handle())
+                .unwrap();
+            assert_eq!(advisory.outcome, WriteGuardOutcome::Warn);
+            assert!(advisory.active_grant.is_none());
+        }
+        assert!(
+            strict_guard
+                .may_write("src/vault.rs", worker.handle())
+                .unwrap()
+                .is_denied()
+        );
+
+        // 3. Post-grant same-kind `XREF(rel = "alias")`: worker aliases granted `path:src/safe.rs`
+        //    onto CONCERN-held `path:src/vault.rs`.
+        mint_write_grant(root_thread.id, "path:src/safe.rs");
+        let mut xref = PostRequest::new(root_thread.id, PostType::Xref, "Alias safe to vault");
+        xref.from = Some("path:src/safe.rs".to_owned());
+        xref.to = Some(vec!["path:src/vault.rs".to_owned()]);
+        xref.rel = Some("alias".to_owned());
+        store.post(&worker_auth, xref).unwrap();
+
+        assert!(
+            !store
+                .may_write(&worker_auth, "path:src/vault.rs")
+                .unwrap()
+                .allowed,
+            "unprivileged XREF(rel=alias) must not amplify safe.rs grant onto vault.rs"
+        );
+        assert!(
+            strict_guard
+                .may_write("src/vault.rs", worker.handle())
+                .unwrap()
+                .is_denied()
+        );
+
+        // 4. Target-side child-of-granted-dir aliasing: worker has a directory grant on
+        //    `path:src/sandbox` and aliases CONCERN-held `path:src/secret.rs` with
+        //    `path:src/sandbox/dummy.rs`.
+        mint_write_grant(root_thread.id, "path:src/sandbox");
+        mounts
+            .merge_alias_classes(
+                &worker_auth,
+                "path:src/secret.rs",
+                "path:src/sandbox/dummy.rs",
+            )
+            .unwrap();
+        assert!(
+            !store
+                .may_write(&worker_auth, "path:src/secret.rs")
+                .unwrap()
+                .allowed,
+            "aliasing target onto child of granted directory must not clear CONCERN"
+        );
+        assert!(
+            strict_guard
+                .may_write("src/secret.rs", worker.handle())
+                .unwrap()
+                .is_denied()
+        );
+
+        // 5. Child-board `merge_alias_classes_on_board` cannot amplify a child-board symbol grant.
+        mint_write_grant(child_thread.id, "sym:src/child_vault.rs#ok");
+        mounts
+            .merge_alias_classes_on_board(
+                &worker_auth,
+                child_board.id,
+                "sym:src/child_vault.rs#ok",
+                "path:src/child_vault.rs",
+            )
+            .unwrap();
+        assert!(
+            !store
+                .may_write_on_board(&worker_auth, child_board.id, "path:src/child_vault.rs")
+                .unwrap()
+                .allowed,
+            "child-board alias merge must not amplify symbol grant to enclosing file"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn beads_interchange_journal_publish_and_recovery_reject_symlinks_without_modifying_external_files()
+{
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. Valid regular journal alongside symlinked `oms-interchange-journal.json.tmp -> /outside/victim`
+    //    must NEVER truncate or overwrite the external target during recovery or re-publication.
+    {
+        let ws = tmp.path().join("ws-journal-tmp-symlink");
+        let victim = outside_dir.join("victim-journal-tmp.txt");
+        fs::write(&victim, "untouched-external-victim\n").unwrap();
+
+        let repo = BeadsRepository::initialize(&ws, Some("jrn")).unwrap();
+        repo.create(CreateIssueInput::new("Initial journal issue", "alice"))
+            .unwrap();
+        let initial_snap = repo.export_jsonl().unwrap();
+
+        let gen = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let beads_dir = repo.beads_dir().to_path_buf();
+        fs::write(
+            beads_dir.join(format!(".oms-interchange-{gen}-issues.old")),
+            &initial_snap.issues_jsonl,
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(format!(".oms-interchange-{gen}-memories.old")),
+            &initial_snap.memories_jsonl,
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE),
+            json!({
+                "version": 1,
+                "generation": gen,
+                "had_issues": true,
+                "had_memories": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        symlink(
+            &victim,
+            beads_dir.join(format!("{BEADS_INTERCHANGE_JOURNAL_FILE}.tmp")),
+        )
+        .unwrap();
+
+        repo.export_jsonl().unwrap();
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "untouched-external-victim\n",
+            "symlinked journal .tmp file must never truncate or overwrite external target"
+        );
+        drop(repo);
+    }
+
+    // 2. Roll-forward recovery rejects a planted symlink at staged `.new` without promoting it
+    //    onto `issues.jsonl` or touching external targets.
+    {
+        let ws = tmp.path().join("ws-staged-symlink");
+        let victim = outside_dir.join("victim-staged.jsonl");
+        fs::write(&victim, "{\"external\":true}\n").unwrap();
+
+        let repo = BeadsRepository::initialize(&ws, Some("stg")).unwrap();
+        repo.create(CreateIssueInput::new("Committed issue", "alice"))
+            .unwrap();
+        let snap = repo.export_jsonl().unwrap();
+        let beads_dir = repo.beads_dir().to_path_buf();
+        let db_path = repo.db_path().to_path_buf();
+        drop(repo);
+
+        let gen = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        symlink(
+            &victim,
+            beads_dir.join(format!(".oms-interchange-{gen}-issues.new")),
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(format!(".oms-interchange-{gen}-issues.old")),
+            &snap.issues_jsonl,
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(format!(".oms-interchange-{gen}-memories.new")),
+            &snap.memories_jsonl,
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE),
+            json!({
+                "version": 1,
+                "generation": gen,
+                "had_issues": true,
+                "had_memories": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('interchange_generation', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [gen],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            BeadsRepository::open(&ws),
+            Err(BeadsError::Interchange(_))
+        ));
+        let issues_meta = fs::symlink_metadata(beads_dir.join(BEADS_ISSUES_JSONL_FILE)).unwrap();
+        assert!(
+            !issues_meta.file_type().is_symlink(),
+            "recovery must never promote a staged symlink onto issues.jsonl"
+        );
+        assert_eq!(
+            fs::read_to_string(beads_dir.join(BEADS_ISSUES_JSONL_FILE)).unwrap(),
+            snap.issues_jsonl
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "{\"external\":true}\n"
+        );
+    }
+
+    // 3. Roll-back recovery rejects a planted symlink at backup `.old` without promoting it onto
+    //    `issues.jsonl` or touching external targets.
+    {
+        let ws = tmp.path().join("ws-backup-symlink");
+        let victim = outside_dir.join("victim-backup.jsonl");
+        fs::write(&victim, "{\"backup_external\":true}\n").unwrap();
+
+        let repo = BeadsRepository::initialize(&ws, Some("bkp")).unwrap();
+        repo.create(CreateIssueInput::new("Backup test issue", "alice"))
+            .unwrap();
+        let snap = repo.export_jsonl().unwrap();
+        let beads_dir = repo.beads_dir().to_path_buf();
+        drop(repo);
+
+        let gen = "cccccccccccccccccccccccccccccccc";
+        symlink(
+            &victim,
+            beads_dir.join(format!(".oms-interchange-{gen}-issues.old")),
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE),
+            json!({
+                "version": 1,
+                "generation": gen,
+                "had_issues": true,
+                "had_memories": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            BeadsRepository::open(&ws),
+            Err(BeadsError::Interchange(_))
+        ));
+        let issues_meta = fs::symlink_metadata(beads_dir.join(BEADS_ISSUES_JSONL_FILE)).unwrap();
+        assert!(
+            !issues_meta.file_type().is_symlink(),
+            "rollback recovery must never promote a backup symlink onto issues.jsonl"
+        );
+        assert_eq!(
+            fs::read_to_string(beads_dir.join(BEADS_ISSUES_JSONL_FILE)).unwrap(),
+            snap.issues_jsonl
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "{\"backup_external\":true}\n"
+        );
+    }
+
+    // 4. Recovery rejects a symlinked `issues.jsonl` target and atomically aborts before mutating
+    //    `issues.jsonl` when `memories.new` is a dangling symlink.
+    {
+        let ws = tmp.path().join("ws-target-and-atomic-symlink");
+        let victim = outside_dir.join("victim-target.jsonl");
+        fs::write(&victim, "external-target-content\n").unwrap();
+
+        let repo = BeadsRepository::initialize(&ws, Some("tgt")).unwrap();
+        repo.create(CreateIssueInput::new("Target check issue", "alice"))
+            .unwrap();
+        let snap = repo.export_jsonl().unwrap();
+        let beads_dir = repo.beads_dir().to_path_buf();
+        let db_path = repo.db_path().to_path_buf();
+        drop(repo);
+
+        let gen = "dddddddddddddddddddddddddddddddd";
+        // Regular staged issues + dangling symlink staged memories: must fail BEFORE modifying issues.jsonl.
+        fs::write(
+            beads_dir.join(format!(".oms-interchange-{gen}-issues.new")),
+            "mutated-issues\n",
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(format!(".oms-interchange-{gen}-issues.old")),
+            &snap.issues_jsonl,
+        )
+        .unwrap();
+        symlink(
+            outside_dir.join("does-not-exist.jsonl"),
+            beads_dir.join(format!(".oms-interchange-{gen}-memories.new")),
+        )
+        .unwrap();
+        fs::write(
+            beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE),
+            json!({
+                "version": 1,
+                "generation": gen,
+                "had_issues": true,
+                "had_memories": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('interchange_generation', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [gen],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            BeadsRepository::open(&ws),
+            Err(BeadsError::Interchange(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(beads_dir.join(BEADS_ISSUES_JSONL_FILE)).unwrap(),
+            snap.issues_jsonl,
+            "pre-validation must reject dangling memories symlink before mutating issues.jsonl"
+        );
+
+        // Clean up memories symlink and replace target `issues.jsonl` with a symlink to victim.
+        fs::remove_file(beads_dir.join(format!(".oms-interchange-{gen}-memories.new"))).unwrap();
+        fs::remove_file(beads_dir.join(BEADS_ISSUES_JSONL_FILE)).unwrap();
+        symlink(&victim, beads_dir.join(BEADS_ISSUES_JSONL_FILE)).unwrap();
+
+        assert!(matches!(
+            BeadsRepository::open(&ws),
+            Err(BeadsError::Interchange(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "external-target-content\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn beads_repository_initialize_and_open_reject_symlinked_sqlite_database_and_sidecars() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. Dangling symlink at `.beads/oms-beads.sqlite` fails closed on both `initialize` and `open`
+    //    without creating the external target.
+    let external_missing = outside_dir.join("should-never-be-created.sqlite");
+    let ws_dangling = tmp.path().join("ws-db-dangling");
+    fs::create_dir_all(ws_dangling.join(".beads")).unwrap();
+    symlink(
+        &external_missing,
+        ws_dangling.join(".beads").join(BEADS_DATABASE_FILE),
+    )
+    .unwrap();
+    assert!(matches!(
+        BeadsRepository::initialize(&ws_dangling, Some("sym")),
+        Err(BeadsError::Config(_))
+    ));
+    assert!(matches!(
+        BeadsRepository::open(&ws_dangling),
+        Err(BeadsError::Config(_))
+    ));
+    assert!(!external_missing.exists());
+
+    // 2. Symlink pointing to an existing valid Beads SQLite DB fails closed on `initialize` and `open`.
+    let real_ws = tmp.path().join("ws-real-source");
+    {
+        let real_repo = BeadsRepository::initialize(&real_ws, Some("src")).unwrap();
+        real_repo
+            .create(CreateIssueInput::new("Outside DB issue", "alice"))
+            .unwrap();
+    }
+    let real_db = real_ws.join(".beads").join(BEADS_DATABASE_FILE);
+    let ws_existing_link = tmp.path().join("ws-db-existing-link");
+    fs::create_dir_all(ws_existing_link.join(".beads")).unwrap();
+    symlink(
+        &real_db,
+        ws_existing_link.join(".beads").join(BEADS_DATABASE_FILE),
+    )
+    .unwrap();
+    assert!(matches!(
+        BeadsRepository::initialize(&ws_existing_link, Some("sym")),
+        Err(BeadsError::Config(_))
+    ));
+    assert!(matches!(
+        BeadsRepository::open(&ws_existing_link),
+        Err(BeadsError::Config(_))
+    ));
+
+    // 3. Symlinked WAL/SHM sidecar files fail closed on both `initialize` and `open` without
+    //    modifying external targets.
+    let ws_sidecar = tmp.path().join("ws-db-sidecar");
+    {
+        let repo = BeadsRepository::initialize(&ws_sidecar, Some("wal")).unwrap();
+        drop(repo);
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar_victim = outside_dir.join(format!("victim{suffix}"));
+        fs::write(&sidecar_victim, "external-sidecar-data\n").unwrap();
+        let sidecar_path = ws_sidecar
+            .join(".beads")
+            .join(format!("{BEADS_DATABASE_FILE}{suffix}"));
+        if fs::symlink_metadata(&sidecar_path).is_ok() {
+            fs::remove_file(&sidecar_path).unwrap();
+        }
+        symlink(&sidecar_victim, &sidecar_path).unwrap();
+
+        assert!(matches!(
+            BeadsRepository::initialize(&ws_sidecar, Some("wal")),
+            Err(BeadsError::Config(_))
+        ));
+        assert!(matches!(
+            BeadsRepository::open(&ws_sidecar),
+            Err(BeadsError::Config(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&sidecar_victim).unwrap(),
+            "external-sidecar-data\n"
+        );
+        fs::remove_file(&sidecar_path).unwrap();
     }
 }

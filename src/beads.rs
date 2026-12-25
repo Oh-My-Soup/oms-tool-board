@@ -1,5 +1,5 @@
 //! Native `BeadsRepository` and `BeadsToolExecutor` (`oms_sdk::Tool`)
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 //!
 //! Faithful to upstream `oh-my-soup/packages/coding-agent/src/tools/beads.ts`,
 //! `src/beads/repository.ts`, and `src/beads/sync.ts`:

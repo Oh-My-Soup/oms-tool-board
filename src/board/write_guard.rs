@@ -99,7 +99,7 @@ impl WriteGuardDecision {
     }
 }
 
-/// Pre-mutation filesystem write guard backed by [`BoardStore`], ready for Wave 2C runtime wiring.
+/// Pre-mutation filesystem write guard backed by [`BoardStore`] for runtime tool wiring.
 ///
 /// Evaluates active `HALT` (hard stop), foreign `DIBS` (exclusive turf claim), active `CONCERN`
 /// (warning/advisory or grant-gated hold), persisted RFC `grants`, and symbol `alias_root`

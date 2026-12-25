@@ -114,8 +114,9 @@ impl BeadsRepository {
             )));
         }
         fs::create_dir_all(&beads_dir)?;
-        ensure_native_beads_gitignore(&beads_dir)?;
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
+        validate_sqlite_db_path(&beads_dir, &db_path, false, &root)?;
+        ensure_native_beads_gitignore(&beads_dir)?;
         let config = load_beads_config(&beads_dir)?;
         let derived_prefix = match prefix {
             Some(requested) => sanitize_issue_prefix(requested),
@@ -170,16 +171,22 @@ impl BeadsRepository {
     pub fn open(workspace_root: impl Into<PathBuf>) -> Result<Self, BeadsError> {
         let root = workspace_root.into();
         let beads_dir = root.join(BEADS_DIR_NAME);
-        if fs::symlink_metadata(&beads_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(BeadsError::Config(format!(
-                "`{}` must not be a symlink",
-                beads_dir.display()
-            )));
+        match fs::symlink_metadata(&beads_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(BeadsError::Config(format!(
+                    "`{}` must not be a symlink",
+                    beads_dir.display()
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => return Err(BeadsError::NotInitialized(root)),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BeadsError::NotInitialized(root));
+            }
+            Err(error) => return Err(BeadsError::Io(error)),
         }
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
-        if !db_path.is_file() {
-            return Err(BeadsError::NotInitialized(root));
-        }
+        validate_sqlite_db_path(&beads_dir, &db_path, true, &root)?;
         let mut conn = open_sqlite_wal(&db_path)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !(MIN_SUPPORTED_BEADS_SCHEMA_VERSION..=NATIVE_BEADS_SCHEMA_VERSION).contains(&version) {
@@ -397,4 +404,44 @@ impl BeadsRepository {
             cycles: loaded.cycles,
         })
     }
+}
+
+fn validate_sqlite_db_path(
+    beads_dir: &Path,
+    db_path: &Path,
+    must_exist: bool,
+    root: &Path,
+) -> Result<(), BeadsError> {
+    match fs::symlink_metadata(db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(BeadsError::Config(format!(
+                    "`{}` must not be a symlink",
+                    db_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(BeadsError::Config(format!(
+                    "`{}` must be a regular SQLite database file",
+                    db_path.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if must_exist {
+                return Err(BeadsError::NotInitialized(root.to_path_buf()));
+            }
+        }
+        Err(error) => return Err(BeadsError::Io(error)),
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = beads_dir.join(format!("{BEADS_DATABASE_FILE}{suffix}"));
+        if fs::symlink_metadata(&sidecar).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(BeadsError::Config(format!(
+                "`{}` must not be a symlink",
+                sidecar.display()
+            )));
+        }
+    }
+    Ok(())
 }

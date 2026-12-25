@@ -37,6 +37,7 @@ const SCRUBBED_GIT_ENV_KEYS: &[&str] = &[
     "GIT_ATTR_SOURCE",
     "GIT_DEFAULT_HASH",
     "GIT_CEILING_DIRECTORIES",
+    "GIT_ALLOW_PROTOCOL",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_GLOBAL",
@@ -371,12 +372,7 @@ pub(super) fn non_empty_detail(out: &GitOutput) -> String {
     format!("git exited with status {}", out.exit_code)
 }
 
-pub(super) fn run_git(
-    cwd: &Path,
-    args: &[&str],
-    extra_env: &[(&str, String)],
-    allow_failure: bool,
-) -> Result<GitOutput, BeadsError> {
+fn build_git_command(cwd: &Path, args: &[&str], extra_env: &[(&str, String)]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(cwd)
@@ -397,6 +393,16 @@ pub(super) fn run_git(
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
+    cmd
+}
+
+pub(super) fn run_git(
+    cwd: &Path,
+    args: &[&str],
+    extra_env: &[(&str, String)],
+    allow_failure: bool,
+) -> Result<GitOutput, BeadsError> {
+    let mut cmd = build_git_command(cwd, args, extra_env);
 
     let mut child = cmd.spawn().map_err(|error| {
         BeadsError::SyncFailed(format!(
@@ -541,6 +547,19 @@ mod tests {
         assert_eq!(
             redact_url_credentials("https://github.com/org/repo@v1"),
             "https://github.com/org/repo@v1"
+        );
+    }
+
+    #[test]
+    fn git_command_builder_scrubs_git_allow_protocol_and_override_env_vars() {
+        assert!(SCRUBBED_GIT_ENV_KEYS.contains(&"GIT_ALLOW_PROTOCOL"));
+
+        let cmd = build_git_command(Path::new("/tmp"), &["status"], &[]);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(key, val)| *key == "GIT_ALLOW_PROTOCOL" && val.is_none()),
+            "GIT_ALLOW_PROTOCOL must be explicitly scrubbed from spawned git commands"
         );
     }
 }

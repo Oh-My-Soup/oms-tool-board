@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
-    hierarchy::load_alias_class_scopes,
     moderation::{resolve_target_agent, verify_moderator_authority},
     scope::{
         is_lockable_scope, scope_covers_on_boards, scope_to_turf_scope, scopes_overlap_on_boards,
@@ -370,8 +369,12 @@ pub(in crate::board) fn commit_rfc_in_tx(
     Ok(())
 }
 
-/// Look up an active persisted RFC grant (`write` or `delete`) for `agent_id` covering
-/// `target_scope` (or any of its `alias_root` equivalents) on `board_id` at `now_ms`.
+/// Look up an active persisted RFC grant (`write` or `delete`) for `agent_id` whose granted scope
+/// directly covers `target_scope` on `board_id` at `now_ms`.
+///
+/// Permissive grants are intentionally not expanded through unprivileged `alias_root` equivalence
+/// classes (`CS-34`), preventing non-moderators from amplifying a narrow moderator-signed grant
+/// onto unrelated files or enclosing directories via `merge_alias_classes` or `XREF(rel="alias")`.
 pub(in crate::board) fn find_active_grant_for_agent(
     conn: &Connection,
     agent_id: u64,
@@ -379,7 +382,6 @@ pub(in crate::board) fn find_active_grant_for_agent(
     target_scope: &str,
     now_ms: u64,
 ) -> Result<Option<RfcGrant>, BoardError> {
-    let target_aliases = load_alias_class_scopes(conn, target_scope)?;
     let mut stmt = conn.prepare(
         "SELECT id, agent_id, agent_handle, board_id, scope, kind, from_ms, until_ms, rfc_id, granted_by_handle, watermark
          FROM grants
@@ -391,13 +393,7 @@ pub(in crate::board) fn find_active_grant_for_agent(
         .collect::<Result<Vec<_>, _>>()?;
 
     for grant in grants {
-        let grant_aliases = load_alias_class_scopes(conn, &grant.scope)?;
-        let covers_target = grant_aliases.iter().any(|grant_candidate| {
-            target_aliases.iter().any(|target_candidate| {
-                scope_covers_on_boards(grant_candidate, grant.board_id, target_candidate, board_id)
-            })
-        });
-        if covers_target {
+        if scope_covers_on_boards(&grant.scope, grant.board_id, target_scope, board_id) {
             return Ok(Some(grant));
         }
     }

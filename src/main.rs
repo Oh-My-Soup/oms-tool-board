@@ -1,6 +1,6 @@
 //! `oms-tool-board` — Standalone confined Protobuf stdio RPC server binary hosting
 //! both `board` (`BoardToolExecutor`) and `beads` (`BeadsToolExecutor`)
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 
 #![forbid(unsafe_code)]
 #![expect(clippy::print_stderr, reason = "command line diagnostics")]

@@ -97,19 +97,40 @@ pub(in crate::beads) fn ensure_native_beads_gitignore(beads_dir: &Path) -> Resul
     Ok(())
 }
 
-fn interchange_paths(
-    beads_dir: &Path,
-    generation: &str,
-    kind: &str,
-) -> (PathBuf, PathBuf, PathBuf) {
-    let target = beads_dir.join(if kind == "issues" {
-        BEADS_ISSUES_JSONL_FILE
-    } else {
-        BEADS_MEMORIES_JSONL_FILE
-    });
-    let staged = beads_dir.join(format!(".oms-interchange-{generation}-{kind}.new"));
-    let backup = beads_dir.join(format!(".oms-interchange-{generation}-{kind}.old"));
-    (target, staged, backup)
+struct InterchangeEntry {
+    target_name: &'static str,
+    staged_name: String,
+    backup_name: String,
+    temp_backup_name: String,
+    target: PathBuf,
+    staged: PathBuf,
+    backup: PathBuf,
+    temp_backup: PathBuf,
+    had_target: bool,
+}
+
+impl InterchangeEntry {
+    fn new(beads_dir: &Path, generation: &str, kind: &str, had_target: bool) -> Self {
+        let target_name = if kind == "issues" {
+            BEADS_ISSUES_JSONL_FILE
+        } else {
+            BEADS_MEMORIES_JSONL_FILE
+        };
+        let staged_name = format!(".oms-interchange-{generation}-{kind}.new");
+        let backup_name = format!(".oms-interchange-{generation}-{kind}.old");
+        let temp_backup_name = format!(".oms-interchange-{generation}-{kind}.old.tmp");
+        Self {
+            target: beads_dir.join(target_name),
+            staged: beads_dir.join(&staged_name),
+            backup: beads_dir.join(&backup_name),
+            temp_backup: beads_dir.join(&temp_backup_name),
+            target_name,
+            staged_name,
+            backup_name,
+            temp_backup_name,
+            had_target,
+        }
+    }
 }
 
 fn remove_file_if_exists(file: &Path) -> Result<(), BeadsError> {
@@ -120,8 +141,28 @@ fn remove_file_if_exists(file: &Path) -> Result<(), BeadsError> {
     }
 }
 
+fn remove_confined_file(confined: &ConfinedRoot, filename: &str) -> Result<(), BeadsError> {
+    match confined.remove_file(filename) {
+        Ok(()) | Err(FsSafeError::NotFound { .. }) => Ok(()),
+        Err(error) => Err(BeadsError::Interchange(format!(
+            "unable to remove `{filename}` securely: {error}"
+        ))),
+    }
+}
+
+fn cleanup_legacy_journal_tmp(confined: &ConfinedRoot) -> Result<(), BeadsError> {
+    let legacy_tmp = format!("{BEADS_INTERCHANGE_JOURNAL_FILE}.tmp");
+    match confined.stat_entry(&legacy_tmp) {
+        Ok(info) if info.kind == EntryKind::File => remove_confined_file(confined, &legacy_tmp),
+        Ok(_) | Err(FsSafeError::NotFound { .. }) => Ok(()),
+        Err(error) => Err(BeadsError::Interchange(format!(
+            "unable to inspect legacy `{legacy_tmp}` securely: {error}"
+        ))),
+    }
+}
+
 fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), BeadsError> {
-    let mut file = File::create(path)?;
+    let mut file = File::options().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -136,72 +177,70 @@ fn remove_file_best_effort(file: &Path) {
 }
 
 fn preserve_target(
+    confined: &ConfinedRoot,
     beads_dir: &Path,
-    target_name: &str,
-    target: &Path,
-    backup: &Path,
+    entry: &InterchangeEntry,
 ) -> Result<(), BeadsError> {
-    let meta = fs::symlink_metadata(target)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !check_optional_regular_entry(confined, entry.target_name, "target")? {
         return Err(BeadsError::Interchange(format!(
-            "refused to preserve non-regular interchange file `{target_name}`"
+            "refused to preserve missing interchange file `{}`",
+            entry.target_name
         )));
     }
+    let has_backup = check_optional_regular_entry(confined, &entry.backup_name, "backup file")?;
+    let has_temp_backup =
+        check_optional_regular_entry(confined, &entry.temp_backup_name, "backup temp file")?;
+
     if cfg!(windows) {
-        remove_file_if_exists(backup)?;
-        oms_platform_user::rename(target, backup)?;
+        if has_backup {
+            remove_file_if_exists(&entry.backup)?;
+        }
+        oms_platform_user::rename(&entry.target, &entry.backup)?;
         return Ok(());
     }
-    let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
-        BeadsError::Interchange(format!(
-            "unable to open `{}` securely while backing up `{target_name}`: {error}",
-            beads_dir.display()
-        ))
-    })?;
-    let temp_backup = backup.with_extension("old.tmp");
-    remove_file_if_exists(&temp_backup)?;
+
+    if has_temp_backup {
+        remove_file_if_exists(&entry.temp_backup)?;
+    }
     let copy_result = (|| -> Result<(), BeadsError> {
-        let mut src = confined.open_file_readonly(target_name).map_err(|error| {
-            BeadsError::Interchange(format!(
-                "unable to open `{target_name}` securely for backup: {error}"
-            ))
-        })?;
+        let mut src = confined
+            .open_file_readonly(entry.target_name)
+            .map_err(|error| {
+                BeadsError::Interchange(format!(
+                    "unable to open `{}` securely for backup: {error}",
+                    entry.target_name
+                ))
+            })?;
         let mut dst = File::options()
             .write(true)
             .create_new(true)
-            .open(&temp_backup)?;
+            .open(&entry.temp_backup)?;
         io::copy(&mut src, &mut dst)?;
         dst.sync_all()?;
         Ok(())
     })();
     if let Err(error) = copy_result {
-        remove_file_best_effort(&temp_backup);
+        remove_file_best_effort(&entry.temp_backup);
         return Err(error);
     }
-    if let Err(error) = oms_platform_user::rename(&temp_backup, backup) {
-        remove_file_best_effort(&temp_backup);
+    if let Err(error) = oms_platform_user::rename(&entry.temp_backup, &entry.backup) {
+        remove_file_best_effort(&entry.temp_backup);
         return Err(BeadsError::Io(error));
     }
     oms_platform_user::sync_directory(beads_dir)?;
     Ok(())
 }
 
-fn read_interchange_journal(beads_dir: &Path) -> Result<Option<InterchangeJournal>, BeadsError> {
-    let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
-        BeadsError::Interchange(format!(
-            "unable to open `{}` securely for interchange recovery: {error}",
-            beads_dir.display()
-        ))
-    })?;
+fn read_interchange_journal(
+    confined: &ConfinedRoot,
+) -> Result<Option<InterchangeJournal>, BeadsError> {
     let read = match confined.read_file_bounded(
         BEADS_INTERCHANGE_JOURNAL_FILE,
         MAX_INTERCHANGE_JOURNAL_BYTES,
     ) {
         Ok(bounded) => bounded,
         Err(FsSafeError::NotFound { .. }) => {
-            remove_file_if_exists(
-                &beads_dir.join(format!("{BEADS_INTERCHANGE_JOURNAL_FILE}.tmp")),
-            )?;
+            cleanup_legacy_journal_tmp(confined)?;
             return Ok(None);
         }
         Err(error) => {
@@ -259,66 +298,89 @@ pub(in crate::beads) fn recover_interchange_publication(
     tx: &Transaction<'_>,
     beads_dir: &Path,
 ) -> Result<(), BeadsError> {
-    let Some(journal) = read_interchange_journal(beads_dir)? else {
+    let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
+        BeadsError::Interchange(format!(
+            "unable to open `{}` securely for interchange recovery: {error}",
+            beads_dir.display()
+        ))
+    })?;
+    let Some(journal) = read_interchange_journal(&confined)? else {
         return Ok(());
     };
     let entries = [
-        (
-            BEADS_ISSUES_JSONL_FILE,
-            interchange_paths(beads_dir, &journal.generation, "issues"),
-            journal.had_issues,
-        ),
-        (
-            BEADS_MEMORIES_JSONL_FILE,
-            interchange_paths(beads_dir, &journal.generation, "memories"),
+        InterchangeEntry::new(beads_dir, &journal.generation, "issues", journal.had_issues),
+        InterchangeEntry::new(
+            beads_dir,
+            &journal.generation,
+            "memories",
             journal.had_memories,
         ),
     ];
 
+    // Pre-validate every recovery path without following symlinks before mutating any file.
+    let mut entry_states = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let has_target = check_optional_regular_entry(&confined, entry.target_name, "target")?;
+        let has_staged =
+            check_optional_regular_entry(&confined, &entry.staged_name, "staged file")?;
+        let has_backup =
+            check_optional_regular_entry(&confined, &entry.backup_name, "backup file")?;
+        let _has_temp_backup =
+            check_optional_regular_entry(&confined, &entry.temp_backup_name, "backup temp file")?;
+        entry_states.push((entry, has_target, has_staged, has_backup));
+    }
+
     let roll_forward = read_interchange_generation(tx)? == journal.generation;
     if roll_forward {
-        for (target_name, (target, staged, backup), had_target) in &entries {
-            if staged.is_file() {
-                if *had_target && !backup.is_file() {
-                    if !target.is_file() {
+        for (entry, has_target, has_staged, has_backup) in &entry_states {
+            if *has_staged {
+                if entry.had_target && !*has_backup {
+                    if !*has_target {
                         return Err(BeadsError::Interchange(
                             "interchange recovery lost prior snapshot".into(),
                         ));
                     }
-                    preserve_target(beads_dir, target_name, target, backup)?;
-                } else {
-                    remove_file_if_exists(target)?;
+                    preserve_target(&confined, beads_dir, entry)?;
+                } else if *has_target {
+                    remove_confined_file(&confined, entry.target_name)?;
                 }
-                oms_platform_user::rename(staged, target)?;
+                oms_platform_user::rename(&entry.staged, &entry.target)?;
             }
-            if !target.is_file() {
+            if !check_optional_regular_entry(&confined, entry.target_name, "target")? {
                 return Err(BeadsError::Interchange(
                     "interchange recovery missing committed snapshot".into(),
                 ));
             }
         }
     } else {
-        for (_target_name, (target, staged, backup), had_target) in &entries {
-            if backup.is_file() {
-                remove_file_if_exists(target)?;
-                oms_platform_user::rename(backup, target)?;
-            } else if !*had_target {
-                remove_file_if_exists(target)?;
-            } else if !target.is_file() {
+        for (entry, has_target, has_staged, has_backup) in &entry_states {
+            if *has_backup {
+                if *has_target {
+                    remove_confined_file(&confined, entry.target_name)?;
+                }
+                oms_platform_user::rename(&entry.backup, &entry.target)?;
+            } else if !entry.had_target {
+                if *has_target {
+                    remove_confined_file(&confined, entry.target_name)?;
+                }
+            } else if !*has_target {
                 return Err(BeadsError::Interchange(
                     "interchange recovery missing last committed snapshot".into(),
                 ));
             }
-            remove_file_if_exists(staged)?;
+            if *has_staged {
+                remove_file_if_exists(&entry.staged)?;
+            }
         }
     }
 
-    for (_target_name, (_target, staged, backup), _had_target) in &entries {
-        remove_file_if_exists(staged)?;
-        remove_file_if_exists(backup)?;
-        remove_file_if_exists(&backup.with_extension("old.tmp"))?;
+    for entry in &entries {
+        remove_file_if_exists(&entry.staged)?;
+        remove_file_if_exists(&entry.backup)?;
+        remove_file_if_exists(&entry.temp_backup)?;
     }
-    remove_file_if_exists(&beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE))?;
+    remove_confined_file(&confined, BEADS_INTERCHANGE_JOURNAL_FILE)?;
+    cleanup_legacy_journal_tmp(&confined)?;
     oms_platform_user::sync_directory(beads_dir)?;
     Ok(())
 }
@@ -344,47 +406,52 @@ pub(super) fn publish_interchange_snapshot(
             beads_dir.display()
         ))
     })?;
-    let had_issues = check_optional_regular_target(&confined, BEADS_ISSUES_JSONL_FILE)?;
-    let had_memories = check_optional_regular_target(&confined, BEADS_MEMORIES_JSONL_FILE)?;
+    let had_issues = check_optional_regular_entry(&confined, BEADS_ISSUES_JSONL_FILE, "target")?;
+    let had_memories =
+        check_optional_regular_entry(&confined, BEADS_MEMORIES_JSONL_FILE, "target")?;
 
     let generation = generate_generation_hex()?;
-    let issues = interchange_paths(beads_dir, &generation, "issues");
-    let memories = interchange_paths(beads_dir, &generation, "memories");
+    let issues = InterchangeEntry::new(beads_dir, &generation, "issues", had_issues);
+    let memories = InterchangeEntry::new(beads_dir, &generation, "memories", had_memories);
     let journal = InterchangeJournal {
         version: INTERCHANGE_JOURNAL_VERSION,
         generation: generation.clone(),
         had_issues,
         had_memories,
     };
-    let journal_path = beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE);
-    let journal_tmp = beads_dir.join(format!("{BEADS_INTERCHANGE_JOURNAL_FILE}.tmp"));
 
     let stage_result = (|| -> Result<(), BeadsError> {
-        write_and_sync(&issues.1, snapshot.issues_jsonl.as_bytes())?;
-        write_and_sync(&memories.1, snapshot.memories_jsonl.as_bytes())?;
+        write_and_sync(&issues.staged, snapshot.issues_jsonl.as_bytes())?;
+        write_and_sync(&memories.staged, snapshot.memories_jsonl.as_bytes())?;
         let mut encoded_journal = serde_json::to_vec(&journal)?;
         encoded_journal.push(b'\n');
-        write_and_sync(&journal_tmp, &encoded_journal)?;
-        oms_platform_user::rename(&journal_tmp, &journal_path)?;
+        confined
+            .write_file_atomic(
+                BEADS_INTERCHANGE_JOURNAL_FILE,
+                &encoded_journal,
+                false,
+                true,
+            )
+            .map_err(|error| {
+                BeadsError::Interchange(format!(
+                    "unable to write native Beads interchange journal securely: {error}"
+                ))
+            })?;
         oms_platform_user::sync_directory(beads_dir)?;
         Ok(())
     })();
 
     if let Err(error) = stage_result {
-        remove_file_best_effort(&issues.1);
-        remove_file_best_effort(&memories.1);
-        remove_file_best_effort(&journal_tmp);
+        remove_file_best_effort(&issues.staged);
+        remove_file_best_effort(&memories.staged);
         return Err(error);
     }
 
-    for (target_name, (target, staged, backup), had_target) in [
-        (BEADS_ISSUES_JSONL_FILE, &issues, had_issues),
-        (BEADS_MEMORIES_JSONL_FILE, &memories, had_memories),
-    ] {
-        if had_target {
-            preserve_target(beads_dir, target_name, target, backup)?;
+    for entry in [&issues, &memories] {
+        if entry.had_target {
+            preserve_target(&confined, beads_dir, entry)?;
         }
-        oms_platform_user::rename(staged, target)?;
+        oms_platform_user::rename(&entry.staged, &entry.target)?;
     }
     oms_platform_user::sync_directory(beads_dir)?;
 
@@ -396,18 +463,49 @@ pub(super) fn publish_interchange_snapshot(
     Ok(())
 }
 
-fn check_optional_regular_target(
+fn check_optional_regular_entry(
     confined: &ConfinedRoot,
     filename: &str,
+    label: &str,
 ) -> Result<bool, BeadsError> {
     match confined.stat_entry(filename) {
         Ok(info) if info.kind == EntryKind::File => Ok(true),
         Ok(_) => Err(BeadsError::Interchange(format!(
-            "refused to overwrite non-regular interchange target `{filename}`"
+            "refused non-regular interchange {label} `{filename}`"
         ))),
         Err(FsSafeError::NotFound { .. }) => Ok(false),
         Err(error) => Err(BeadsError::Interchange(format!(
-            "unable to stat `{filename}` securely: {error}"
+            "unable to stat interchange {label} `{filename}` securely: {error}"
         ))),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn write_and_sync_refuses_symlinks_and_existing_files_without_truncating_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let victim = tmp.path().join("outside-victim.txt");
+        fs::write(&victim, "preserved-content\n").expect("write victim");
+
+        let link = tmp.path().join("staged.new");
+        symlink(&victim, &link).expect("create symlink");
+        assert!(write_and_sync(&link, b"overwritten\n").is_err());
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "preserved-content\n"
+        );
+
+        let existing = tmp.path().join("existing.new");
+        fs::write(&existing, "keep-me\n").expect("write existing");
+        assert!(write_and_sync(&existing, b"overwrite\n").is_err());
+        assert_eq!(
+            fs::read_to_string(&existing).expect("read existing"),
+            "keep-me\n"
+        );
     }
 }

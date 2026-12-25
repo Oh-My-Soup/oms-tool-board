@@ -1,6 +1,6 @@
 //! `oms-tool-board` (`oms/tool-board`) — Governed multi-agent epistemic **Board** (`board` tool)
 //! and native **Beads** project issue/dependency-DAG tracker (`beads` tool) pack for OMS v2
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 //!
 //! # Public Components
 //! - [`BoardStore`] & [`BoardToolExecutor`] (`src/board/`): SQLite WAL epistemic multi-agent

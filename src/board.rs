@@ -1,5 +1,5 @@
 //! Governed Multi-Agent Epistemic `BoardStore`, `BoardMountTable`, `BoardWriteGuard`, and
-//! `BoardToolExecutor` (`oms_sdk::Tool`) (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
+//! `BoardToolExecutor` (`oms_sdk::Tool`) (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 //!
 //! Faithful to upstream `oh-my-soup/packages/coding-agent/src/tools/board.ts` and `src/board/*`:
 //! - SQLite WAL persistence with a checked non-wrapping monotonic `watermark: u64` clock
