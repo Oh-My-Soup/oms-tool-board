@@ -15,7 +15,7 @@ use crate::board::{
     blob::sha256_hex,
     claim::DistinctClaimEdge,
     error::BoardError,
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     inbox::{extract_inline_mentions, resolve_agent_mention},
     memory::{PostMemory, load_post_memory},
     post_type::{EpistemicBasis, PostType},
@@ -208,6 +208,14 @@ impl BoardStore {
         reason = "public signature takes the request by value"
     )]
     pub fn post(&self, auth: &AgentAuth, req: PostRequest) -> Result<BoardPost, BoardError> {
+        self.post_with_auth(AuthInput::Public(auth), &req)
+    }
+
+    pub(super) fn post_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        req: &PostRequest,
+    ) -> Result<BoardPost, BoardError> {
         if req.body.len() > MAX_POST_BODY_BYTES {
             return Err(BoardError::InvalidArgument(format!(
                 "post body exceeds {MAX_POST_BODY_BYTES} byte cap"
@@ -223,12 +231,13 @@ impl BoardStore {
         for raw_sc in &req.scope {
             normalized_scopes.push(self.normalize_scope_str(raw_sc)?);
         }
-        let memory = PostMemory::check(self, &req)?;
+        let memory = PostMemory::check(self, req)?;
         if normalized_scopes.is_empty() {
             normalized_scopes.extend(memory.file_scopes());
         }
 
-        self.with_mutation_tx(auth, |tx, agent, wm, prev_wm, now_ms| {
+        let binding = SignedRequestBinding::post(req)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, prev_wm, now_ms| {
             let head_thread_id = resolve_head(tx, Supersedable::Thread, req.thread_id)?;
             let board_id: u64 = tx.query_row(
                 "SELECT board_id FROM threads WHERE id = ?1",
@@ -243,7 +252,7 @@ impl BoardStore {
                 prev_wm,
                 now_ms,
             };
-            let draft = self.draft_post(tx, agent, &req, &site, normalized_scopes)?;
+            let draft = self.draft_post(tx, agent, req, &site, normalized_scopes)?;
             for sc in &draft.scopes {
                 ensure_symbol_for_scope(tx, board_id, sc, &agent.handle, wm)?;
             }
@@ -362,7 +371,7 @@ impl BoardStore {
                 }
             }
 
-            apply_post_effects(tx, agent, &req, &site, &draft, post_id)?;
+            apply_post_effects(tx, agent, req, &site, &draft, post_id)?;
 
             load_post_from_conn(tx, post_id)
         })

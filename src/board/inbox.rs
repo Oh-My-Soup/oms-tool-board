@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
-    identity::AgentAuth,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
     post::{BoardPost, load_post_from_conn, require_post_exists},
     post_type::PostType,
     scope::scopes_overlap,
@@ -71,7 +71,18 @@ impl BoardStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<InboxItem>, BoardError> {
-        self.with_authenticated_read(auth, |tx, agent, _wm, _now_ms| {
+        self.inbox_with_auth(AuthInput::Public(auth), up_to_watermark, limit, offset)
+    }
+
+    pub(super) fn inbox_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        up_to_watermark: Option<u64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<InboxItem>, BoardError> {
+        let binding = SignedRequestBinding::inbox(up_to_watermark, limit, offset)?;
+        self.with_authenticated_read(auth, &binding, |tx, agent, _wm, _now_ms| {
             load_inbox_for_agent(tx, agent, up_to_watermark, limit, offset)
         })
     }
@@ -84,13 +95,23 @@ impl BoardStore {
         ids: &[u64],
         up_to_watermark: Option<u64>,
     ) -> Result<AckReceipt, BoardError> {
+        self.ack_with_auth(AuthInput::Public(auth), ids, up_to_watermark)
+    }
+
+    pub(super) fn ack_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        ids: &[u64],
+        up_to_watermark: Option<u64>,
+    ) -> Result<AckReceipt, BoardError> {
         if ids.is_empty() && up_to_watermark.is_none() {
             return Err(BoardError::InvalidArgument(
                 "ack requires non-empty `ids` or `up_to_watermark`".into(),
             ));
         }
 
-        self.with_mutation_tx(auth, |tx, agent, wm, prev_wm, _now_ms| {
+        let binding = SignedRequestBinding::ack(ids, up_to_watermark)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, prev_wm, _now_ms| {
             let mut acked_ids = BTreeSet::new();
 
             for &pid in ids {
@@ -177,7 +198,17 @@ impl BoardStore {
         kind: WatchKind,
         target_id: u64,
     ) -> Result<u64, BoardError> {
-        self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, _now_ms| {
+        self.watch_with_auth(AuthInput::Public(auth), kind, target_id)
+    }
+
+    pub(super) fn watch_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        kind: WatchKind,
+        target_id: u64,
+    ) -> Result<u64, BoardError> {
+        let binding = SignedRequestBinding::watch(kind, target_id)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, _now_ms| {
             let target_scope = validate_watch_target(tx, kind, target_id)?;
             tx.execute(
                 "INSERT OR REPLACE INTO watches (agent_id, kind, target_id, target_scope, watermark)
@@ -202,7 +233,17 @@ impl BoardStore {
         kind: WatchKind,
         target_id: u64,
     ) -> Result<u64, BoardError> {
-        self.with_mutation_tx(auth, |tx, agent, wm, _prev_wm, _now_ms| {
+        self.unwatch_with_auth(AuthInput::Public(auth), kind, target_id)
+    }
+
+    pub(super) fn unwatch_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        kind: WatchKind,
+        target_id: u64,
+    ) -> Result<u64, BoardError> {
+        let binding = SignedRequestBinding::unwatch(kind, target_id)?;
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, _now_ms| {
             let _ = validate_watch_target(tx, kind, target_id)?;
             tx.execute(
                 "DELETE FROM watches WHERE agent_id = ?1 AND kind = ?2 AND target_id = ?3",

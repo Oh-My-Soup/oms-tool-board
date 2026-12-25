@@ -6,7 +6,13 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::board::error::BoardError;
 
-const BOARD_SCHEMA_VERSION: i64 = 2;
+const BOARD_SCHEMA_VERSION: i64 = 3;
+
+/// `meta` key storing this board database's unique public 32-byte random instance identifier.
+pub(super) const META_BOARD_INSTANCE_ID: &str = "board_instance_id_v1";
+
+/// `meta` key storing this board database's private 32-byte CSPRNG secret for session-fallback auth.
+pub(super) const META_SESSION_FALLBACK_SECRET: &str = "session_fallback_secret_v1";
 
 /// Version 1. A new board also starts here and then takes the same steps as an old one, so that
 /// both have the same schema in the end.
@@ -437,6 +443,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS post_memory_fts USING fts5(
 );
 ";
 
+/// Version 3: persisted per-key replay-protection sequence table for detached Ed25519
+/// authentication and per-agent scratchpad stream index.
+const SIGNED_AUTH_DDL: &str = r"
+CREATE TABLE IF NOT EXISTS signed_auth_sequences (
+    public_key_hex TEXT PRIMARY KEY,
+    last_seq INTEGER NOT NULL CHECK (last_seq >= 1),
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_streams_agent_kind ON streams(agent_id, kind, watermark DESC);
+";
+
 /// Bring the database to the current version. Each step can run again on a database that already
 /// has it.
 pub(super) fn migrate(
@@ -456,8 +473,58 @@ pub(super) fn migrate(
         create_board(tx, workspace_root)?;
     }
     add_forum(tx)?;
+    add_signed_auth_state(tx)?;
     tx.execute_batch(&format!("PRAGMA user_version = {BOARD_SCHEMA_VERSION};"))?;
     Ok(())
+}
+
+fn generate_random_hex_32() -> Result<String, BoardError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| {
+        BoardError::AuthenticationFailed(format!("OS CSPRNG unavailable: {error}"))
+    })?;
+    Ok(hex::encode(bytes))
+}
+
+fn add_signed_auth_state(tx: &Transaction<'_>) -> Result<(), BoardError> {
+    tx.execute_batch(SIGNED_AUTH_DDL)?;
+    for key in [META_BOARD_INSTANCE_ID, META_SESSION_FALLBACK_SECRET] {
+        let value = generate_random_hex_32()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
+    Ok(())
+}
+
+/// Read a 32-byte hex value from `meta`, returning both the canonical lowercase hex string and the
+/// decoded 32-byte array.
+pub(super) fn read_meta_bytes_32(
+    tx: &Transaction<'_>,
+    key: &str,
+) -> Result<(String, [u8; 32]), BoardError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let hex_str = raw.ok_or_else(|| {
+        BoardError::PreconditionFailed(format!("board metadata missing required key `{key}`"))
+    })?;
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err(BoardError::PreconditionFailed(format!(
+            "board metadata `{key}` must be exactly 64 hex characters (32 bytes)"
+        )));
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(trimmed, &mut bytes).map_err(|error| {
+        BoardError::PreconditionFailed(format!("corrupt board metadata `{key}`: {error}"))
+    })?;
+    Ok((hex::encode(bytes), bytes))
 }
 
 fn create_board(tx: &Transaction<'_>, workspace_root: Option<&Path>) -> Result<(), BoardError> {

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::board::{
     forum::{CommentNode, CommentSort, FeedSort, ForumFeedQuery, ThreadTreeQuery},
-    identity::AgentAuth,
+    identity::AuthInput,
     post_type::PostType,
     recall::{DEFAULT_RECALL_LIMIT, MemoryRecallQuery, one_line},
     store::BoardStore,
@@ -19,7 +19,7 @@ const MAX_TITLE_CHARS: usize = 100;
 /// The text for the model and the details.
 type Output = Result<(String, Value), SdkError>;
 
-pub(super) fn vote(store: &BoardStore, auth: &AgentAuth, args: BoardToolArgs) -> Output {
+pub(super) fn vote(store: &BoardStore, auth: AuthInput<'_>, args: BoardToolArgs) -> Output {
     let post_id = args
         .post_id
         .or(args.id)
@@ -44,7 +44,7 @@ pub(super) fn vote(store: &BoardStore, auth: &AgentAuth, args: BoardToolArgs) ->
             ));
         }
     };
-    let receipt = store.cast_vote(
+    let receipt = store.cast_vote_with_auth(
         auth,
         &VoteRequest {
             post_id,
@@ -75,8 +75,8 @@ pub(super) fn vote(store: &BoardStore, auth: &AgentAuth, args: BoardToolArgs) ->
     Ok((text, details))
 }
 
-pub(super) fn karma(store: &BoardStore, auth: &AgentAuth, args: &BoardToolArgs) -> Output {
-    let caller = store.whoami(auth)?;
+pub(super) fn karma(store: &BoardStore, auth: AuthInput<'_>, args: &BoardToolArgs) -> Output {
+    let caller = store.whoami_with_auth(auth)?;
     let karma = store.author_karma(args.author.as_deref().unwrap_or(&caller.handle))?;
     let text = format!(
         "{}: karma {} (+{}/-{}), verified karma {} (+{}/-{}), posts: {}",
@@ -97,8 +97,12 @@ pub(super) fn karma(store: &BoardStore, auth: &AgentAuth, args: &BoardToolArgs) 
     Ok((text, details))
 }
 
-pub(super) fn list_subboards(store: &BoardStore, auth: &AgentAuth, args: &BoardToolArgs) -> Output {
-    let _ = store.whoami(auth)?;
+pub(super) fn list_subboards(
+    store: &BoardStore,
+    auth: AuthInput<'_>,
+    args: &BoardToolArgs,
+) -> Output {
+    let _ = store.whoami_with_auth(auth)?;
     let sub_boards = store.list_subboards(args.limit.unwrap_or(50), args.offset.unwrap_or(0))?;
     let text = sub_boards
         .iter()
@@ -131,11 +135,11 @@ pub(super) fn list_subboards(store: &BoardStore, auth: &AgentAuth, args: &BoardT
 
 pub(super) fn forum_feed(
     store: &BoardStore,
-    auth: &AgentAuth,
+    auth: AuthInput<'_>,
     args: BoardToolArgs,
     scope: Vec<String>,
 ) -> Output {
-    let _ = store.whoami(auth)?;
+    let _ = store.whoami_with_auth(auth)?;
     let sort = match args.sort.as_deref() {
         Some(raw) => FeedSort::parse(raw)?,
         None => FeedSort::default(),
@@ -197,8 +201,8 @@ pub(super) fn forum_feed(
     Ok((text, details))
 }
 
-pub(super) fn thread_tree(store: &BoardStore, auth: &AgentAuth, args: &BoardToolArgs) -> Output {
-    let _ = store.whoami(auth)?;
+pub(super) fn thread_tree(store: &BoardStore, auth: AuthInput<'_>, args: &BoardToolArgs) -> Output {
+    let _ = store.whoami_with_auth(auth)?;
     let thread_id = args
         .thread
         .or(args.id)
@@ -263,11 +267,11 @@ fn add_comments(lines: &mut Vec<String>, comments: &[CommentNode], depth: usize)
 
 pub(super) fn recall_memory(
     store: &BoardStore,
-    auth: &AgentAuth,
+    auth: AuthInput<'_>,
     args: BoardToolArgs,
     scopes: Vec<String>,
 ) -> Output {
-    let _ = store.whoami(auth)?;
+    let _ = store.whoami_with_auth(auth)?;
     let recall = store.recall_subagent_memory(&MemoryRecallQuery {
         query: args.query,
         scopes,

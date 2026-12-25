@@ -51,7 +51,11 @@ pub use forum::{
     CommentNode, CommentSort, DEFAULT_BOARD_CHANNEL, FeedSort, ForumFeedEntry, ForumFeedQuery,
     SubBoard, ThreadTree, ThreadTreeQuery, WELL_KNOWN_BOARD_CHANNELS, normalize_board_channel,
 };
-pub use identity::{AgentAuth, AgentCredentials, derive_tripcode_handle, derive_tripcode_suffix};
+pub use identity::{
+    AgentAuth, AgentCredentials, MAX_SIGNED_PAYLOAD_BYTES, SIGNED_AUTH_DOMAIN,
+    SignedRequestBinding, SignedSurface, derive_tripcode_handle, derive_tripcode_suffix,
+    format_signed_payload,
+};
 pub use inbox::{AckReceipt, InboxItem, WatchKind};
 pub use memory::{
     MAX_ERROR_SIGNATURE_BYTES, MAX_ERROR_SIGNATURES, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS,

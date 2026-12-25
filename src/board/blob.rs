@@ -4,7 +4,11 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::board::{error::BoardError, identity::AgentAuth, store::BoardStore};
+use crate::board::{
+    error::BoardError,
+    identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    store::BoardStore,
+};
 
 /// Maximum blob payload size in bytes (4 MiB).
 pub const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
@@ -32,6 +36,15 @@ impl BoardStore {
         bytes: &[u8],
         mime: &str,
     ) -> Result<BlobEntry, BoardError> {
+        self.put_blob_with_auth(AuthInput::Public(auth), bytes, mime)
+    }
+
+    pub(super) fn put_blob_with_auth(
+        &self,
+        auth: AuthInput<'_>,
+        bytes: &[u8],
+        mime: &str,
+    ) -> Result<BlobEntry, BoardError> {
         if bytes.len() > MAX_BLOB_BYTES {
             return Err(BoardError::InvalidArgument(format!(
                 "blob payload exceeds {MAX_BLOB_BYTES} byte cap"
@@ -44,7 +57,8 @@ impl BoardStore {
             mime.trim()
         };
 
-        self.with_mutation_tx(auth, |tx, _agent, wm, _prev_wm, _now_ms| {
+        let binding = SignedRequestBinding::put_blob(bytes, mime_clean)?;
+        self.with_mutation_tx(auth, &binding, |tx, _agent, wm, _prev_wm, _now_ms| {
             tx.execute(
                 "INSERT OR IGNORE INTO blobs (hash, size, mime, data, watermark)
                  VALUES (?1, ?2, ?3, ?4, ?5)",

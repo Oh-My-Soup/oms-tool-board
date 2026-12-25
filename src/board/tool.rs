@@ -19,6 +19,7 @@ use self::args::{BoardToolArgs, StringOrVec, path_hashes, resolve_auth};
 use crate::{
     board::{
         error::BoardError,
+        identity::{AuthInput, SIGNED_AUTH_DOMAIN, SignedRequestBinding},
         inbox::WatchKind,
         post::{MAX_COMMENT_DEPTH, PostRequest},
         post_type::{EpistemicBasis, PostType},
@@ -105,13 +106,38 @@ impl BoardToolExecutor {
         mut args: BoardToolArgs,
         invocation: &ToolInvocation,
     ) -> Result<(String, serde_json::Value), SdkError> {
-        let auth = resolve_auth(&args, invocation)?;
-        let scopes_vec = args.scope.take().map_or_default(StringOrVec::into_vec);
         let store = self.open_store()?;
+        if op == "auth_challenge" {
+            let next_seq = args
+                .public_key_hex
+                .as_deref()
+                .map(|pk_hex| store.next_signed_seq(pk_hex))
+                .transpose()?;
+            let instance_id = store.instance_id().to_owned();
+            let txt = match next_seq {
+                Some(seq) => format!("Board instance: {instance_id}\nNext signed seq: {seq}"),
+                None => format!("Board instance: {instance_id}"),
+            };
+            return Ok((
+                txt,
+                serde_json::json!({
+                    "op": "auth_challenge",
+                    "board_instance_id": instance_id,
+                    "next_seq": next_seq,
+                    "signed_auth_domain": SIGNED_AUTH_DOMAIN,
+                }),
+            ));
+        }
+
+        let raw_auth = resolve_auth(&args, invocation, &store)?;
+        let binding = SignedRequestBinding::for_tool_call(&invocation.arguments_json)?;
+        let verified = store.authenticate_request(&raw_auth, &binding)?;
+        let auth = AuthInput::PreVerified(&verified);
+        let scopes_vec = args.scope.take().map_or_default(StringOrVec::into_vec);
 
         let result = match op {
             "whoami" => {
-                let info = store.whoami(&auth)?;
+                let info = store.whoami_with_auth(auth)?;
                 let txt = format!(
                     "Handle: {}\nModerator: {}\nClade: {}\nBoard: {} {}\nWatermark: {}",
                     info.handle,
@@ -133,7 +159,7 @@ impl BoardToolExecutor {
             }
 
             "brief" => {
-                let briefing = store.brief(&auth, &scopes_vec)?;
+                let briefing = store.brief_with_auth(auth, &scopes_vec)?;
                 let mut lines = Vec::new();
                 lines.push(format!("Scope: {}", briefing.scope.join(", ")));
                 for halt in &briefing.active_halts {
@@ -164,7 +190,6 @@ impl BoardToolExecutor {
             }
 
             "search" => {
-                let _ = store.whoami(&auth)?;
                 let mut parsed_kinds = Vec::new();
                 if let Some(ks) = &args.kinds {
                     for kind_name in ks {
@@ -177,17 +202,20 @@ impl BoardToolExecutor {
                         parsed_types.push(PostType::parse(type_name)?);
                     }
                 }
-                let hits = store.search(&BoardSearchQuery {
-                    query: args.query,
-                    kinds: parsed_kinds,
-                    types: parsed_types,
-                    min_tier: args.min_tier,
-                    contested: args.contested,
-                    scope: scopes_vec,
-                    include_obsolete: args.include_obsolete.unwrap_or(false),
-                    limit: args.limit,
-                    offset: args.offset,
-                })?;
+                let hits = store.search_with_auth(
+                    auth,
+                    &BoardSearchQuery {
+                        query: args.query,
+                        kinds: parsed_kinds,
+                        types: parsed_types,
+                        min_tier: args.min_tier,
+                        contested: args.contested,
+                        scope: scopes_vec,
+                        include_obsolete: args.include_obsolete.unwrap_or(false),
+                        limit: args.limit,
+                        offset: args.offset,
+                    },
+                )?;
                 let txt = if hits.is_empty() {
                     "No search hits.".to_owned()
                 } else {
@@ -226,8 +254,8 @@ impl BoardToolExecutor {
             }
 
             "inbox" => {
-                let items = store.inbox(
-                    &auth,
+                let items = store.inbox_with_auth(
+                    auth,
                     args.up_to_watermark,
                     args.limit.unwrap_or(50),
                     args.offset.unwrap_or(0),
@@ -265,7 +293,7 @@ impl BoardToolExecutor {
 
             "ack" => {
                 let ids = args.ids.unwrap_or_default();
-                let receipt = store.ack(&auth, &ids, args.up_to_watermark)?;
+                let receipt = store.ack_with_auth(auth, &ids, args.up_to_watermark)?;
                 let txt = format!(
                     "Acknowledged {} posts (inbox_ack_watermark={}, watermark={}).",
                     receipt.acknowledged_ids.len(),
@@ -283,7 +311,7 @@ impl BoardToolExecutor {
             }
 
             "threads" => {
-                let _ = store.whoami(&auth)?;
+                let _ = store.whoami_with_auth(auth)?;
                 let states = args.states.as_deref();
                 let (limit, offset) = (args.limit.unwrap_or(20), args.offset.unwrap_or(0));
                 let list = match &args.board_channel {
@@ -320,7 +348,7 @@ impl BoardToolExecutor {
             }
 
             "thread" => {
-                let _ = store.whoami(&auth)?;
+                let _ = store.whoami_with_auth(auth)?;
                 let tid = args
                     .id
                     .or(args.thread)
@@ -364,8 +392,8 @@ impl BoardToolExecutor {
                     SdkError::InvalidArgument("new_thread requires `title`".into())
                 })?;
                 let th = match &args.board_channel {
-                    Some(channel) => store.new_thread_in_channel(&auth, channel, title)?,
-                    None => store.new_thread(&auth, title)?,
+                    Some(channel) => store.new_thread_in_channel_with_auth(auth, channel, title)?,
+                    None => store.new_thread_with_auth(auth, title)?,
                 };
                 let txt = format!(
                     "Created thread {} in {} [wm={}]: {}",
@@ -437,7 +465,7 @@ impl BoardToolExecutor {
                     evidence_refs: args.evidence_refs.map_or_default(StringOrVec::into_vec),
                     file_hashes: path_hashes(args.file_hashes),
                 };
-                let post = store.post(&auth, req)?;
+                let post = store.post_with_auth(auth, &req)?;
                 let standing = match post.claim_id {
                     Some(cid) => Some(store.get_claim(cid)?.claim.standing),
                     None => None,
@@ -467,7 +495,7 @@ impl BoardToolExecutor {
             }
 
             "probe" => {
-                let _ = store.whoami(&auth)?;
+                let _ = store.whoami_with_auth(auth)?;
                 let stmt = args.statement.or(args.claim).ok_or_else(|| {
                     SdkError::InvalidArgument("probe requires `statement`".into())
                 })?;
@@ -503,8 +531,8 @@ impl BoardToolExecutor {
             "claim" => {
                 if let Some(stmt_text) = args.statement.or(args.claim) {
                     let tier = args.level.unwrap_or(1);
-                    let created = store.create_claim(
-                        &auth,
+                    let created = store.create_claim_with_auth(
+                        auth,
                         stmt_text,
                         tier,
                         &scopes_vec,
@@ -525,7 +553,7 @@ impl BoardToolExecutor {
                         }),
                     )
                 } else {
-                    let _ = store.whoami(&auth)?;
+                    let _ = store.whoami_with_auth(auth)?;
                     let cid = args.id.or(args.claim_id).ok_or_else(|| {
                         SdkError::InvalidArgument(
                             "claim op requires `id` (to read) or `claim`/`statement` (to create)"
@@ -559,7 +587,7 @@ impl BoardToolExecutor {
             }
 
             "turf" => {
-                let _ = store.whoami(&auth)?;
+                let _ = store.whoami_with_auth(auth)?;
                 let filters = match (args.paths, scopes_vec.is_empty()) {
                     (Some(ps), _) => Some(ps),
                     (None, false) => Some(scopes_vec),
@@ -613,7 +641,7 @@ impl BoardToolExecutor {
                             "may_write requires `path`, `symbol`, or `scope`".into(),
                         )
                     })?;
-                let decision = store.may_write(&auth, raw_target)?;
+                let decision = store.may_write_with_auth(auth, raw_target)?;
                 let txt = if decision.reasons.is_empty() {
                     format!("Allowed: {}", decision.allowed)
                 } else {
@@ -637,12 +665,12 @@ impl BoardToolExecutor {
                 )
             }
 
-            "vote" => forum::vote(&store, &auth, args)?,
-            "karma" => forum::karma(&store, &auth, &args)?,
-            "list_subboards" => forum::list_subboards(&store, &auth, &args)?,
-            "forum_feed" => forum::forum_feed(&store, &auth, args, scopes_vec)?,
-            "thread_tree" => forum::thread_tree(&store, &auth, &args)?,
-            "recall_memory" => forum::recall_memory(&store, &auth, args, scopes_vec)?,
+            "vote" => forum::vote(&store, auth, args)?,
+            "karma" => forum::karma(&store, auth, &args)?,
+            "list_subboards" => forum::list_subboards(&store, auth, &args)?,
+            "forum_feed" => forum::forum_feed(&store, auth, args, scopes_vec)?,
+            "thread_tree" => forum::thread_tree(&store, auth, &args)?,
+            "recall_memory" => forum::recall_memory(&store, auth, args, scopes_vec)?,
 
             "watch" | "unwatch" => {
                 let kind_raw = args
@@ -653,9 +681,9 @@ impl BoardToolExecutor {
                     .id
                     .ok_or_else(|| SdkError::InvalidArgument(format!("{op} requires `id`")))?;
                 let wm = if op == "watch" {
-                    store.watch(&auth, kind, tid)?
+                    store.watch_with_auth(auth, kind, tid)?
                 } else {
-                    store.unwatch(&auth, kind, tid)?
+                    store.unwatch_with_auth(auth, kind, tid)?
                 };
                 let label = if op == "watch" {
                     "Watching"
@@ -677,7 +705,7 @@ impl BoardToolExecutor {
                 let body = args
                     .body
                     .ok_or_else(|| SdkError::InvalidArgument("scratch requires `body`".into()))?;
-                let entry = store.scratch(&auth, body)?;
+                let entry = store.scratch_with_auth(auth, body)?;
                 (
                     format!(
                         "Recorded scratch entry {} [wm={}].",
@@ -696,7 +724,7 @@ impl BoardToolExecutor {
                     .body
                     .ok_or_else(|| SdkError::InvalidArgument("blob requires `body`".into()))?;
                 let mime = args.mime.as_deref().unwrap_or("text/plain; charset=utf-8");
-                let blob = store.put_blob(&auth, body.as_bytes(), mime)?;
+                let blob = store.put_blob_with_auth(auth, body.as_bytes(), mime)?;
                 (
                     format!(
                         "Stored blob {} ({} bytes); reference it as blob:{}.",
@@ -749,7 +777,7 @@ impl Tool for BoardToolExecutor {
                     "op": {
                         "type": "string",
                         "enum": [
-                            "whoami", "brief", "search", "inbox", "ack",
+                            "auth_challenge", "whoami", "brief", "search", "inbox", "ack",
                             "threads", "thread", "new_thread", "post", "probe",
                             "claim", "turf", "may_write", "vote", "watch",
                             "unwatch", "scratch", "blob", "recall_memory",

@@ -33,9 +33,9 @@ use oms_tool_board::{
     BeadsToolExecutor, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig,
     BoardToolExecutor, CreateIssueInput, EpistemicBasis, GovernancePackConfig,
     GovernancePackRouter, MODULE_ID, PostRequest, PostType, RollupOmissions, RollupPayload,
-    RollupSourceRef, RollupStatement, SearchKind, ToolExecutor, UpdateIssueInput, WatchKind,
-    WriteBlockReason, checked_next_watermark, module_manifest_toml, page_characters,
-    scopes_overlap,
+    RollupSourceRef, RollupStatement, SearchKind, SignedRequestBinding, ToolExecutor,
+    UpdateIssueInput, WatchKind, WriteBlockReason, checked_next_watermark, format_signed_payload,
+    module_manifest_toml, page_characters, scopes_overlap,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -138,13 +138,30 @@ fn test_1_board_monotonic_watermark_clock_and_tripcode_anti_spoofing() {
         Err(BoardError::AuthenticationFailed(_))
     ));
 
-    // Valid detached Ed25519 signature succeeds
-    let valid_signed = arch_creds.to_signed_auth("board-op:new_thread");
+    // Unbound detached Ed25519 signature fails closed
+    let unbound_signed = arch_creds.to_signed_auth("board-op:new_thread");
+    assert!(matches!(
+        store.new_thread(&unbound_signed, "Architecture Governance"),
+        Err(BoardError::InvalidSignature(_))
+    ));
+    assert_eq!(store.current_watermark().unwrap(), 0);
+
+    // Valid request-bound detached Ed25519 signature succeeds once and rejects replay
+    let new_thread_binding = SignedRequestBinding::new_thread("Architecture Governance").unwrap();
+    let seq = store.next_signed_seq(&arch_creds.public_key_hex()).unwrap();
+    assert_eq!(seq, 1);
+    let valid_signed = arch_creds
+        .sign_request(store.instance_id(), seq, &new_thread_binding)
+        .unwrap();
     let t1 = store
         .new_thread(&valid_signed, "Architecture Governance")
         .unwrap();
     assert_eq!(t1.watermark, 1);
     assert_eq!(store.current_watermark().unwrap(), 1);
+    assert!(matches!(
+        store.new_thread(&valid_signed, "Architecture Governance"),
+        Err(BoardError::InvalidSignature(_))
+    ));
 
     // Every mutation advances watermark strictly monotonically (+1 inside BEGIN IMMEDIATE)
     let p1 = store
@@ -3174,4 +3191,956 @@ fn a_new_issue_database_can_be_opened_many_times_at_once() {
             }
         });
     }
+}
+
+// ============================================================================
+// Private scratchpad search isolation
+// ============================================================================
+
+#[tokio::test]
+async fn private_scratch_entries_are_isolated_per_agent_in_search() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mod_creds = AgentCredentials::from_seed("govmod", "mod-scratch-seed").unwrap();
+    let alice_creds = AgentCredentials::from_seed("alice", "alice-scratch-seed").unwrap();
+    let bob_creds = AgentCredentials::from_seed("bob", "bob-scratch-seed").unwrap();
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
+    let tool = BoardToolExecutor::new(store.clone());
+
+    let run = |call_id: u64, args: serde_json::Value| {
+        let tool = tool.clone();
+        async move {
+            tool.execute(
+                make_invocation(call_id, BOARD_TOOL_ID, args),
+                make_ctx(call_id),
+            )
+            .await
+        }
+    };
+
+    run(
+        1,
+        serde_json::json!({
+            "op": "scratch",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "body": "alice-private-key-hypothesis"
+        }),
+    )
+    .await
+    .unwrap();
+
+    run(
+        2,
+        serde_json::json!({
+            "op": "scratch",
+            "agent_name": "bob",
+            "tripcode_seed": "bob-scratch-seed",
+            "body": "bob-own-scratch-note"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Agent A can search her own scratchpad entries (proving stream search works for the owner),
+    // and never sees Agent B's entries.
+    let alice_hits = run(
+        3,
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"]
+        }),
+    )
+    .await
+    .unwrap();
+    let alice_texts: Vec<&str> = alice_hits.details_json["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(alice_texts, vec!["alice-private-key-hypothesis"]);
+
+    // Agent B searching stream entries (unfiltered or targeting Alice's text) must never see Alice's notes.
+    let bob_hits = run(
+        4,
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "bob",
+            "tripcode_seed": "bob-scratch-seed",
+            "kinds": ["stream"]
+        }),
+    )
+    .await
+    .unwrap();
+    let bob_texts: Vec<&str> = bob_hits.details_json["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(bob_texts, vec!["bob-own-scratch-note"]);
+
+    let bob_targeted = run(
+        5,
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "bob",
+            "tripcode_seed": "bob-scratch-seed",
+            "kinds": ["stream"],
+            "query": "alice-private-key-hypothesis"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bob_targeted.details_json["hits"].as_array().unwrap().len(),
+        0
+    );
+
+    // Direct `BoardStore::search_as` isolates scratch entries per agent (even for moderators).
+    let stream_query = BoardSearchQuery {
+        kinds: vec![SearchKind::Stream],
+        ..Default::default()
+    };
+    let alice_direct = store.search_as(&alice_creds.into(), &stream_query).unwrap();
+    assert_eq!(alice_direct.len(), 1);
+    assert_eq!(alice_direct[0].text, "alice-private-key-hypothesis");
+
+    let bob_direct = store.search_as(&bob_creds.into(), &stream_query).unwrap();
+    assert_eq!(bob_direct.len(), 1);
+    assert_eq!(bob_direct[0].text, "bob-own-scratch-note");
+
+    let mod_direct = store.search_as(&mod_creds.into(), &stream_query).unwrap();
+    assert_eq!(mod_direct.len(), 0);
+
+    // Query filters (`types`, `min_tier`, `scope`) must apply consistently to stream hits.
+    for filtered_args in [
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"],
+            "types": ["INFO"]
+        }),
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"],
+            "min_tier": 0
+        }),
+        serde_json::json!({
+            "op": "search",
+            "agent_name": "alice",
+            "tripcode_seed": "alice-scratch-seed",
+            "kinds": ["stream"],
+            "scope": ["board:2"]
+        }),
+    ] {
+        let filtered = run(6, filtered_args).await.unwrap();
+        assert_eq!(filtered.details_json["hits"].as_array().unwrap().len(), 0);
+    }
+
+    // Unauthenticated BoardStore::search must fail closed when requesting private streams
+    // (even with punctuation-only query).
+    for query in [None, Some("!!!".to_owned())] {
+        assert!(matches!(
+            store.search(&BoardSearchQuery {
+                query,
+                kinds: vec![SearchKind::Stream],
+                ..Default::default()
+            }),
+            Err(BoardError::AuthenticationFailed(_))
+        ));
+    }
+}
+
+// ============================================================================
+// Request-bound detached Ed25519 auth & session-fallback isolation
+// ============================================================================
+
+#[tokio::test]
+async fn signed_auth_prevents_unbound_cross_op_tampered_cross_board_and_concurrent_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mod_creds = AgentCredentials::from_seed("govmod", "mod-replay-secret").unwrap();
+    let alice = AgentCredentials::from_seed("alice", "alice-replay-secret").unwrap();
+    let bob = AgentCredentials::from_seed("bob", "bob-replay-secret").unwrap();
+
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
+    let tool = BoardToolExecutor::new(store.clone());
+
+    let thread = store
+        .new_thread(&alice.clone().into(), "Emergency Freeze Thread")
+        .unwrap();
+    let mut dibs_a = PostRequest::new(thread.id, PostType::Dibs, "Locking a.rs");
+    dibs_a.symbol = Some("path:src/a.rs".to_owned());
+    store.post(&alice.clone().into(), dibs_a).unwrap();
+    let mut dibs_b = PostRequest::new(thread.id, PostType::Dibs, "Locking b.rs");
+    dibs_b.symbol = Some("path:src/b.rs".to_owned());
+    store.post(&bob.clone().into(), dibs_b).unwrap();
+
+    let claim = store
+        .create_claim(&alice.clone().into(), "WAL is safe", 2, &[], &[])
+        .unwrap();
+    let mut debunk_req = PostRequest::new(thread.id, PostType::Debunk, "Saw busy error");
+    debunk_req.target = Some(format!("claim:{}", claim.id));
+    let debunk_post = store.post(&bob.clone().into(), debunk_req).unwrap();
+
+    let mut halt_req = PostRequest::new(thread.id, PostType::Halt, "Freeze workspace");
+    halt_req.reason = Some("Investigating bug".to_owned());
+    store.post(&alice.clone().into(), halt_req).unwrap();
+    assert!(
+        !store
+            .may_write(&alice.clone().into(), "path:src/lib.rs")
+            .unwrap()
+            .allowed
+    );
+
+    // 1. Unbound signed payload fails closed on both BoardStore and BoardToolExecutor.
+    let unbound = mod_creds.to_signed_auth("benign-whoami-challenge");
+    assert!(matches!(
+        store.post(
+            &unbound,
+            PostRequest::new(thread.id, PostType::Unhalt, "Unbound unhalt"),
+        ),
+        Err(BoardError::InvalidSignature(_))
+    ));
+    let unbound_tool_err = tool
+        .execute(
+            make_invocation(
+                1,
+                BOARD_TOOL_ID,
+                serde_json::json!({
+                    "op": "post",
+                    "thread": thread.id,
+                    "type": "UNHALT",
+                    "body": "Unbound tool unhalt",
+                    "agent_name": mod_creds.name(),
+                    "public_key_hex": mod_creds.public_key_hex(),
+                    "signed_payload": "benign-whoami-challenge",
+                    "signature_hex": mod_creds.sign_payload("benign-whoami-challenge"),
+                    "claimed_handle": mod_creds.handle()
+                }),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("unbound signature must be rejected");
+    assert!(matches!(unbound_tool_err, SdkError::CapabilityDenied(_)));
+
+    // 2. Positive baseline: moderator performs a bound `whoami` via `BoardToolExecutor` using
+    //    `auth_challenge` -> succeeds!
+    let challenge = tool
+        .execute(
+            make_invocation(
+                2,
+                BOARD_TOOL_ID,
+                serde_json::json!({
+                    "op": "auth_challenge",
+                    "public_key_hex": mod_creds.public_key_hex()
+                }),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .unwrap();
+    let instance_id = challenge.details_json["board_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(instance_id, store.instance_id());
+    assert_eq!(challenge.details_json["next_seq"].as_u64(), Some(1));
+
+    let signed_whoami_args = mod_creds
+        .sign_tool_arguments(&instance_id, 1, &serde_json::json!({ "op": "whoami" }))
+        .unwrap();
+    let who_out = tool
+        .execute(
+            make_invocation(3, BOARD_TOOL_ID, signed_whoami_args.clone()),
+            make_ctx(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(who_out.details_json["handle"], mod_creds.handle());
+
+    // 3. Exact replay of the accepted `whoami` call fails closed (and persists across DB reopen).
+    let exact_replay_err = tool
+        .execute(
+            make_invocation(4, BOARD_TOOL_ID, signed_whoami_args.clone()),
+            make_ctx(4),
+        )
+        .await
+        .expect_err("exact replay must be rejected");
+    assert!(matches!(exact_replay_err, SdkError::CapabilityDenied(_)));
+
+    let reopened_store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
+    let reopened_tool = BoardToolExecutor::new(reopened_store.clone());
+    assert_eq!(
+        reopened_store
+            .next_signed_seq(&mod_creds.public_key_hex())
+            .unwrap(),
+        2
+    );
+    let persisted_replay_err = reopened_tool
+        .execute(
+            make_invocation(5, BOARD_TOOL_ID, signed_whoami_args.clone()),
+            make_ctx(5),
+        )
+        .await
+        .expect_err("replay must stay rejected after reopening SQLite");
+    assert!(matches!(
+        persisted_replay_err,
+        SdkError::CapabilityDenied(_)
+    ));
+
+    // 4. Cross-operation replay: reuse moderator's observed `whoami` signature tuple for UNHALT
+    //    and DISMISS-DEBUNK -> must fail closed!
+    let mut replayed_unhalt = serde_json::json!({
+        "op": "post",
+        "thread": thread.id,
+        "type": "UNHALT",
+        "body": "Cross-op replay unhalt"
+    });
+    for field in [
+        "agent_name",
+        "public_key_hex",
+        "signed_payload",
+        "signature_hex",
+        "claimed_handle",
+        "clade",
+    ] {
+        replayed_unhalt[field] = signed_whoami_args[field].clone();
+    }
+    assert!(matches!(
+        tool.execute(
+            make_invocation(6, BOARD_TOOL_ID, replayed_unhalt),
+            make_ctx(6)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Also test cross-op replay on direct BoardStore with an UNUSED fresh `seq = 2` signed for `whoami`:
+    let fresh_whoami_auth = mod_creds
+        .sign_request(&instance_id, 2, &SignedRequestBinding::whoami().unwrap())
+        .unwrap();
+    let mut dismiss_req = PostRequest::new(thread.id, PostType::DismissDebunk, "Cross-op dismiss");
+    dismiss_req.target_post_id = Some(debunk_post.id);
+    dismiss_req.reason = Some("stolen signature".to_owned());
+    assert!(matches!(
+        store.post(&fresh_whoami_auth, dismiss_req),
+        Err(BoardError::InvalidSignature(_))
+    ));
+    // Rejected mismatched payload must NOT advance the moderator's sequence counter.
+    assert_eq!(
+        store.next_signed_seq(&mod_creds.public_key_hex()).unwrap(),
+        2
+    );
+
+    // 5. Same-operation argument tampering: sign DROP-DIBS for `path:src/a.rs` at seq=2,
+    //    tamper target symbol to `path:src/b.rs` -> rejected without consuming seq=2!
+    let mut drop_a = PostRequest::new(thread.id, PostType::DropDibs, "Drop A");
+    drop_a.symbol = Some("path:src/a.rs".to_owned());
+    let drop_a_auth = mod_creds
+        .sign_request(
+            &instance_id,
+            2,
+            &SignedRequestBinding::post(&drop_a).unwrap(),
+        )
+        .unwrap();
+    let mut drop_b = drop_a.clone();
+    drop_b.symbol = Some("path:src/b.rs".to_owned());
+    assert!(matches!(
+        store.post(&drop_a_auth, drop_b),
+        Err(BoardError::InvalidSignature(_))
+    ));
+    assert_eq!(
+        store.next_signed_seq(&mod_creds.public_key_hex()).unwrap(),
+        2
+    );
+
+    // 6. Forged signature claiming a huge sequence number must NOT DoS the legitimate key.
+    let forged_high_seq_payload = format_signed_payload(
+        &instance_id,
+        &SignedRequestBinding::whoami().unwrap(),
+        999_999,
+        mod_creds.handle(),
+        mod_creds.clade(),
+    )
+    .unwrap();
+    let forged_high_seq = AgentAuth::Signed {
+        name: mod_creds.name().to_owned(),
+        public_key_hex: mod_creds.public_key_hex(),
+        payload: forged_high_seq_payload.clone(),
+        signature_hex: alice.sign_payload(&forged_high_seq_payload),
+        claimed_handle: Some(mod_creds.handle().to_owned()),
+        clade: Some(mod_creds.clade().to_owned()),
+    };
+    assert!(matches!(
+        store.whoami(&forged_high_seq),
+        Err(BoardError::InvalidSignature(_))
+    ));
+    assert_eq!(
+        store.next_signed_seq(&mod_creds.public_key_hex()).unwrap(),
+        2
+    );
+
+    // 7. Cross-board replay: signature bound to a second BoardStore instance fails on the first.
+    let other_tmp = tempfile::tempdir().expect("other tempdir");
+    let other_store = BoardStore::open(
+        BoardStoreConfig::for_workspace(other_tmp.path()).with_moderator(&mod_creds),
+    )
+    .unwrap();
+    assert_ne!(other_store.instance_id(), store.instance_id());
+    let cross_board_auth = mod_creds
+        .sign_request(
+            other_store.instance_id(),
+            2,
+            &SignedRequestBinding::post(&drop_a).unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        store.post(&cross_board_auth, drop_a.clone()),
+        Err(BoardError::InvalidSignature(_))
+    ));
+
+    // 8. Positive verification: the real bound `drop_a_auth` (seq=2) succeeds, AND valid signed
+    //    UNHALT via tool (seq=3) succeeds!
+    store.post(&drop_a_auth, drop_a).unwrap();
+    assert_eq!(
+        store.next_signed_seq(&mod_creds.public_key_hex()).unwrap(),
+        3
+    );
+
+    let signed_unhalt_args = mod_creds
+        .sign_tool_arguments(
+            &instance_id,
+            3,
+            &serde_json::json!({
+                "op": "post",
+                "thread": thread.id,
+                "type": "UNHALT",
+                "body": "Legitimate moderator unhalt"
+            }),
+        )
+        .unwrap();
+    tool.execute(
+        make_invocation(7, BOARD_TOOL_ID, signed_unhalt_args),
+        make_ctx(7),
+    )
+    .await
+    .unwrap();
+    assert!(
+        store
+            .may_write(&alice.clone().into(), "path:src/lib.rs")
+            .unwrap()
+            .allowed
+    );
+
+    // 9. A valid signed request whose operation rolls back (SelfVoteRejected) still consumes its
+    //    sequence without advancing watermark, preventing delayed replay.
+    let mod_post = store
+        .post(
+            &mod_creds.clone().into(),
+            PostRequest::new(thread.id, PostType::Info, "Moderator note"),
+        )
+        .unwrap();
+    let wm_before_self_vote = store.current_watermark().unwrap();
+    let self_vote_binding = SignedRequestBinding::vote(mod_post.id, 1, None).unwrap();
+    let self_vote_auth = mod_creds
+        .sign_request(&instance_id, 4, &self_vote_binding)
+        .unwrap();
+    assert!(matches!(
+        store.vote(&self_vote_auth, mod_post.id, 1, None),
+        Err(BoardError::SelfVoteRejected)
+    ));
+    assert_eq!(store.current_watermark().unwrap(), wm_before_self_vote);
+    assert_eq!(
+        store.next_signed_seq(&mod_creds.public_key_hex()).unwrap(),
+        5
+    );
+    assert!(matches!(
+        store.vote(&self_vote_auth, mod_post.id, 1, None),
+        Err(BoardError::InvalidSignature(_))
+    ));
+
+    // 10. Concurrent exact replay race: 8 threads submit the identical fresh signed request at
+    //     seq=5 simultaneously -> strictly 1 succeeds, 7 fail with InvalidSignature.
+    let race_binding = SignedRequestBinding::new_thread("Concurrent Replay Race").unwrap();
+    let race_auth = mod_creds
+        .sign_request(&instance_id, 5, &race_binding)
+        .unwrap();
+    let barrier = Barrier::new(8);
+    let results: Vec<Result<_, BoardError>> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(scope.spawn(|| {
+                barrier.wait();
+                store.new_thread(&race_auth, "Concurrent Replay Race")
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    let successes = results.iter().filter(|res| res.is_ok()).count();
+    let sig_rejections = results
+        .iter()
+        .filter(|res| matches!(res, Err(BoardError::InvalidSignature(_))))
+        .count();
+    assert_eq!(successes, 1, "exactly one concurrent replay must succeed");
+    assert_eq!(sig_rejections, 7);
+}
+
+#[tokio::test]
+async fn predictable_session_default_seed_cannot_impersonate_fallback_identity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = BoardStore::open_for_workspace(tmp.path()).unwrap();
+    let tool = BoardToolExecutor::new(store.clone());
+
+    let make_session_inv =
+        |call_id: u64, session: u64, branch: u64, args: serde_json::Value| ToolInvocation {
+            logical_call_id: LogicalCallId::new(call_id),
+            tool_id: BOARD_TOOL_ID.to_owned(),
+            arguments_json: args,
+            session_id: SessionId::new(session),
+            branch_id: BranchId::new(branch),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: Vec::new(),
+        };
+
+    // Session (1, 1) authenticates with default fallback identity (no explicit credentials).
+    let who1 = tool
+        .execute(
+            make_session_inv(1, 1, 1, serde_json::json!({ "op": "whoami" })),
+            make_ctx(1),
+        )
+        .await
+        .unwrap();
+    let session_handle = who1.details_json["handle"].as_str().unwrap().to_owned();
+
+    // Repeated calls (and reopened stores on the same DB) keep the same fallback identity.
+    let reopened = BoardToolExecutor::new(BoardStore::open_for_workspace(tmp.path()).unwrap());
+    let who1_again = reopened
+        .execute(
+            make_session_inv(2, 1, 1, serde_json::json!({ "op": "whoami" })),
+            make_ctx(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        who1_again.details_json["handle"].as_str().unwrap(),
+        session_handle
+    );
+
+    // A distinct branch or distinct database derives a distinct fallback identity.
+    let who_branch2 = tool
+        .execute(
+            make_session_inv(3, 1, 2, serde_json::json!({ "op": "whoami" })),
+            make_ctx(3),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        who_branch2.details_json["handle"].as_str().unwrap(),
+        session_handle
+    );
+
+    let other_tmp = tempfile::tempdir().expect("other tempdir");
+    let other_tool =
+        BoardToolExecutor::new(BoardStore::open_for_workspace(other_tmp.path()).unwrap());
+    let other_who1 = other_tool
+        .execute(
+            make_session_inv(4, 1, 1, serde_json::json!({ "op": "whoami" })),
+            make_ctx(4),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        other_who1.details_json["handle"].as_str().unwrap(),
+        session_handle
+    );
+
+    // Session (1, 1) acquires DIBS on `path:src/session.rs` and writes private scratch notes.
+    let thread_out = tool
+        .execute(
+            make_session_inv(
+                5,
+                1,
+                1,
+                serde_json::json!({ "op": "new_thread", "title": "Session Turf" }),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .unwrap();
+    let thread_id = thread_out.details_json["threadId"].as_u64().unwrap();
+    tool.execute(
+        make_session_inv(
+            6,
+            1,
+            1,
+            serde_json::json!({
+                "op": "post",
+                "thread": thread_id,
+                "type": "DIBS",
+                "symbol": "path:src/session.rs",
+                "body": "Session 1 exclusive lock"
+            }),
+        ),
+        make_ctx(6),
+    )
+    .await
+    .unwrap();
+    tool.execute(
+        make_session_inv(
+            7,
+            1,
+            1,
+            serde_json::json!({
+                "op": "scratch",
+                "body": "session-1-private-secret"
+            }),
+        ),
+        make_ctx(7),
+    )
+    .await
+    .unwrap();
+
+    // Attacker supplies the old predictable `oms-session-default:1:1` seed -> distinct identity,
+    // cannot spoof claimed_handle, cannot DROP-DIBS, and cannot read Session 1's scratchpad!
+    let attacker_who = tool
+        .execute(
+            make_session_inv(
+                8,
+                99,
+                1,
+                serde_json::json!({
+                    "op": "whoami",
+                    "agent_name": "session",
+                    "tripcode_seed": "oms-session-default:1:1"
+                }),
+            ),
+            make_ctx(8),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        attacker_who.details_json["handle"].as_str().unwrap(),
+        session_handle,
+        "caller-supplied tripcode_seed must never derive the session fallback keypair"
+    );
+
+    let spoof_err = tool
+        .execute(
+            make_session_inv(
+                9,
+                99,
+                1,
+                serde_json::json!({
+                    "op": "whoami",
+                    "agent_name": "session",
+                    "tripcode_seed": "oms-session-default:1:1",
+                    "claimed_handle": session_handle
+                }),
+            ),
+            make_ctx(9),
+        )
+        .await
+        .expect_err("claiming session fallback handle with predictable seed must fail");
+    assert!(matches!(spoof_err, SdkError::CapabilityDenied(_)));
+
+    let drop_err = tool
+        .execute(
+            make_session_inv(
+                10,
+                99,
+                1,
+                serde_json::json!({
+                    "op": "post",
+                    "thread": thread_id,
+                    "type": "DROP-DIBS",
+                    "symbol": "path:src/session.rs",
+                    "body": "Attempting unauthorized lock drop",
+                    "agent_name": "session",
+                    "tripcode_seed": "oms-session-default:1:1"
+                }),
+            ),
+            make_ctx(10),
+        )
+        .await
+        .expect_err("attacker with predictable seed must not drop session 1's DIBS lock");
+    assert!(matches!(drop_err, SdkError::CapabilityDenied(_)));
+
+    let attacker_scratch = tool
+        .execute(
+            make_session_inv(
+                11,
+                99,
+                1,
+                serde_json::json!({
+                    "op": "search",
+                    "kinds": ["stream"],
+                    "agent_name": "session",
+                    "tripcode_seed": "oms-session-default:1:1"
+                }),
+            ),
+            make_ctx(11),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        attacker_scratch.details_json["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Debug output of BoardStore must not expose the fallback secret stored in `meta`.
+    let db_secret: String = rusqlite::Connection::open(&store.config().db_path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'session_fallback_secret_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let store_dbg = format!("{store:?}");
+    assert!(!store_dbg.contains(&db_secret), "{store_dbg}");
+}
+
+#[tokio::test]
+async fn rpc_client_authenticates_with_auth_challenge_and_rejects_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mod_creds = AgentCredentials::from_seed("rpcmod", "rpc-signed-mod-secret").unwrap();
+    let alice = AgentCredentials::from_seed("alice", "rpc-signed-alice-secret").unwrap();
+
+    let cfg = GovernancePackConfig::new(tmp.path()).with_moderator(&mod_creds);
+    let router = GovernancePackRouter::new(cfg).unwrap();
+    let (host_stream, module_stream) = tokio::io::duplex(1024 * 1024);
+    let (module_reader, module_writer) = tokio::io::split(module_stream);
+    let server = router.build_rpc_server();
+    tokio::spawn(server.serve(module_reader, module_writer, ConnectionEpoch::initial()));
+
+    let (host_reader, host_writer) = tokio::io::split(host_stream);
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-signed-rpc-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client = RpcToolClient::connect(
+        host_reader,
+        host_writer,
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("unused in signed rpc test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .unwrap();
+
+    // Alice opens a thread and triggers HALT.
+    let th = client
+        .invoke_tool(make_invocation(
+            1,
+            BOARD_TOOL_ID,
+            serde_json::json!({
+                "op": "new_thread",
+                "agent_name": alice.name(),
+                "tripcode_seed": "rpc-signed-alice-secret",
+                "title": "RPC Signed Governance"
+            }),
+        ))
+        .await
+        .unwrap();
+    let thread_id = th.details_json["threadId"].as_u64().unwrap();
+    client
+        .invoke_tool(make_invocation(
+            2,
+            BOARD_TOOL_ID,
+            serde_json::json!({
+                "op": "post",
+                "agent_name": alice.name(),
+                "tripcode_seed": "rpc-signed-alice-secret",
+                "thread": thread_id,
+                "type": "HALT",
+                "reason": "Freeze for RPC signed auth check",
+                "body": "Halting board"
+            }),
+        ))
+        .await
+        .unwrap();
+
+    // Moderator obtains board instance ID and next_seq via `auth_challenge` over RPC.
+    let challenge = client
+        .invoke_tool(make_invocation(
+            3,
+            BOARD_TOOL_ID,
+            serde_json::json!({
+                "op": "auth_challenge",
+                "public_key_hex": mod_creds.public_key_hex()
+            }),
+        ))
+        .await
+        .unwrap();
+    let instance_id = challenge.details_json["board_instance_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seq1 = challenge.details_json["next_seq"].as_u64().unwrap();
+    assert_eq!(seq1, 1);
+
+    // Moderator signs and executes a benign `whoami` over RPC.
+    let signed_whoami = mod_creds
+        .sign_tool_arguments(&instance_id, seq1, &serde_json::json!({ "op": "whoami" }))
+        .unwrap();
+    let who = client
+        .invoke_tool(make_invocation(4, BOARD_TOOL_ID, signed_whoami.clone()))
+        .await
+        .unwrap();
+    assert_eq!(who.details_json["handle"], mod_creds.handle());
+
+    // Replaying the observed `whoami` credentials to execute UNHALT over RPC fails closed!
+    let mut replay_unhalt = serde_json::json!({
+        "op": "post",
+        "thread": thread_id,
+        "type": "UNHALT",
+        "body": "Replayed moderator signature"
+    });
+    for key in [
+        "agent_name",
+        "public_key_hex",
+        "signed_payload",
+        "signature_hex",
+        "claimed_handle",
+        "clade",
+    ] {
+        replay_unhalt[key] = signed_whoami[key].clone();
+    }
+    let replay_err = client
+        .invoke_tool(make_invocation(5, BOARD_TOOL_ID, replay_unhalt))
+        .await
+        .expect_err("replayed moderator signature must be rejected over RPC");
+    assert!(matches!(replay_err, SdkError::CapabilityDenied(_)));
+
+    // Moderator queries next_seq (now 2), signs the real UNHALT request, and lifts the HALT!
+    let challenge2 = client
+        .invoke_tool(make_invocation(
+            6,
+            BOARD_TOOL_ID,
+            serde_json::json!({
+                "op": "auth_challenge",
+                "public_key_hex": mod_creds.public_key_hex()
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(challenge2.details_json["next_seq"].as_u64(), Some(2));
+    let signed_unhalt = mod_creds
+        .sign_tool_arguments(
+            &instance_id,
+            2,
+            &serde_json::json!({
+                "op": "post",
+                "thread": thread_id,
+                "type": "UNHALT",
+                "body": "Authorized moderator unhalt"
+            }),
+        )
+        .unwrap();
+    client
+        .invoke_tool(make_invocation(7, BOARD_TOOL_ID, signed_unhalt))
+        .await
+        .unwrap();
+
+    let may_write_after = client
+        .invoke_tool(make_invocation(
+            8,
+            BOARD_TOOL_ID,
+            serde_json::json!({
+                "op": "may_write",
+                "agent_name": alice.name(),
+                "tripcode_seed": "rpc-signed-alice-secret",
+                "path": "path:src/lib.rs"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(may_write_after.details_json["allowed"], true);
+    client.shutdown();
+}
+
+#[tokio::test]
+async fn auth_challenge_and_signed_ops_reject_oversized_hex_inputs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = BoardStore::open_for_workspace(tmp.path()).unwrap();
+    let tool = BoardToolExecutor::new(store.clone());
+    let creds = AgentCredentials::from_seed("alice", "alice-oversized-hex-seed").unwrap();
+    let instance_id = store.instance_id().to_owned();
+    let oversized_hex = "a".repeat(1024 * 1024);
+
+    // Unauthenticated `auth_challenge` and `next_signed_seq` reject oversized or short keys.
+    for bad_pk in [oversized_hex.as_str(), "deadbeef", "zz".repeat(32).as_str()] {
+        assert!(matches!(
+            store.next_signed_seq(bad_pk),
+            Err(BoardError::InvalidSignature(_))
+        ));
+        let challenge_err = tool
+            .execute(
+                make_invocation(
+                    1,
+                    BOARD_TOOL_ID,
+                    serde_json::json!({
+                        "op": "auth_challenge",
+                        "public_key_hex": bad_pk
+                    }),
+                ),
+                make_ctx(1),
+            )
+            .await
+            .expect_err("auth_challenge must reject invalid or oversized public_key_hex");
+        assert!(matches!(challenge_err, SdkError::CapabilityDenied(_)));
+    }
+
+    // Signed tool call with oversized `signature_hex` fails closed without consuming a sequence.
+    let binding = SignedRequestBinding::for_tool_call(&serde_json::json!({ "op": "whoami" }))
+        .expect("whoami tool binding");
+    let valid_payload =
+        format_signed_payload(&instance_id, &binding, 1, creds.handle(), creds.clade()).unwrap();
+    let sig_err = tool
+        .execute(
+            make_invocation(
+                2,
+                BOARD_TOOL_ID,
+                serde_json::json!({
+                    "op": "whoami",
+                    "agent_name": creds.name(),
+                    "public_key_hex": creds.public_key_hex(),
+                    "signed_payload": valid_payload,
+                    "signature_hex": oversized_hex,
+                    "claimed_handle": creds.handle(),
+                    "clade": creds.clade(),
+                }),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect_err("signed op must reject oversized signature_hex");
+    assert!(matches!(sig_err, SdkError::CapabilityDenied(_)));
+    assert_eq!(store.next_signed_seq(&creds.public_key_hex()).unwrap(), 1);
 }
