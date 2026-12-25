@@ -1,8 +1,9 @@
 //! Posts: requests, storage and loading.
 
-mod draft;
+pub(super) mod draft;
 mod effects;
 mod facts;
+mod turf_draft;
 
 use std::collections::BTreeSet;
 
@@ -18,6 +19,7 @@ use crate::board::{
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
     inbox::{extract_inline_mentions, resolve_agent_mention},
     memory::{PostMemory, load_post_memory},
+    moderation::{AgentPerm, enforce_and_record_tripcode_budget, enforce_post_permission},
     post_type::{EpistemicBasis, PostType},
     rollup::{AuditPayload, RollupPayload},
     scope::ensure_symbol_for_scope,
@@ -112,6 +114,9 @@ pub struct PostRequest {
     /// its scope. When a file changes, the post is shown as potentially stale.
     #[serde(default)]
     pub file_hashes: Vec<(String, String)>,
+    /// Permission set granted by a maintainer `CHMOD` post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perms: Option<Vec<AgentPerm>>,
 }
 
 impl PostRequest {
@@ -155,6 +160,7 @@ impl PostRequest {
             error_signatures: Vec::new(),
             evidence_refs: Vec::new(),
             file_hashes: Vec::new(),
+            perms: None,
         }
     }
 }
@@ -238,6 +244,9 @@ impl BoardStore {
 
         let binding = SignedRequestBinding::post(req)?;
         self.with_mutation_tx(auth, &binding, |tx, agent, wm, prev_wm, now_ms| {
+            enforce_post_permission(agent, req.post_type)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
+
             let head_thread_id = resolve_head(tx, Supersedable::Thread, req.thread_id)?;
             let board_id: u64 = tx.query_row(
                 "SELECT board_id FROM threads WHERE id = ?1",

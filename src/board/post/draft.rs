@@ -2,8 +2,7 @@
 
 use oms_board_kernel::{
     clock::{
-        AgentId as KernelAgentId, BoardKernelError, RollupCitation as KernelRollupCitation,
-        Watermark as KernelWatermark,
+        BoardKernelError, RollupCitation as KernelRollupCitation, Watermark as KernelWatermark,
         validate_rollup_provenance as kernel_validate_rollup_provenance,
     },
     turf::BoardGovernanceState as KernelBoardGovernanceState,
@@ -13,49 +12,48 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::board::{
     claim::insert_claim_in_tx,
     error::BoardError,
+    moderation::draft_moderation_post,
     post::{
         MAX_COMMENT_DEPTH, PostRequest, load_post_from_conn, parse_typed_numeric_ref,
         require_post_exists,
+        turf_draft::{draft_dibs_or_extend, draft_drop_dibs},
     },
     post_type::{EpistemicBasis, PostType, validate_epistemic_tier},
     rollup::{lookup_rollup_source_watermark, map_rollup_kernel_error},
-    scope::{is_lockable_scope, scope_to_turf_scope, scopes_overlap_on_boards},
+    scope::is_lockable_scope,
     store::{AgentRow, BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
-    turf::{
-        DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, build_kernel_governance_state, load_active_halt_rows,
-        load_all_lock_rows, matching_halts_for_target,
-    },
+    turf::{DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS},
 };
 
 /// Place in the board and on the clock where one post is written.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PostSite {
-    pub(super) board_id: u64,
-    pub(super) head_thread_id: u64,
-    pub(super) wm: u64,
-    pub(super) prev_wm: u64,
-    pub(super) now_ms: u64,
+pub(in crate::board) struct PostSite {
+    pub(in crate::board) board_id: u64,
+    pub(in crate::board) head_thread_id: u64,
+    pub(in crate::board) wm: u64,
+    pub(in crate::board) prev_wm: u64,
+    pub(in crate::board) now_ms: u64,
 }
 
 /// Checked column values for one post, ready to insert.
 #[derive(Debug)]
-pub(super) struct PostDraft {
-    pub(super) scopes: Vec<String>,
-    pub(super) tier: Option<i8>,
-    pub(super) basis: Option<EpistemicBasis>,
-    pub(super) basis_ref: Option<String>,
-    pub(super) crux: Option<String>,
-    pub(super) claim_id: Option<u64>,
-    pub(super) query_id: Option<u64>,
-    pub(super) rfc_id: Option<u64>,
-    pub(super) target_kind: Option<String>,
-    pub(super) target_id: Option<u64>,
-    pub(super) target_scope: Option<String>,
-    pub(super) reason: Option<String>,
-    pub(super) ttl_ms: Option<u64>,
-    pub(super) extra_json: serde_json::Value,
-    pub(super) implied_mentions: Vec<String>,
+pub(in crate::board) struct PostDraft {
+    pub(in crate::board) scopes: Vec<String>,
+    pub(in crate::board) tier: Option<i8>,
+    pub(in crate::board) basis: Option<EpistemicBasis>,
+    pub(in crate::board) basis_ref: Option<String>,
+    pub(in crate::board) crux: Option<String>,
+    pub(in crate::board) claim_id: Option<u64>,
+    pub(in crate::board) query_id: Option<u64>,
+    pub(in crate::board) rfc_id: Option<u64>,
+    pub(in crate::board) target_kind: Option<String>,
+    pub(in crate::board) target_id: Option<u64>,
+    pub(in crate::board) target_scope: Option<String>,
+    pub(in crate::board) reason: Option<String>,
+    pub(in crate::board) ttl_ms: Option<u64>,
+    pub(in crate::board) extra_json: serde_json::Value,
+    pub(in crate::board) implied_mentions: Vec<String>,
 }
 
 impl BoardStore {
@@ -77,6 +75,18 @@ impl BoardStore {
         } = *site;
         if let Some(parent_post_id) = req.parent_post_id {
             check_parent(tx, head_thread_id, parent_post_id)?;
+        }
+        if matches!(
+            req.post_type,
+            PostType::Purge
+                | PostType::SageLock
+                | PostType::Sticky
+                | PostType::Unsticky
+                | PostType::Ban
+                | PostType::Chmod
+                | PostType::Signoff
+        ) {
+            return draft_moderation_post(tx, agent, req, site, normalized_scopes);
         }
         let mut scopes = normalized_scopes;
         let mut tier_col: Option<i8> = None;
@@ -469,219 +479,17 @@ impl BoardStore {
             }
 
             PostType::Dibs | PostType::ExtendDibs => {
-                let raw_sym = req
-                    .symbol
-                    .as_deref()
-                    .or_else(|| req.scope.first().map(String::as_str))
-                    .ok_or_else(|| {
-                        BoardError::InvalidArgument(format!(
-                            "{} requires `symbol` (e.g. `path:src/kernel.rs` or `sym:src/kernel.rs#step`)",
-                            req.post_type.as_str()
-                        ))
-                    })?;
-                let lock_scope = self.normalize_scope_str(raw_sym)?;
-                if !is_lockable_scope(&lock_scope) {
-                    return Err(BoardError::PreconditionFailed(format!(
-                        "scope `{lock_scope}` is not lockable (use `path:`, `sym:`, or `res:`)"
-                    )));
-                }
-                let ttl = req.ttl_ms.unwrap_or(DEFAULT_DIBS_TTL_MS);
-                if ttl == 0 || ttl > MAX_TURF_TTL_MS {
-                    return Err(BoardError::InvalidArgument(format!(
-                        "DIBS ttl_ms must be in 1..={MAX_TURF_TTL_MS}, got {ttl}"
-                    )));
-                }
-
-                // Enforce Verus-verified `oms-board-kernel` Theorem 1 (HALT) & Theorem 2 (DIBS exclusivity).
-                let active_halts = load_active_halt_rows(tx)?;
-                let matching_halts =
-                    matching_halts_for_target(&active_halts, &agent.handle, &lock_scope, board_id);
-                let lock_rows = load_all_lock_rows(tx, now_ms, prev_wm)?;
-                let lock_turf = scope_to_turf_scope(&lock_scope, board_id).ok_or_else(|| {
-                    BoardError::PreconditionFailed(format!(
-                        "scope `{lock_scope}` cannot be mapped to a lockable TurfScope"
-                    ))
-                })?;
-                let mut gov =
-                    build_kernel_governance_state(prev_wm, !matching_halts.is_empty(), &lock_rows);
-                let kernel_ttl_wm = req.lease_watermarks.unwrap_or(1);
-                if let Err(kerr) = gov.acquire_dibs(
-                    KernelAgentId::new(agent.id),
-                    agent.is_moderator,
-                    lock_turf,
-                    kernel_ttl_wm,
-                ) {
-                    return Err(match kerr {
-                        BoardKernelError::BoardHalted => BoardError::PermissionDenied(format!(
-                            "cannot {} on `{lock_scope}`: board/scope is frozen by active HALT",
-                            req.post_type.as_str()
-                        )),
-                        BoardKernelError::InvalidDibsTtl => {
-                            BoardError::InvalidArgument("DIBS lease_watermarks must be >= 1".into())
-                        }
-                        BoardKernelError::DibsConflict { holder } => {
-                            let holder_handle = lock_rows
-                                .iter()
-                                .find(|lock| !lock.view.stale && lock.holder_id == holder.as_u64())
-                                .map_or_else(
-                                    || format!("agent#{}", holder.as_u64()),
-                                    |lock| lock.view.holder.clone(),
-                                );
-                            BoardError::LockConflict {
-                                scope: lock_scope,
-                                holder: holder_handle,
-                            }
-                        }
-                        BoardKernelError::ClockOverflow => BoardError::ClockOverflow,
-                        other => BoardError::PreconditionFailed(format!(
-                            "DIBS kernel validation failed: {other:?}"
-                        )),
-                    });
-                }
-
-                // The table has one lock for each scope, so a second one would replace a live lock
-                // of another board.
-                if let Some(existing) = lock_rows.iter().find(|lock| {
-                    !lock.view.stale && lock.board_id != board_id && lock.view.scope == lock_scope
-                }) {
-                    return Err(BoardError::LockConflict {
-                        scope: lock_scope,
-                        holder: existing.view.holder.clone(),
-                    });
-                }
-
-                // Also check directory-prefix DIBS conflicts on the same board (extending exact-file TurfScope).
-                for existing in &lock_rows {
-                    if !existing.view.stale
-                        && existing.view.holder != agent.handle
-                        && scopes_overlap_on_boards(
-                            &existing.view.scope,
-                            existing.board_id,
-                            &lock_scope,
-                            board_id,
-                        )
-                    {
-                        return Err(BoardError::LockConflict {
-                            scope: lock_scope,
-                            holder: existing.view.holder.clone(),
-                        });
-                    }
-                }
-
-                // Reject EXTEND-DIBS if not owned by caller OR if the existing lease is already stale!
-                if req.post_type == PostType::ExtendDibs {
-                    match lock_rows
-                        .iter()
-                        .find(|lock| lock.view.scope == lock_scope && lock.board_id == board_id)
-                    {
-                        None => {
-                            return Err(BoardError::PermissionDenied(format!(
-                                "agent `{}` does not hold DIBS on `{lock_scope}`",
-                                agent.handle
-                            )));
-                        }
-                        Some(lock) if lock.view.holder != agent.handle => {
-                            return Err(BoardError::PermissionDenied(format!(
-                                "agent `{}` does not hold DIBS on `{lock_scope}` (held by `{}`)",
-                                agent.handle, lock.view.holder
-                            )));
-                        }
-                        Some(lock) if lock.view.stale => {
-                            return Err(BoardError::PreconditionFailed(format!(
-                                "cannot EXTEND-DIBS on `{lock_scope}`: existing lease is stale/expired; acquire a fresh DIBS"
-                            )));
-                        }
-                        Some(_) => {}
-                    }
-                }
-
-                ttl_ms_col = Some(ttl);
+                let dibs = draft_dibs_or_extend(self, tx, agent, req, site)?;
+                ttl_ms_col = dibs.ttl_ms;
                 target_kind_col = Some("symbol".to_owned());
-                target_scope_col = Some(lock_scope.clone());
-                if !scopes.contains(&lock_scope) {
-                    scopes.push(lock_scope);
+                target_scope_col = Some(dibs.lock_scope.clone());
+                if !scopes.contains(&dibs.lock_scope) {
+                    scopes.push(dibs.lock_scope);
                 }
             }
 
             PostType::DropDibs => {
-                let raw_sym = req
-                    .symbol
-                    .as_deref()
-                    .or_else(|| req.scope.first().map(String::as_str))
-                    .ok_or_else(|| {
-                        BoardError::InvalidArgument(
-                            "DROP-DIBS requires `symbol` (e.g. `path:src/kernel.rs`)".into(),
-                        )
-                    })?;
-                let lock_scope = self.normalize_scope_str(raw_sym)?;
-                let lock_turf = scope_to_turf_scope(&lock_scope, board_id).ok_or_else(|| {
-                    BoardError::PreconditionFailed(format!(
-                        "scope `{lock_scope}` cannot be mapped to a lockable TurfScope"
-                    ))
-                })?;
-
-                // Enforce Verus-verified `oms-board-kernel::turf::BoardGovernanceState::drop_dibs`:
-                // - Active HALT blocks non-moderators (Theorem 1).
-                // - Moderators are permitted to drop stuck leases held by other agents.
-                let active_halts = load_active_halt_rows(tx)?;
-                let matching_halts =
-                    matching_halts_for_target(&active_halts, &agent.handle, &lock_scope, board_id);
-                let lock_rows = load_all_lock_rows(tx, now_ms, prev_wm)?;
-                let mut gov =
-                    build_kernel_governance_state(prev_wm, !matching_halts.is_empty(), &lock_rows);
-
-                match gov.drop_dibs(KernelAgentId::new(agent.id), agent.is_moderator, lock_turf) {
-                    Ok(_) => {}
-                    Err(BoardKernelError::BoardHalted) => {
-                        return Err(BoardError::PermissionDenied(format!(
-                            "cannot DROP-DIBS on `{lock_scope}`: board/scope is frozen by active HALT"
-                        )));
-                    }
-                    Err(BoardKernelError::DibsPermissionDenied { holder }) => {
-                        let holder_handle = lock_rows
-                            .iter()
-                            .find(|lock| {
-                                lock.holder_id == holder.as_u64() && lock.view.scope == lock_scope
-                            })
-                            .map_or_else(
-                                || format!("agent#{}", holder.as_u64()),
-                                |lock| lock.view.holder.clone(),
-                            );
-                        return Err(BoardError::PermissionDenied(format!(
-                            "only DIBS holder `{holder_handle}` or a moderator may DROP-DIBS on `{lock_scope}` (caller is `{}`)",
-                            agent.handle
-                        )));
-                    }
-                    Err(BoardKernelError::DibsNotFound) => {
-                        // Allow holder or moderator to clean up an already-stale row if present.
-                        match lock_rows
-                            .iter()
-                            .find(|lock| lock.view.scope == lock_scope && lock.board_id == board_id)
-                        {
-                            None => {
-                                return Err(BoardError::PreconditionFailed(format!(
-                                    "no DIBS lock exists on `{lock_scope}`"
-                                )));
-                            }
-                            Some(row) if !agent.is_moderator && row.view.holder != agent.handle => {
-                                return Err(BoardError::PermissionDenied(format!(
-                                    "only DIBS holder `{}` or a moderator may DROP-DIBS on `{lock_scope}` (caller is `{}`)",
-                                    row.view.holder, agent.handle
-                                )));
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                    Err(BoardKernelError::ClockOverflow) => {
-                        return Err(BoardError::ClockOverflow);
-                    }
-                    Err(other) => {
-                        return Err(BoardError::PreconditionFailed(format!(
-                            "DROP-DIBS kernel validation failed: {other:?}"
-                        )));
-                    }
-                }
-
+                let lock_scope = draft_drop_dibs(self, tx, agent, req, site)?;
                 target_kind_col = Some("symbol".to_owned());
                 target_scope_col = Some(lock_scope.clone());
                 if !scopes.contains(&lock_scope) {
@@ -880,11 +688,21 @@ impl BoardStore {
                         "XREF `rel` must be `alias`, `related`, or `see-also`, got `{rel}`"
                     )));
                 }
-                extra_json_val = serde_json::json!({
-                    "from": from_raw,
-                    "to": to_raw,
-                    "rel": rel,
-                });
+                if rel == "alias" {
+                    let norm_from = self.normalize_scope_str(from_raw)?;
+                    let norm_to = self.normalize_scope_str(to_raw)?;
+                    extra_json_val = serde_json::json!({
+                        "from": norm_from,
+                        "to": norm_to,
+                        "rel": rel,
+                    });
+                } else {
+                    extra_json_val = serde_json::json!({
+                        "from": from_raw,
+                        "to": to_raw,
+                        "rel": rel,
+                    });
+                }
             }
 
             PostType::Obsolete | PostType::Fold => {
@@ -975,7 +793,15 @@ impl BoardStore {
                 });
             }
 
-            PostType::Necro | PostType::Notice => {}
+            PostType::Necro
+            | PostType::Notice
+            | PostType::Purge
+            | PostType::SageLock
+            | PostType::Sticky
+            | PostType::Unsticky
+            | PostType::Ban
+            | PostType::Chmod
+            | PostType::Signoff => {}
         }
 
         if scopes.is_empty() {

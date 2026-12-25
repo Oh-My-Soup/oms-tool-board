@@ -24,6 +24,10 @@ use crate::{
             normalize_public_key_hex, verify_agent_auth, verify_credentials,
         },
         memory::check_count,
+        moderation::{
+            ALL_AGENT_PERMS, AgentPerm, TripcodeRateLimitConfig, format_agent_perms,
+            parse_agent_perms,
+        },
         schema::{
             META_BOARD_INSTANCE_ID, META_SESSION_FALLBACK_SECRET, migrate, read_meta_bytes_32,
         },
@@ -89,6 +93,7 @@ pub struct BoardStoreConfig {
     pub db_path: PathBuf,
     pub workspace_root: Option<PathBuf>,
     pub moderator_public_keys: BTreeSet<String>,
+    pub rate_limit: TripcodeRateLimitConfig,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -102,6 +107,7 @@ impl std::fmt::Debug for BoardStoreConfig {
             .field("db_path", &self.db_path)
             .field("workspace_root", &self.workspace_root)
             .field("moderator_public_keys", &self.moderator_public_keys)
+            .field("rate_limit", &self.rate_limit)
             .finish()
     }
 }
@@ -113,6 +119,7 @@ impl BoardStoreConfig {
             db_path: db_path.into(),
             workspace_root: None,
             moderator_public_keys: BTreeSet::new(),
+            rate_limit: TripcodeRateLimitConfig::default(),
             clock_ms: Arc::new(system_now_ms),
         }
     }
@@ -125,6 +132,7 @@ impl BoardStoreConfig {
             db_path,
             workspace_root: Some(root),
             moderator_public_keys: BTreeSet::new(),
+            rate_limit: TripcodeRateLimitConfig::default(),
             clock_ms: Arc::new(system_now_ms),
         }
     }
@@ -148,6 +156,19 @@ impl BoardStoreConfig {
         self
     }
 
+    /// Configure the per-tripcode sliding-window rate limit (`CS-37`).
+    pub fn with_rate_limit(mut self, max_posts_per_window: u64, window_ms: u64) -> Self {
+        self.rate_limit.max_posts_per_window = max_posts_per_window;
+        self.rate_limit.window_ms = window_ms.max(1);
+        self
+    }
+
+    /// Configure an optional finite mutation budget granted to newly registered tripcodes.
+    pub fn with_default_tripcode_budget(mut self, budget: Option<u64>) -> Self {
+        self.rate_limit.default_budget = budget;
+        self
+    }
+
     /// Inject a deterministic wall-clock source in milliseconds (useful for deterministic lease tests).
     pub fn with_clock(mut self, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock_ms = clock_ms;
@@ -166,6 +187,7 @@ pub(super) struct AgentRow {
     pub(super) clade: String,
     pub(super) banned: bool,
     pub(super) inbox_ack_watermark: u64,
+    pub(super) perms: Vec<AgentPerm>,
 }
 
 /// Thread-safe SQLite WAL governed multi-agent epistemic [`BoardStore`].
@@ -511,10 +533,11 @@ impl BoardStore {
     ) -> Result<AgentRow, BoardError> {
         let existing: Option<AgentRow> = tx
             .query_row(
-                "SELECT id, handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark
+                "SELECT id, handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, perms
                  FROM agents WHERE handle = ?1",
                 params![verified.handle],
                 |row| {
+                    let perms_csv: String = row.get(9)?;
                     Ok(AgentRow {
                         id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
                         handle: row.get(1)?,
@@ -525,6 +548,7 @@ impl BoardStore {
                         clade: row.get(6)?,
                         banned: row.get::<_, i64>(7)? != 0,
                         inbox_ack_watermark: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                        perms: parse_agent_perms(&perms_csv),
                     })
                 },
             )
@@ -572,9 +596,10 @@ impl BoardStore {
             });
         }
 
+        let default_perms_csv = format_agent_perms(ALL_AGENT_PERMS);
         tx.execute(
-            "INSERT INTO agents (handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7)",
+            "INSERT INTO agents (handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, created_at_ms, perms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8)",
             params![
                 verified.handle,
                 verified.name,
@@ -583,6 +608,7 @@ impl BoardStore {
                 i64::from(grant_moderator),
                 verified.clade,
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
+                default_perms_csv,
             ],
         )?;
         let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
@@ -596,6 +622,7 @@ impl BoardStore {
             clade: verified.clade.clone(),
             banned: false,
             inbox_ack_watermark: 0,
+            perms: ALL_AGENT_PERMS.to_vec(),
         })
     }
 

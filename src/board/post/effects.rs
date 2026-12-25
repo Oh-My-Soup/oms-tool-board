@@ -6,6 +6,8 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::board::{
     claim::recompute_claim_standing,
     error::BoardError,
+    hierarchy::merge_alias_classes_in_tx,
+    moderation::{apply_moderation_effects, commit_rfc_in_tx},
     post::{
         PostRequest,
         draft::{PostDraft, PostSite},
@@ -290,34 +292,19 @@ pub(super) fn apply_post_effects(
                         i64::try_from(wm).unwrap_or(0),
                     ],
                 )?;
-                // Commit RFC and record Ruling when a moderator LGTMs or review window has elapsed without NACK.
-                let (rfc_scope, rfc_action, opened_ms, win_ms): (String, String, i64, i64) = tx
-                    .query_row(
-                        "SELECT scope, action, opened_at_ms, window_ms FROM rfcs WHERE id = ?1",
-                        params![i64::try_from(rid).unwrap_or(0)],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )?;
+                // Commit RFC, record Ruling, and persist `grants` when a moderator LGTMs or the
+                // review window has elapsed without NACK.
+                let (opened_ms, win_ms): (i64, i64) = tx.query_row(
+                    "SELECT opened_at_ms, window_ms FROM rfcs WHERE id = ?1",
+                    params![i64::try_from(rid).unwrap_or(0)],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
                 let elapsed = now_ms
                     >= u64::try_from(opened_ms)
                         .unwrap_or(0)
                         .saturating_add(u64::try_from(win_ms).unwrap_or(0));
                 if agent.is_moderator || elapsed {
-                    tx.execute(
-                        "UPDATE rfcs SET phase = 'committed' WHERE id = ?1",
-                        params![i64::try_from(rid).unwrap_or(0)],
-                    )?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO rulings (rfc_id, board_id, scope, action, rationale_json, watermark)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
-                            i64::try_from(rid).unwrap_or(0),
-                            i64::try_from(board_id).unwrap_or(1),
-                            rfc_scope,
-                            rfc_action,
-                            serde_json::json!([post_id]).to_string(),
-                            i64::try_from(wm).unwrap_or(0),
-                        ],
-                    )?;
+                    commit_rfc_in_tx(tx, rid, board_id, &agent.handle, post_id, wm, now_ms)?;
                 }
             }
         }
@@ -429,13 +416,36 @@ pub(super) fn apply_post_effects(
         }
 
         PostType::Xref => {
-            let from_raw = req.from.as_deref().unwrap_or("");
-            let to_raw = req
-                .to
-                .as_ref()
-                .and_then(|targets| targets.first())
-                .map_or("", String::as_str);
+            let from_raw = draft
+                .extra_json
+                .get("from")
+                .and_then(serde_json::Value::as_str)
+                .or(req.from.as_deref())
+                .unwrap_or("");
+            let to_raw = draft
+                .extra_json
+                .get("to")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    req.to
+                        .as_ref()
+                        .and_then(|targets| targets.first())
+                        .map(String::as_str)
+                })
+                .unwrap_or("");
             let rel = req.rel.as_deref().unwrap_or("related");
+            if rel == "alias" {
+                let _ = merge_alias_classes_in_tx(
+                    tx,
+                    board_id,
+                    from_raw,
+                    to_raw,
+                    &agent.handle,
+                    wm,
+                    site.prev_wm,
+                    now_ms,
+                )?;
+            }
             tx.execute(
                 "INSERT INTO edges (kind, from_ref, to_ref, rel, reason, author_handle, watermark)
                          VALUES ('xref', ?1, ?2, ?3, ?4, ?5, ?6)",
@@ -475,6 +485,16 @@ pub(super) fn apply_post_effects(
                     recompute_claim_standing(tx, claim_id, wm)?;
                 }
             }
+        }
+
+        PostType::Purge
+        | PostType::SageLock
+        | PostType::Sticky
+        | PostType::Unsticky
+        | PostType::Ban
+        | PostType::Chmod
+        | PostType::Signoff => {
+            apply_moderation_effects(tx, agent, req, site, draft, post_id)?;
         }
 
         PostType::Tldr

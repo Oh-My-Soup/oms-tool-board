@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
+    hierarchy::load_alias_class_scopes,
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    moderation::find_active_grant_for_agent,
     scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
     store::{BoardStore, read_clock_watermark_conn},
 };
@@ -183,14 +185,26 @@ impl BoardStore {
                 });
             }
 
-            // 1. Evaluate Verus-verified `BoardGovernanceState::evaluate_may_write` (Theorems 1 & 2).
+            // 1. Evaluate Verus-verified `BoardGovernanceState::evaluate_may_write` (Theorems 1 & 2),
+            //    honoring symbol `alias_root` equivalence classes.
+            let candidate_scopes = load_alias_class_scopes(tx, &target_scope)?;
             let active_halts = load_active_halt_rows(tx)?;
-            let matching_halts = matching_halts_for_target(
-                &active_halts,
-                &agent.handle,
-                &target_scope,
-                effective_board_id,
-            );
+            let mut matching_halts = Vec::new();
+            for candidate in &candidate_scopes {
+                for halt in matching_halts_for_target(
+                    &active_halts,
+                    &agent.handle,
+                    candidate,
+                    effective_board_id,
+                ) {
+                    if !matching_halts
+                        .iter()
+                        .any(|existing: &HaltRow| existing.view.id == halt.view.id)
+                    {
+                        matching_halts.push(halt);
+                    }
+                }
+            }
             let lock_rows = load_all_lock_rows(tx, now_ms, wm)?;
             let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
             let target_turf = scope_to_turf_scope(&target_scope, effective_board_id).unwrap_or(
@@ -227,17 +241,20 @@ impl BoardStore {
                 }
             }
 
-            // 2. Collect overlapping live foreign DIBS locks (honoring kernel BlockedByDibs + directory prefixes).
+            // 2. Collect overlapping live foreign DIBS locks (honoring kernel BlockedByDibs,
+            //    directory prefixes, and `alias_root` symbol classes).
             let mut reported_dibs = false;
             for lock in &lock_rows {
                 if !lock.view.stale
                     && lock.view.holder != agent.handle
-                    && scopes_overlap_on_boards(
-                        &lock.view.scope,
-                        lock.board_id,
-                        &target_scope,
-                        effective_board_id,
-                    )
+                    && candidate_scopes.iter().any(|candidate| {
+                        scopes_overlap_on_boards(
+                            &lock.view.scope,
+                            lock.board_id,
+                            candidate,
+                            effective_board_id,
+                        )
+                    })
                 {
                     reported_dibs = true;
                     reasons.push(format!(
@@ -273,27 +290,39 @@ impl BoardStore {
                 }
             }
 
-            // 3. Check active CONCERN holds overlapping `target_scope` on the same board.
-            let holds = load_active_hold_rows(tx, now_ms)?;
-            for hold in holds {
-                if hold.view.holder != agent.handle
-                    && scopes_overlap_on_boards(
-                        &hold.view.scope,
-                        hold.board_id,
-                        &target_scope,
-                        effective_board_id,
-                    )
-                {
-                    reasons.push(format!(
-                        "Scope `{target_scope}` has an active CONCERN hold by `{}`: {}",
-                        hold.view.holder, hold.view.reason
-                    ));
-                    block_reasons.push(WriteBlockReason::BlockedByConcern {
-                        holder: hold.view.holder,
-                        scope: hold.view.scope,
-                        reason: hold.view.reason,
-                        until_ms: hold.view.until_ms,
-                    });
+            // 3. Check active CONCERN holds overlapping `target_scope` (unless cleared by a
+            //    persisted RFC `write`/`delete` grant in `grants`).
+            let active_grant = find_active_grant_for_agent(
+                tx,
+                agent.id,
+                effective_board_id,
+                &target_scope,
+                now_ms,
+            )?;
+            if active_grant.is_none() {
+                let holds = load_active_hold_rows(tx, now_ms)?;
+                for hold in holds {
+                    if hold.view.holder != agent.handle
+                        && candidate_scopes.iter().any(|candidate| {
+                            scopes_overlap_on_boards(
+                                &hold.view.scope,
+                                hold.board_id,
+                                candidate,
+                                effective_board_id,
+                            )
+                        })
+                    {
+                        reasons.push(format!(
+                            "Scope `{target_scope}` has an active CONCERN hold by `{}`: {}",
+                            hold.view.holder, hold.view.reason
+                        ));
+                        block_reasons.push(WriteBlockReason::BlockedByConcern {
+                            holder: hold.view.holder,
+                            scope: hold.view.scope,
+                            reason: hold.view.reason,
+                            until_ms: hold.view.until_ms,
+                        });
+                    }
                 }
             }
 
@@ -387,9 +416,9 @@ impl LockRow {
 }
 
 #[derive(Debug, Clone)]
-struct HoldRow {
-    board_id: u64,
-    view: ConcernHoldView,
+pub(super) struct HoldRow {
+    pub(super) board_id: u64,
+    pub(super) view: ConcernHoldView,
 }
 
 #[derive(Debug, Clone)]
@@ -472,7 +501,10 @@ pub(super) fn load_all_lock_rows(
     Ok(rows)
 }
 
-fn load_active_hold_rows(conn: &Connection, now_ms: u64) -> Result<Vec<HoldRow>, BoardError> {
+pub(super) fn load_active_hold_rows(
+    conn: &Connection,
+    now_ms: u64,
+) -> Result<Vec<HoldRow>, BoardError> {
     let mut stmt = conn.prepare(
         "SELECT id, board_id, scope, holder_handle, thread_id, post_id, reason, until_ms, watermark
          FROM concern_holds WHERE until_ms > ?1 ORDER BY id",

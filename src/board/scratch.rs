@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     error::BoardError,
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    moderation::{AgentPerm, enforce_agent_perm},
     post::MAX_POST_BODY_BYTES,
     store::BoardStore,
 };
@@ -49,6 +50,7 @@ impl BoardStore {
 
         let binding = SignedRequestBinding::scratch(text)?;
         self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Post)?;
             tx.execute(
                 "INSERT INTO streams (agent_id, agent_handle, kind, body, watermark, created_at_ms)
                  VALUES (?1, ?2, 'scratch', ?3, ?4, ?5)",
