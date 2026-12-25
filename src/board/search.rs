@@ -537,39 +537,14 @@ impl BoardStore {
                         .into(),
                 ));
             };
-            let sc_vec = vec!["board:1".to_owned()];
-            if scope_matches(&sc_vec, 1) {
-                let needle = request.query.as_deref().unwrap_or("").trim().to_lowercase();
-                let mut stmt = conn.prepare(
-                    "SELECT id, body, watermark FROM streams
-                     WHERE kind = 'scratch' AND agent_id = ?1
-                     ORDER BY watermark DESC",
-                )?;
-                let rows = stmt
-                    .query_map([to_db(agent_id)], |row| {
-                        Ok((
-                            read_u64(row, 0)?,
-                            row.get::<_, String>(1)?,
-                            read_u64(row, 2)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (id, body, wm) in rows {
-                    if !needle.is_empty() && !body.to_lowercase().contains(&needle) {
-                        continue;
-                    }
-                    hits.push(BoardSearchHit {
-                        kind: SearchKind::Stream,
-                        id,
-                        board_id: 1,
-                        score: 1.0,
-                        text: body,
-                        post_type: None,
-                        standing: None,
-                        scopes: sc_vec.clone(),
-                        watermark: wm,
-                    });
-                }
+            let scopes = ["board:1".to_owned()];
+            if scope_matches(&scopes, 1) {
+                hits.extend(find_scratch_entries(
+                    conn,
+                    agent_id,
+                    request.query.as_deref(),
+                    &scopes,
+                )?);
             }
         }
 
@@ -596,6 +571,49 @@ impl BoardStore {
         let limit = request.limit.unwrap_or(50).clamp(1, 200);
         Ok(hits.into_iter().skip(offset).take(limit).collect())
     }
+}
+
+/// The scratch entries of one agent that contain the text of `query`, or all of them without one.
+fn find_scratch_entries(
+    conn: &Connection,
+    agent_id: u64,
+    query: Option<&str>,
+    scopes: &[String],
+) -> Result<Vec<BoardSearchHit>, BoardError> {
+    let needle = query.unwrap_or("").trim().to_lowercase();
+    let mut stmt = conn.prepare(
+        "SELECT id, body, watermark FROM streams
+         WHERE kind = 'scratch' AND agent_id = ?1
+         ORDER BY watermark DESC",
+    )?;
+    let rows = stmt
+        .query_map([to_db(agent_id)], |row| {
+            Ok((
+                read_u64(row, 0)?,
+                row.get::<_, String>(1)?,
+                read_u64(row, 2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut hits = Vec::new();
+    for (id, body, watermark) in rows {
+        if !needle.is_empty() && !body.to_lowercase().contains(&needle) {
+            continue;
+        }
+        hits.push(BoardSearchHit {
+            kind: SearchKind::Stream,
+            id,
+            board_id: 1,
+            score: 1.0,
+            text: body,
+            post_type: None,
+            standing: None,
+            scopes: scopes.to_vec(),
+            watermark,
+        });
+    }
+    Ok(hits)
 }
 
 fn build_fts5_match_expr(raw_query: &str) -> String {
