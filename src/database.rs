@@ -74,33 +74,21 @@ pub(crate) fn prepare_sqlite_parent_dirs(
         }
     }
 
+    if parent
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(SqlitePathCheckError::Rejected(format!(
+            "`{}` must not contain parent traversal segments",
+            db_path.display()
+        )));
+    }
+
     let mut existing = parent;
     let mut missing_tail = Vec::new();
     loop {
         match fs::symlink_metadata(existing) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    if !is_root_level_unix_dir(existing) {
-                        return Err(SqlitePathCheckError::Rejected(format!(
-                            "`{}` must not be a symlink",
-                            existing.display()
-                        )));
-                    }
-                    let target_meta = fs::metadata(existing).map_err(SqlitePathCheckError::Io)?;
-                    if !target_meta.is_dir() {
-                        return Err(SqlitePathCheckError::Rejected(format!(
-                            "`{}` must be a directory",
-                            existing.display()
-                        )));
-                    }
-                } else if !meta.is_dir() {
-                    return Err(SqlitePathCheckError::Rejected(format!(
-                        "`{}` must be a directory",
-                        existing.display()
-                    )));
-                }
-                break;
-            }
+            Ok(_) => break,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let Some(name) = existing.file_name() else {
                     return Err(SqlitePathCheckError::Io(error));
@@ -122,10 +110,47 @@ pub(crate) fn prepare_sqlite_parent_dirs(
         }
     }
 
+    verify_existing_dir_and_ancestors_not_symlinks(existing)?;
+
     let mut current = existing.to_path_buf();
     for segment in missing_tail.into_iter().rev() {
         current.push(segment);
         ensure_non_symlink_dir(&current)?;
+    }
+    Ok(())
+}
+
+/// Walk `existing` and every ancestor component up to the filesystem root, rejecting any
+/// non-directory or symlink (except root-level Unix OS directories such as macOS `/var` and
+/// `/tmp` pointing to real directories).
+fn verify_existing_dir_and_ancestors_not_symlinks(
+    existing: &Path,
+) -> Result<(), SqlitePathCheckError> {
+    for ancestor in existing.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(ancestor).map_err(SqlitePathCheckError::Io)?;
+        if meta.file_type().is_symlink() {
+            if !is_root_level_unix_dir(ancestor) {
+                return Err(SqlitePathCheckError::Rejected(format!(
+                    "`{}` must not be a symlink",
+                    ancestor.display()
+                )));
+            }
+            let target_meta = fs::metadata(ancestor).map_err(SqlitePathCheckError::Io)?;
+            if !target_meta.is_dir() {
+                return Err(SqlitePathCheckError::Rejected(format!(
+                    "`{}` must be a directory",
+                    ancestor.display()
+                )));
+            }
+        } else if !meta.is_dir() {
+            return Err(SqlitePathCheckError::Rejected(format!(
+                "`{}` must be a directory",
+                ancestor.display()
+            )));
+        }
     }
     Ok(())
 }

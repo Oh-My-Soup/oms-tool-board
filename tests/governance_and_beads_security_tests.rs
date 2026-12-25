@@ -3450,6 +3450,33 @@ fn sqlite_open_rejects_beads_journal_symlink_and_board_store_symlink_confinement
         ));
         assert!(!ext_oms.join("board").exists());
 
+        // 1b. BoardStore::open_path (workspace_root = None) rejects symlinked ancestor `.oms`
+        //     even when the child `board` directory already exists inside the external target.
+        let ws_open_path_anc = tmp.path().join("ws-board-open-path-ancestor-link");
+        let ext_with_board = outside_dir.join("ext-with-board");
+        fs::create_dir_all(&ws_open_path_anc).unwrap();
+        fs::create_dir_all(ext_with_board.join("board")).unwrap();
+        symlink(&ext_with_board, ws_open_path_anc.join(".oms")).unwrap();
+        let escaped_db = ws_open_path_anc
+            .join(".oms")
+            .join("board")
+            .join("board.sqlite");
+        assert!(
+            matches!(
+                BoardStore::open_path(&escaped_db),
+                Err(BoardError::InvalidArgument(_))
+            ),
+            "BoardStore::open_path must reject symlinked ancestor directory with existing child dir"
+        );
+        assert!(
+            matches!(
+                BoardStore::open(BoardStoreConfig::new(&escaped_db)),
+                Err(BoardError::InvalidArgument(_))
+            ),
+            "BoardStore::open without workspace_root must reject symlinked ancestor directory"
+        );
+        assert!(!ext_with_board.join("board").join("board.sqlite").exists());
+
         // 2. Symlinked `.oms/board` directory
         let ws_board_dir = tmp.path().join("ws-board-dir-link");
         let ext_board = outside_dir.join("ext-board");
