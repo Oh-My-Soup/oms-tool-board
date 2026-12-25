@@ -205,34 +205,24 @@ pub(super) fn read_git_config_values(root: &Path, key: &str) -> Result<Vec<Strin
 /// Allowed explicit URL schemes for Beads Git synchronization (`CS-55`, `R19`).
 const ALLOWED_GIT_URL_SCHEMES: &[&str] = &["file", "https", "ssh", "git"];
 
-/// Redact embedded userinfo/token credentials (`scheme://token@host/...`,
-/// `scheme://user:pass@host/...`) before surfacing URLs or Git stderr (`CS-55`, `R19`).
+/// Redact embedded userinfo/token credentials in both explicit URLs (`scheme://token@host/...`,
+/// `scheme://user:pass@host/...`) and schemeless network-authority / UNC paths
+/// (`//token@host/...`, `\\token@host\...`, which Git for Windows emits after stripping `file:`)
+/// before surfacing URLs or Git stderr (`CS-55`, `R19`).
 pub(super) fn redact_url_credentials(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
 
     while let Some(remaining) = text.get(cursor..) {
-        let Some(rel_sep) = remaining.find("://") else {
+        let Some((rel_sep, is_backslash)) = find_next_authority_sep(remaining) else {
             out.push_str(remaining);
             break;
         };
         let sep_pos = cursor.saturating_add(rel_sep);
-        let after_sep = sep_pos.saturating_add(3);
-
-        let prefix = text.get(cursor..sep_pos).unwrap_or("");
-        let has_valid_scheme = prefix
-            .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
-            .next()
-            .is_some_and(|scheme| {
-                !scheme.is_empty()
-                    && scheme
-                        .chars()
-                        .next()
-                        .is_some_and(|first| first.is_ascii_alphabetic())
-            });
+        let after_sep = sep_pos.saturating_add(2);
 
         out.push_str(text.get(cursor..after_sep).unwrap_or(""));
-        if !has_valid_scheme {
+        if !starts_authority_at(text, sep_pos, is_backslash) {
             cursor = after_sep;
             continue;
         }
@@ -243,7 +233,7 @@ pub(super) fn redact_url_credentials(text: &str) -> String {
                 ch.is_whitespace()
                     || matches!(
                         ch,
-                        '/' | '?' | '#' | '\'' | '"' | '`' | '<' | '>' | ')' | ';' | ','
+                        '/' | '\\' | '?' | '#' | '\'' | '"' | '`' | '<' | '>' | ')' | ';' | ','
                     )
             })
             .unwrap_or(rest.len());
@@ -257,6 +247,58 @@ pub(super) fn redact_url_credentials(text: &str) -> String {
         cursor = after_sep.saturating_add(auth_len);
     }
     out
+}
+
+fn find_next_authority_sep(text: &str) -> Option<(usize, bool)> {
+    match (text.find("//"), text.find(r"\\")) {
+        (Some(fwd), Some(back)) => {
+            if fwd <= back {
+                Some((fwd, false))
+            } else {
+                Some((back, true))
+            }
+        }
+        (Some(fwd), None) => Some((fwd, false)),
+        (None, Some(back)) => Some((back, true)),
+        (None, None) => None,
+    }
+}
+
+fn has_valid_url_scheme(before_colon: &str) -> bool {
+    before_colon
+        .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
+        .next()
+        .is_some_and(|scheme| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first.is_ascii_alphabetic())
+        })
+}
+
+fn starts_authority_at(text: &str, sep_pos: usize, is_backslash: bool) -> bool {
+    let prefix = text.get(..sep_pos).unwrap_or("");
+    if prefix.is_empty() {
+        return true;
+    }
+    if !is_backslash {
+        if let Some(before_colon) = prefix.strip_suffix(':') {
+            return has_valid_url_scheme(before_colon);
+        }
+        if let Some(before_scheme_sep) = prefix.strip_suffix("://") {
+            return has_valid_url_scheme(before_scheme_sep);
+        }
+    }
+    let Some(prev) = prefix.chars().next_back() else {
+        return true;
+    };
+    prev.is_whitespace()
+        || matches!(
+            prev,
+            '\'' | '"' | '`' | '<' | '(' | '[' | '{' | ',' | ';' | '='
+        )
+        || (is_backslash && prev == '/')
 }
 
 pub(super) fn resolve_remote_url(root: &Path, configured: &str) -> Result<String, BeadsError> {
@@ -631,6 +673,48 @@ mod tests {
             redact_url_credentials("https://github.com/org/repo@v1"),
             "https://github.com/org/repo@v1"
         );
+    }
+
+    #[test]
+    fn url_credential_redaction_masks_schemeless_authority_and_unc_userinfo() {
+        assert_eq!(
+            redact_url_credentials("'//ghp_super_secret_beads_token_987654@localhost/repo.git'"),
+            "'//[REDACTED]@localhost/repo.git'"
+        );
+        assert_eq!(
+            redact_url_credentials(
+                "fatal: '//ghp_super_secret_beads_token_987654@localhost/nonexistent-oms-beads-repo.git' does not appear to be a git repository"
+            ),
+            "fatal: '//[REDACTED]@localhost/nonexistent-oms-beads-repo.git' does not appear to be a git repository"
+        );
+        assert_eq!(
+            redact_url_credentials("//user:p@ss@host.invalid:8443/org/repo.git"),
+            "//[REDACTED]@host.invalid:8443/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_credentials(
+                r"fatal: '\\ghp_super_secret_beads_token_987654@localhost\share\repo.git'"
+            ),
+            r"fatal: '\\[REDACTED]@localhost\share\repo.git'"
+        );
+        assert_eq!(
+            redact_url_credentials("file:////tok_unc@localhost/share/repo.git"),
+            "file:////[REDACTED]@localhost/share/repo.git"
+        );
+        assert_eq!(
+            redact_url_credentials(r"file:///\\tok_unc@localhost\share\repo.git"),
+            r"file:///\\[REDACTED]@localhost\share\repo.git"
+        );
+        // Non-credential local paths and path segments containing `@` remain intact.
+        for unchanged in [
+            "file:///tmp/dir@v1/repo.git",
+            "///tmp/dir@v1/repo.git",
+            "//localhost/share/repo@v1.git",
+            r"\\?\C:\Users\me\repo@v1.git",
+            "https://example.com//dir@v1/repo",
+        ] {
+            assert_eq!(redact_url_credentials(unchanged), unchanged);
+        }
     }
 
     #[test]
