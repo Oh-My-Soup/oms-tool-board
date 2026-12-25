@@ -107,8 +107,14 @@ impl BeadsRepository {
     ) -> Result<Self, BeadsError> {
         let root = workspace_root.into();
         let beads_dir = root.join(BEADS_DIR_NAME);
+        if fs::symlink_metadata(&beads_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(BeadsError::Config(format!(
+                "`{}` must not be a symlink",
+                beads_dir.display()
+            )));
+        }
         fs::create_dir_all(&beads_dir)?;
-        ensure_native_beads_gitignore(&beads_dir);
+        ensure_native_beads_gitignore(&beads_dir)?;
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
         let config = load_beads_config(&beads_dir)?;
         let derived_prefix = match prefix {
@@ -164,6 +170,12 @@ impl BeadsRepository {
     pub fn open(workspace_root: impl Into<PathBuf>) -> Result<Self, BeadsError> {
         let root = workspace_root.into();
         let beads_dir = root.join(BEADS_DIR_NAME);
+        if fs::symlink_metadata(&beads_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(BeadsError::Config(format!(
+                "`{}` must not be a symlink",
+                beads_dir.display()
+            )));
+        }
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
         if !db_path.is_file() {
             return Err(BeadsError::NotInitialized(root));
@@ -173,7 +185,8 @@ impl BeadsRepository {
         if !(MIN_SUPPORTED_BEADS_SCHEMA_VERSION..=NATIVE_BEADS_SCHEMA_VERSION).contains(&version) {
             return Err(BeadsError::NotInitialized(root));
         }
-        let needs_recovery = beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE).is_file();
+        let needs_recovery =
+            fs::symlink_metadata(beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE)).is_ok();
         if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&conn)? || needs_recovery
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

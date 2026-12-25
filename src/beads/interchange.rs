@@ -5,11 +5,10 @@ mod merge;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::Read,
     path::Path,
 };
 
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -213,14 +212,9 @@ impl BeadsRepository {
     /// Read `.beads/issues.jsonl` and `.beads/oms-memories.jsonl` (if present) and merge them
     /// deterministically into SQLite.
     pub fn import_jsonl_files(&self) -> Result<BeadsMergeReport, BeadsError> {
-        let issues_jsonl = read_bounded_optional_file(
-            &self.beads_dir().join(BEADS_ISSUES_JSONL_FILE),
-            BEADS_ISSUES_JSONL_FILE,
-        )?;
-        let memories_jsonl = read_bounded_optional_file(
-            &self.beads_dir().join(BEADS_MEMORIES_JSONL_FILE),
-            BEADS_MEMORIES_JSONL_FILE,
-        )?;
+        let issues_jsonl = read_bounded_optional_file(self.beads_dir(), BEADS_ISSUES_JSONL_FILE)?;
+        let memories_jsonl =
+            read_bounded_optional_file(self.beads_dir(), BEADS_MEMORIES_JSONL_FILE)?;
         self.merge_interchange(&issues_jsonl, &memories_jsonl)
     }
 
@@ -333,10 +327,8 @@ pub(super) fn import_initial_interchange_if_needed(
         return Ok(());
     }
 
-    let issues_path = beads_dir.join(BEADS_ISSUES_JSONL_FILE);
-    let memories_path = beads_dir.join(BEADS_MEMORIES_JSONL_FILE);
-    let issues_jsonl = read_bounded_optional_file(&issues_path, BEADS_ISSUES_JSONL_FILE)?;
-    let memories_jsonl = read_bounded_optional_file(&memories_path, BEADS_MEMORIES_JSONL_FILE)?;
+    let issues_jsonl = read_bounded_optional_file(beads_dir, BEADS_ISSUES_JSONL_FILE)?;
+    let memories_jsonl = read_bounded_optional_file(beads_dir, BEADS_MEMORIES_JSONL_FILE)?;
 
     if !issues_jsonl.is_empty() || !memories_jsonl.is_empty() {
         let issues = parse_issues_jsonl(&issues_jsonl)?;
@@ -387,22 +379,33 @@ pub(super) fn assert_snapshot_bounds(
     Ok(())
 }
 
-fn read_bounded_optional_file(file_path: &Path, label: &str) -> Result<String, BeadsError> {
-    let file = match File::open(file_path) {
-        Ok(opened) => opened,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) => return Err(BeadsError::Io(error)),
+fn read_bounded_optional_file(beads_dir: &Path, filename: &str) -> Result<String, BeadsError> {
+    let confined = match ConfinedRoot::open(beads_dir) {
+        Ok(root) => root,
+        Err(FsSafeError::NotFound { .. }) => return Ok(String::new()),
+        Err(error) => {
+            return Err(BeadsError::Interchange(format!(
+                "unable to open `{}` securely: {error}",
+                beads_dir.display()
+            )));
+        }
     };
-    let mut buf = Vec::new();
-    let limit = u64::try_from(MAX_INTERCHANGE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    file.take(limit).read_to_end(&mut buf)?;
-    if buf.len() > MAX_INTERCHANGE_BYTES {
+    let read = match confined.read_file_bounded(filename, MAX_INTERCHANGE_BYTES) {
+        Ok(bounded) => bounded,
+        Err(FsSafeError::NotFound { .. }) => return Ok(String::new()),
+        Err(error) => {
+            return Err(BeadsError::Interchange(format!(
+                "unable to read `{filename}` securely: {error}"
+            )));
+        }
+    };
+    if read.truncated {
         return Err(BeadsError::Interchange(format!(
-            "`{label}` exceeds the {MAX_INTERCHANGE_BYTES} byte import limit"
+            "`{filename}` exceeds the {MAX_INTERCHANGE_BYTES} byte import limit"
         )));
     }
-    String::from_utf8(buf)
-        .map_err(|_| BeadsError::Interchange(format!("`{label}` is not valid UTF-8")))
+    String::from_utf8(read.bytes)
+        .map_err(|_| BeadsError::Interchange(format!("`{filename}` is not valid UTF-8")))
 }
 
 fn build_snapshot_from_conn(conn: &Connection) -> Result<BeadsInterchangeSnapshot, BeadsError> {
@@ -694,9 +697,16 @@ fn normalize_issue_record(
         }
     }
 
+    let rev = record.rev.max(1);
+    let _ = i64::try_from(rev).map_err(|_| {
+        BeadsError::Interchange(format!(
+            "`{BEADS_ISSUES_JSONL_FILE}` line {line_no} has revision `{rev}` exceeding supported range"
+        ))
+    })?;
+
     Ok(NormalizedIssue {
         id,
-        rev: record.rev.max(1),
+        rev,
         title,
         status,
         priority: record.priority,

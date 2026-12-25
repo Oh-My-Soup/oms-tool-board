@@ -129,20 +129,37 @@ fn should_incoming_issue_win(
     }
 }
 
+fn checked_rev_to_db(issue_id: &str, rev: u64) -> Result<i64, BeadsError> {
+    i64::try_from(rev).map_err(|_| {
+        BeadsError::Interchange(format!(
+            "issue `{issue_id}` revision `{rev}` exceeds maximum supported revision"
+        ))
+    })
+}
+
+fn checked_next_rev(issue_id: &str, rev: u64) -> Result<i64, BeadsError> {
+    let bumped = rev.checked_add(1).ok_or_else(|| {
+        BeadsError::Interchange(format!(
+            "issue `{issue_id}` revision overflow advancing past `{rev}`"
+        ))
+    })?;
+    checked_rev_to_db(issue_id, bumped)
+}
+
 pub(super) fn upsert_merged_issue(
     tx: &Transaction<'_>,
     incoming: &NormalizedIssue,
     base: Option<&NormalizedIssue>,
 ) -> Result<bool, BeadsError> {
     let existing = load_existing_issue(tx, &incoming.id)?;
-    let next_rev = match existing {
-        None => incoming.rev.max(1),
+    let next_rev_i64 = match existing {
+        None => checked_rev_to_db(&incoming.id, incoming.rev.max(1))?,
         Some(ref local) if local.content_matches(incoming) => {
             if incoming.rev > local.rev {
-                let next_rev_i64 = i64::try_from(incoming.rev).unwrap_or(i64::MAX);
+                let rev_db = checked_rev_to_db(&incoming.id, incoming.rev)?;
                 tx.execute(
                     "UPDATE issues SET rev = ?1 WHERE id = ?2",
-                    params![next_rev_i64, incoming.id],
+                    params![rev_db, incoming.id],
                 )?;
                 return Ok(true);
             }
@@ -150,11 +167,10 @@ pub(super) fn upsert_merged_issue(
         }
         Some(ref local) if !should_incoming_issue_win(Some(local), incoming, base) => {
             if incoming.rev >= local.rev {
-                let bumped = incoming.rev.saturating_add(1);
-                let bumped_i64 = i64::try_from(bumped).unwrap_or(i64::MAX);
+                let bumped_db = checked_next_rev(&incoming.id, incoming.rev)?;
                 tx.execute(
                     "UPDATE issues SET rev = ?1 WHERE id = ?2",
-                    params![bumped_i64, incoming.id],
+                    params![bumped_db, incoming.id],
                 )?;
                 return Ok(true);
             }
@@ -162,13 +178,12 @@ pub(super) fn upsert_merged_issue(
         }
         Some(ref local) => {
             if incoming.rev > local.rev {
-                incoming.rev
+                checked_rev_to_db(&incoming.id, incoming.rev)?
             } else {
-                local.rev.saturating_add(1)
+                checked_next_rev(&incoming.id, local.rev)?
             }
         }
     };
-    let next_rev_i64 = i64::try_from(next_rev).unwrap_or(i64::MAX);
     tx.execute(
         "INSERT INTO issues (
             id, rev, title, description, design, acceptance_criteria, notes,

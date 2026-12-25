@@ -2,13 +2,12 @@
 
 use std::{
     collections::BTreeMap,
-    env,
     ffi::OsString,
-    fs::{self, File},
-    io::Read,
+    fs,
     path::{self, Path, PathBuf},
 };
 
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use serde::{Deserialize, Serialize};
 
 use crate::beads::{
@@ -81,32 +80,41 @@ impl BeadsConfig {
 
 /// Load `.beads/config.yaml` (or `.beads/config.yml`) if present inside `beads_dir`.
 ///
-/// Missing config files return [`BeadsConfig::default()`]. Oversized, non-UTF-8, or malformed
-/// configuration files fail closed with [`BeadsError::Config`].
+/// Missing config files return [`BeadsConfig::default()`]. Oversized, symlinked, non-UTF-8, or
+/// malformed configuration files fail closed with [`BeadsError::Config`].
 pub fn load_beads_config(beads_dir: &Path) -> Result<BeadsConfig, BeadsError> {
+    let confined = match ConfinedRoot::open(beads_dir) {
+        Ok(root) => root,
+        Err(FsSafeError::NotFound { .. }) => return Ok(BeadsConfig::default()),
+        Err(error) => {
+            return Err(BeadsError::Config(format!(
+                "unable to open `{}` securely: {error}",
+                beads_dir.display()
+            )));
+        }
+    };
     for filename in BEADS_CONFIG_FILES {
-        let candidate = beads_dir.join(filename);
-        let file = match File::open(&candidate) {
-            Ok(opened) => opened,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+        let read = match confined.read_file_bounded(filename, MAX_BEADS_CONFIG_BYTES) {
+            Ok(bounded) => bounded,
+            Err(FsSafeError::NotFound { .. }) => continue,
             Err(error) => {
                 return Err(BeadsError::Config(format!(
-                    "unable to open `{}`: {error}",
-                    candidate.display()
+                    "unable to open `{filename}` inside `{}` securely: {error}",
+                    beads_dir.display()
                 )));
             }
         };
-        let mut raw_bytes = Vec::new();
-        let limit = u64::try_from(MAX_BEADS_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-        file.take(limit).read_to_end(&mut raw_bytes)?;
-        if raw_bytes.len() > MAX_BEADS_CONFIG_BYTES {
+        if read.truncated {
             return Err(BeadsError::Config(format!(
-                "`{}` exceeds the {MAX_BEADS_CONFIG_BYTES} byte limit",
-                candidate.display()
+                "`{filename}` inside `{}` exceeds the {MAX_BEADS_CONFIG_BYTES} byte limit",
+                beads_dir.display()
             )));
         }
-        let text = String::from_utf8(raw_bytes).map_err(|_| {
-            BeadsError::Config(format!("`{}` is not valid UTF-8", candidate.display()))
+        let text = String::from_utf8(read.bytes).map_err(|_| {
+            BeadsError::Config(format!(
+                "`{filename}` inside `{}` is not valid UTF-8",
+                beads_dir.display()
+            ))
         })?;
         return parse_beads_config_yaml(&text);
     }
@@ -304,17 +312,18 @@ pub(super) fn validate_git_remote_name(remote: &str) -> Result<String, BeadsErro
 }
 
 /// Validate a Git branch name or `refs/heads/...` ref name cleanly.
+///
+/// Non-head refs (such as `refs/tags/*`, `refs/notes/*`, or `refs/remotes/*`) are rejected fail
+/// closed.
 pub(super) fn validate_git_branch_or_ref(raw: &str) -> Result<String, BeadsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 255
+        || trimmed == "@"
         || trimmed.starts_with('-')
         || trimmed.starts_with('/')
         || trimmed.ends_with('/')
         || trimmed.ends_with('.')
-        || Path::new(trimmed)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
         || trimmed.contains("..")
         || trimmed.contains("//")
         || trimmed.contains("@{")
@@ -326,6 +335,33 @@ pub(super) fn validate_git_branch_or_ref(raw: &str) -> Result<String, BeadsError
         return Err(BeadsError::Config(format!(
             "invalid git sync branch/ref `{raw}`"
         )));
+    }
+    let branch_tail = if trimmed.starts_with("refs/") {
+        let Some(rest) = trimmed.strip_prefix("refs/heads/") else {
+            return Err(BeadsError::Config(format!(
+                "git sync ref `{raw}` must be under `refs/heads/`"
+            )));
+        };
+        if rest.is_empty() {
+            return Err(BeadsError::Config(format!(
+                "git sync ref `{raw}` must name a branch under `refs/heads/`"
+            )));
+        }
+        rest
+    } else {
+        trimmed
+    };
+    for segment in branch_tail.split('/') {
+        if segment.is_empty()
+            || segment.starts_with('.')
+            || Path::new(segment)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        {
+            return Err(BeadsError::Config(format!(
+                "invalid git sync branch/ref `{raw}`"
+            )));
+        }
     }
     Ok(trimmed.to_owned())
 }
@@ -431,10 +467,7 @@ fn path_within_boundary(candidate: &Path, boundary: &Path) -> bool {
 }
 
 fn current_home_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .and_then(|home| normalize_dir_path(&home).ok())
+    oms_platform_user::home_dir().and_then(|home| normalize_dir_path(&home).ok())
 }
 
 /// Discover the nearest ancestor directory containing `.beads/` starting from `start_dir`.
@@ -650,6 +683,10 @@ custom-flag: enabled
         assert!(parse_beads_config_yaml("issue-prefix: 123bad").is_err());
         assert!(parse_beads_config_yaml("sync-remote: --exec=bad").is_err());
         assert!(parse_beads_config_yaml("sync-branch: bad..ref").is_err());
+        assert!(parse_beads_config_yaml("sync-branch: refs/tags/v1.0").is_err());
+        assert!(parse_beads_config_yaml("sync-branch: refs/notes/commits").is_err());
+        assert!(parse_beads_config_yaml("sync-branch: refs/heads/").is_err());
+        assert!(parse_beads_config_yaml("sync-branch: refs/heads/team/oms-beads").is_ok());
         assert!(parse_beads_config_yaml("not-a-mapping-line").is_err());
     }
 }

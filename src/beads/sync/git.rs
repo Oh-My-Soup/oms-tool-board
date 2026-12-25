@@ -81,6 +81,34 @@ pub(super) fn commit_exists(
     Ok(out.exit_code == 0)
 }
 
+pub(super) fn assert_remote_tree_is_beads_only(
+    repo_dir: &Path,
+    revision: &str,
+    sync_ref: &str,
+    extra_env: &[(&str, String)],
+) -> Result<(), BeadsError> {
+    let listed = run_git(repo_dir, &["ls-tree", "-z", revision], extra_env, false)?;
+    for entry in listed.stdout.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((header, name)) = entry.split_once('\t') else {
+            return Err(BeadsError::SyncFailed(format!(
+                "unable to parse git tree entry while inspecting `{sync_ref}`"
+            )));
+        };
+        let mut header_parts = header.split(' ');
+        let _mode = header_parts.next();
+        let entry_type = header_parts.next().unwrap_or("");
+        if entry_type != "tree" || name != ".beads" {
+            return Err(BeadsError::SyncFailed(format!(
+                "refused to sync into `{sync_ref}` because remote tree contains non-`.beads/` entry `{name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read_commit_snapshot(
     repo_dir: &Path,
     revision: &str,
@@ -173,6 +201,63 @@ pub(super) fn read_git_config_values(root: &Path, key: &str) -> Result<Vec<Strin
     Ok(values)
 }
 
+/// Allowed explicit URL schemes for Beads Git synchronization (`CS-55`, `R19`).
+const ALLOWED_GIT_URL_SCHEMES: &[&str] = &["file", "https", "ssh", "git"];
+
+/// Redact embedded userinfo/token credentials (`scheme://token@host/...`,
+/// `scheme://user:pass@host/...`) before surfacing URLs or Git stderr (`CS-55`, `R19`).
+pub(super) fn redact_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while let Some(remaining) = text.get(cursor..) {
+        let Some(rel_sep) = remaining.find("://") else {
+            out.push_str(remaining);
+            break;
+        };
+        let sep_pos = cursor.saturating_add(rel_sep);
+        let after_sep = sep_pos.saturating_add(3);
+
+        let prefix = text.get(cursor..sep_pos).unwrap_or("");
+        let has_valid_scheme = prefix
+            .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')))
+            .next()
+            .is_some_and(|scheme| {
+                !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.is_ascii_alphabetic())
+            });
+
+        out.push_str(text.get(cursor..after_sep).unwrap_or(""));
+        if !has_valid_scheme {
+            cursor = after_sep;
+            continue;
+        }
+
+        let rest = text.get(after_sep..).unwrap_or("");
+        let auth_len = rest
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '/' | '?' | '#' | '\'' | '"' | '`' | '<' | '>' | ')' | ';' | ','
+                    )
+            })
+            .unwrap_or(rest.len());
+        let authority = rest.get(..auth_len).unwrap_or("");
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("[REDACTED]");
+            out.push_str(authority.get(at_pos..).unwrap_or(""));
+        } else {
+            out.push_str(authority);
+        }
+        cursor = after_sep.saturating_add(auth_len);
+    }
+    out
+}
+
 pub(super) fn resolve_remote_url(root: &Path, configured: &str) -> Result<String, BeadsError> {
     let trimmed = configured.trim();
     if trimmed.is_empty() {
@@ -180,16 +265,39 @@ pub(super) fn resolve_remote_url(root: &Path, configured: &str) -> Result<String
     }
     if trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
         return Err(BeadsError::SyncFailed(format!(
-            "refused unsafe git remote URL `{trimmed}`"
+            "refused unsafe git remote URL `{}`",
+            redact_url_credentials(trimmed)
         )));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("ext::") || lower.starts_with("fd::") {
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.contains("::") {
+            return Err(BeadsError::SyncFailed(format!(
+                "refused remote-helper git URL `{}`",
+                redact_url_credentials(trimmed)
+            )));
+        }
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if !ALLOWED_GIT_URL_SCHEMES.contains(&lower_scheme.as_str()) {
+            return Err(BeadsError::SyncFailed(format!(
+                "refused unsupported git remote protocol `{lower_scheme}` in `{}`",
+                redact_url_credentials(trimmed)
+            )));
+        }
+        if rest.is_empty() {
+            return Err(BeadsError::SyncFailed(format!(
+                "refused incomplete git remote URL `{}`",
+                redact_url_credentials(trimmed)
+            )));
+        }
+        return Ok(trimmed.to_owned());
+    }
+    if trimmed.contains("::") {
         return Err(BeadsError::SyncFailed(format!(
-            "refused command-executing git remote URL `{trimmed}`"
+            "refused remote-helper git URL `{}`",
+            redact_url_credentials(trimmed)
         )));
     }
-    if trimmed.starts_with('~') || trimmed.contains("://") || looks_like_scp_remote(trimmed) {
+    if trimmed.starts_with('~') || looks_like_scp_remote(trimmed) {
         return Ok(trimmed.to_owned());
     }
     let candidate = Path::new(trimmed);
@@ -223,9 +331,12 @@ fn looks_like_scp_remote(url: &str) -> bool {
     }
     if let Some((host_part, path_part)) = url.split_once(':') {
         return !host_part.is_empty()
+            && !host_part.starts_with('-')
             && !host_part.contains('/')
             && !host_part.contains('\\')
-            && !path_part.is_empty();
+            && !host_part.chars().any(char::is_whitespace)
+            && !path_part.is_empty()
+            && !path_part.starts_with(':');
     }
     false
 }
@@ -251,11 +362,11 @@ pub(super) fn is_retryable_push_failure(out: &GitOutput) -> bool {
 pub(super) fn non_empty_detail(out: &GitOutput) -> String {
     let stderr = out.stderr.trim();
     if !stderr.is_empty() {
-        return stderr.to_owned();
+        return redact_url_credentials(stderr);
     }
     let stdout = out.stdout.trim();
     if !stdout.is_empty() {
-        return stdout.to_owned();
+        return redact_url_credentials(stdout);
     }
     format!("git exited with status {}", out.exit_code)
 }
@@ -375,4 +486,61 @@ fn read_pipe_bounded<R: Read>(
         }
     }
     Ok((out, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_url_validation_allows_safe_protocols_and_rejects_helpers_with_redaction() {
+        let root = Path::new("/tmp/workspace");
+        assert!(resolve_remote_url(root, "https://github.com/org/repo.git").is_ok());
+        assert!(resolve_remote_url(root, "ssh://git@github.com/org/repo.git").is_ok());
+        assert!(resolve_remote_url(root, "git://example.com/org/repo.git").is_ok());
+        assert!(resolve_remote_url(root, "file:///tmp/repo.git").is_ok());
+        assert!(resolve_remote_url(root, "git@github.com:org/repo.git").is_ok());
+        assert!(resolve_remote_url(root, "https://[::1]/org/repo.git").is_ok());
+
+        for bad in [
+            "ext::sh -c evil",
+            "fd::17,18/foo",
+            "hg::https://token123@example.invalid/repo",
+            "customhelper::some/path",
+            "evil::https://user:supersecret@example.invalid/repo.git",
+            "http://user:supersecret@example.invalid/repo.git",
+            "ftp://tok_abc@example.invalid/repo.git",
+        ] {
+            let err = resolve_remote_url(root, bad).unwrap_err();
+            let rendered = err.to_string();
+            assert!(!rendered.contains("token123"), "leaked secret: {rendered}");
+            assert!(
+                !rendered.contains("supersecret"),
+                "leaked secret: {rendered}"
+            );
+            assert!(!rendered.contains("tok_abc"), "leaked secret: {rendered}");
+        }
+    }
+
+    #[test]
+    fn url_credential_redaction_masks_tokens_and_passwords_containing_at_signs() {
+        assert_eq!(
+            redact_url_credentials(
+                "fatal: unable to access 'https://ghp_secret99@github.com/org/repo.git/': 403"
+            ),
+            "fatal: unable to access 'https://[REDACTED]@github.com/org/repo.git/': 403"
+        );
+        assert_eq!(
+            redact_url_credentials("https://user:p@ss@host.invalid:8443/org/repo.git"),
+            "https://[REDACTED]@host.invalid:8443/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_credentials("https://tok1@a.invalid/1 https://u:p2@b.invalid/2"),
+            "https://[REDACTED]@a.invalid/1 https://[REDACTED]@b.invalid/2"
+        );
+        assert_eq!(
+            redact_url_credentials("https://github.com/org/repo@v1"),
+            "https://github.com/org/repo@v1"
+        );
+    }
 }

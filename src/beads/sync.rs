@@ -9,15 +9,17 @@ mod git;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use self::git::{
-    commit_exists, is_missing_remote_ref, is_network_remote_url, is_retryable_push_failure,
-    non_empty_detail, read_commit_snapshot, read_git_config_values, resolve_remote_url, run_git,
-    validate_git_oid,
+    assert_remote_tree_is_beads_only, commit_exists, is_missing_remote_ref, is_network_remote_url,
+    is_retryable_push_failure, non_empty_detail, read_commit_snapshot, read_git_config_values,
+    resolve_remote_url, run_git, validate_git_oid,
 };
 use crate::beads::{
     config::{load_beads_config, validate_git_branch_or_ref, validate_git_remote_name},
@@ -37,6 +39,15 @@ pub const MAX_BEADS_SYNC_ATTEMPTS: usize = 3;
 
 /// Hard upper bound on sync retry attempts (`CS-37`).
 const HARD_MAX_SYNC_ATTEMPTS: usize = 5;
+
+/// Maximum directory depth traversed when relaxing read-only attributes during temp cleanup (`CS-37`).
+const MAX_TEMP_CLEANUP_DEPTH: usize = 64;
+
+/// Maximum bounded retry attempts when removing ephemeral sync directories (`CS-37`, `CS-45`).
+const MAX_TEMP_CLEANUP_ATTEMPTS: u8 = 5;
+
+/// Delay between bounded retry attempts during ephemeral sync directory cleanup.
+const TEMP_CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 const LAST_SYNC_OID_KEY: &str = "last_sync_oid";
 
@@ -86,8 +97,14 @@ struct TempSyncDir {
 
 impl TempSyncDir {
     fn create_in(beads_dir: &Path) -> Result<Self, BeadsError> {
+        if fs::symlink_metadata(beads_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(BeadsError::Interchange(format!(
+                "refused to create sync workspace inside symlinked `{}`",
+                beads_dir.display()
+            )));
+        }
         fs::create_dir_all(beads_dir)?;
-        ensure_native_beads_gitignore(beads_dir);
+        ensure_native_beads_gitignore(beads_dir)?;
         for _ in 0..32 {
             let mut token = [0_u8; 12];
             getrandom::fill(&mut token).map_err(|error| {
@@ -112,11 +129,101 @@ impl TempSyncDir {
 
 impl Drop for TempSyncDir {
     fn drop(&mut self) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort temp directory cleanup during Drop cannot propagate errors"
-        )]
-        let _ = fs::remove_dir_all(&self.path);
+        remove_temp_dir_readonly_safe(&self.path);
+    }
+}
+
+fn remove_temp_dir_readonly_safe(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        let Ok(()) = fs::remove_file(path) else {
+            return;
+        };
+        return;
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        return;
+    }
+
+    // Git writes read-only (`0444` / `FILE_ATTRIBUTE_READONLY`) objects and packfiles under
+    // `.git/objects/`. Relax read-only attributes without following symlinks and retry boundedly
+    // for transient Windows handle locks (`CS-37`, `CS-45`).
+    make_tree_writable_nofollow(path, 0);
+    for attempt in 0..MAX_TEMP_CLEANUP_ATTEMPTS {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                if attempt.saturating_add(1) < MAX_TEMP_CLEANUP_ATTEMPTS {
+                    make_tree_writable_nofollow(path, 0);
+                    thread::sleep(TEMP_CLEANUP_RETRY_DELAY);
+                }
+            }
+        }
+    }
+}
+
+fn make_tree_writable_nofollow(dir: &Path, depth: usize) {
+    if depth > MAX_TEMP_CLEANUP_DEPTH {
+        return;
+    }
+    make_entry_writable(dir, true);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let entry_path = entry.path();
+        if file_type.is_dir() {
+            make_tree_writable_nofollow(&entry_path, depth.saturating_add(1));
+        } else {
+            make_entry_writable(&entry_path, false);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn make_entry_writable(path: &Path, is_dir: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    let required_bits = if is_dir { 0o700 } else { 0o200 };
+    let current_mode = perms.mode();
+    if current_mode & required_bits != required_bits {
+        perms.set_mode(current_mode | required_bits);
+        let Ok(()) = fs::set_permissions(path, perms) else {
+            return;
+        };
+    }
+}
+
+#[cfg(not(unix))]
+fn make_entry_writable(path: &Path, _is_dir: bool) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let Ok(()) = fs::set_permissions(path, perms) else {
+            return;
+        };
     }
 }
 
@@ -146,7 +253,7 @@ impl BeadsRepository {
         let sync_ref = match options.sync_ref.as_deref() {
             Some(explicit) if !explicit.trim().is_empty() => {
                 let valid = validate_git_branch_or_ref(explicit)?;
-                if valid.starts_with("refs/") {
+                if valid.starts_with("refs/heads/") {
                     valid
                 } else {
                     format!("refs/heads/{valid}")
@@ -158,6 +265,11 @@ impl BeadsRepository {
                 configured
             }
         };
+        if !sync_ref.starts_with("refs/heads/") || sync_ref.len() <= "refs/heads/".len() {
+            return Err(BeadsError::Config(format!(
+                "git sync ref `{sync_ref}` must be under `refs/heads/`"
+            )));
+        }
         let max_attempts = options.max_attempts.clamp(1, HARD_MAX_SYNC_ATTEMPTS);
 
         let configured_fetch_url = run_git(
@@ -285,7 +397,7 @@ impl BeadsRepository {
 
             let empty_hooks_str = empty_hooks.to_string_lossy().into_owned();
             let empty_attrs_str = empty_attrs.to_string_lossy().into_owned();
-            for (key, value) in [
+            let mut local_git_cfg: Vec<(&str, &str)> = vec![
                 ("user.name", "OMS Beads"),
                 ("user.email", "beads@oms.local"),
                 ("commit.gpgSign", "false"),
@@ -295,8 +407,17 @@ impl BeadsRepository {
                 ("core.autocrlf", "false"),
                 ("core.fsmonitor", "false"),
                 ("core.untrackedCache", "false"),
-                ("protocol.ext.allow", "never"),
-            ] {
+                ("protocol.allow", "never"),
+                ("protocol.file.allow", "always"),
+            ];
+            if allow_network {
+                local_git_cfg.extend_from_slice(&[
+                    ("protocol.https.allow", "always"),
+                    ("protocol.ssh.allow", "always"),
+                    ("protocol.git.allow", "always"),
+                ]);
+            }
+            for (key, value) in local_git_cfg {
                 run_git(
                     temp_root,
                     &["config", "--local", "--", key, value],
@@ -372,6 +493,12 @@ impl BeadsRepository {
                 .trim()
                 .to_owned();
                 validate_git_oid(&oid)?;
+                assert_remote_tree_is_beads_only(
+                    temp_root,
+                    "FETCH_HEAD",
+                    &sync_ref,
+                    &isolated_env,
+                )?;
                 run_git(
                     temp_root,
                     &["update-ref", "refs/heads/oms-beads-sync", &oid],
@@ -612,4 +739,58 @@ fn random_hex_8() -> Result<String, BeadsError> {
     getrandom::fill(&mut bytes)
         .map_err(|error| BeadsError::SyncFailed(format!("OS CSPRNG unavailable: {error}")))?;
     Ok(hex::encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_sync_dir_drop_clears_readonly_git_objects_without_following_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let beads_dir = tmp.path().join(".beads");
+        let outside_file = tmp.path().join("outside-readonly.txt");
+        fs::write(&outside_file, "preserve me\n").unwrap();
+        let mut outside_perms = fs::metadata(&outside_file).unwrap().permissions();
+        outside_perms.set_readonly(true);
+        fs::set_permissions(&outside_file, outside_perms).unwrap();
+
+        let sync_path = {
+            let sync_dir = TempSyncDir::create_in(&beads_dir).unwrap();
+            let obj_dir = sync_dir.path().join(".git").join("objects").join("ab");
+            fs::create_dir_all(&obj_dir).unwrap();
+            let obj_file = obj_dir.join("cdef0123456789");
+            fs::write(&obj_file, b"readonly git object").unwrap();
+            let mut file_perms = fs::metadata(&obj_file).unwrap().permissions();
+            file_perms.set_readonly(true);
+            fs::set_permissions(&obj_file, file_perms).unwrap();
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt as _, symlink};
+                symlink(&outside_file, sync_dir.path().join("outside-link")).unwrap();
+                let mut dir_perms = fs::metadata(&obj_dir).unwrap().permissions();
+                dir_perms.set_mode(0o555);
+                fs::set_permissions(&obj_dir, dir_perms).unwrap();
+            }
+            sync_dir.path().to_path_buf()
+        };
+
+        assert!(
+            !sync_path.exists(),
+            "TempSyncDir::drop must remove read-only object trees cleanly"
+        );
+        assert!(
+            outside_file.exists(),
+            "cleanup must never delete symlink targets outside the temp dir"
+        );
+        assert!(
+            fs::metadata(&outside_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "cleanup must not mutate permissions of symlink targets outside the temp dir"
+        );
+        make_entry_writable(&outside_file, false);
+    }
 }

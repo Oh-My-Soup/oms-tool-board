@@ -2,10 +2,11 @@
 
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
+use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ use crate::beads::{
 pub const BEADS_INTERCHANGE_JOURNAL_FILE: &str = "oms-interchange-journal.json";
 
 const MAX_INTERCHANGE_JOURNAL_BYTES: usize = 4096;
+const MAX_BEADS_GITIGNORE_BYTES: usize = 64 * 1024;
 const INTERCHANGE_GENERATION_KEY: &str = "interchange_generation";
 const INTERCHANGE_JOURNAL_VERSION: u32 = 1;
 
@@ -32,9 +34,36 @@ struct InterchangeJournal {
     had_memories: bool,
 }
 
-pub(in crate::beads) fn ensure_native_beads_gitignore(beads_dir: &Path) {
-    let gitignore_path = beads_dir.join(".gitignore");
-    let existing = fs::read_to_string(&gitignore_path).unwrap_or_default();
+pub(in crate::beads) fn ensure_native_beads_gitignore(beads_dir: &Path) -> Result<(), BeadsError> {
+    let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
+        BeadsError::Interchange(format!(
+            "unable to open `{}` securely: {error}",
+            beads_dir.display()
+        ))
+    })?;
+    let existing = match confined.read_file_bounded(".gitignore", MAX_BEADS_GITIGNORE_BYTES) {
+        Ok(bounded) => {
+            if bounded.truncated {
+                return Err(BeadsError::Interchange(format!(
+                    "`.gitignore` inside `{}` exceeds the {MAX_BEADS_GITIGNORE_BYTES} byte limit",
+                    beads_dir.display()
+                )));
+            }
+            String::from_utf8(bounded.bytes).map_err(|_| {
+                BeadsError::Interchange(format!(
+                    "`.gitignore` inside `{}` is not valid UTF-8",
+                    beads_dir.display()
+                ))
+            })?
+        }
+        Err(FsSafeError::NotFound { .. }) => String::new(),
+        Err(error) => {
+            return Err(BeadsError::Interchange(format!(
+                "unable to read `.gitignore` inside `{}` securely: {error}",
+                beads_dir.display()
+            )));
+        }
+    };
     let required = [
         "oms-beads.sqlite*",
         BEADS_INTERCHANGE_JOURNAL_FILE,
@@ -47,7 +76,7 @@ pub(in crate::beads) fn ensure_native_beads_gitignore(beads_dir: &Path) {
         .filter(|entry| !existing_lines.contains(entry))
         .collect();
     if missing.is_empty() {
-        return;
+        return Ok(());
     }
     let mut updated = existing;
     if !updated.is_empty() && !updated.ends_with('\n') {
@@ -57,11 +86,15 @@ pub(in crate::beads) fn ensure_native_beads_gitignore(beads_dir: &Path) {
         updated.push_str(entry);
         updated.push('\n');
     }
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the .gitignore is a convenience; initialization does not depend on it"
-    )]
-    let _ = fs::write(&gitignore_path, updated);
+    confined
+        .write_file_atomic(".gitignore", updated.as_bytes(), false, true)
+        .map_err(|error| {
+            BeadsError::Interchange(format!(
+                "unable to update `.gitignore` inside `{}` securely: {error}",
+                beads_dir.display()
+            ))
+        })?;
+    Ok(())
 }
 
 fn interchange_paths(
@@ -82,7 +115,7 @@ fn interchange_paths(
 fn remove_file_if_exists(file: &Path) -> Result<(), BeadsError> {
     match fs::remove_file(file) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(BeadsError::Io(error)),
     }
 }
@@ -102,47 +135,87 @@ fn remove_file_best_effort(file: &Path) {
     let _ = remove_file_if_exists(file);
 }
 
-fn preserve_target(target: &Path, backup: &Path) -> Result<(), BeadsError> {
+fn preserve_target(
+    beads_dir: &Path,
+    target_name: &str,
+    target: &Path,
+    backup: &Path,
+) -> Result<(), BeadsError> {
+    let meta = fs::symlink_metadata(target)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(BeadsError::Interchange(format!(
+            "refused to preserve non-regular interchange file `{target_name}`"
+        )));
+    }
     if cfg!(windows) {
         remove_file_if_exists(backup)?;
         oms_platform_user::rename(target, backup)?;
         return Ok(());
     }
+    let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
+        BeadsError::Interchange(format!(
+            "unable to open `{}` securely while backing up `{target_name}`: {error}",
+            beads_dir.display()
+        ))
+    })?;
     let temp_backup = backup.with_extension("old.tmp");
     remove_file_if_exists(&temp_backup)?;
-    if let Err(error) = fs::copy(target, &temp_backup) {
+    let copy_result = (|| -> Result<(), BeadsError> {
+        let mut src = confined.open_file_readonly(target_name).map_err(|error| {
+            BeadsError::Interchange(format!(
+                "unable to open `{target_name}` securely for backup: {error}"
+            ))
+        })?;
+        let mut dst = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temp_backup)?;
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = copy_result {
         remove_file_best_effort(&temp_backup);
-        return Err(BeadsError::Io(error));
+        return Err(error);
     }
     if let Err(error) = oms_platform_user::rename(&temp_backup, backup) {
         remove_file_best_effort(&temp_backup);
         return Err(BeadsError::Io(error));
     }
+    oms_platform_user::sync_directory(beads_dir)?;
     Ok(())
 }
 
 fn read_interchange_journal(beads_dir: &Path) -> Result<Option<InterchangeJournal>, BeadsError> {
-    let journal_path = beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE);
-    let file = match File::open(&journal_path) {
-        Ok(opened) => opened,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
+        BeadsError::Interchange(format!(
+            "unable to open `{}` securely for interchange recovery: {error}",
+            beads_dir.display()
+        ))
+    })?;
+    let read = match confined.read_file_bounded(
+        BEADS_INTERCHANGE_JOURNAL_FILE,
+        MAX_INTERCHANGE_JOURNAL_BYTES,
+    ) {
+        Ok(bounded) => bounded,
+        Err(FsSafeError::NotFound { .. }) => {
             remove_file_if_exists(
                 &beads_dir.join(format!("{BEADS_INTERCHANGE_JOURNAL_FILE}.tmp")),
             )?;
             return Ok(None);
         }
-        Err(error) => return Err(BeadsError::Io(error)),
+        Err(error) => {
+            return Err(BeadsError::Interchange(format!(
+                "unable to read native Beads interchange journal securely: {error}"
+            )));
+        }
     };
-
-    let mut raw = Vec::new();
-    let limit = u64::try_from(MAX_INTERCHANGE_JOURNAL_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
-    file.take(limit).read_to_end(&mut raw)?;
-    if raw.len() > MAX_INTERCHANGE_JOURNAL_BYTES {
+    if read.truncated {
         return Err(BeadsError::Interchange(
             "native Beads interchange journal is oversized".into(),
         ));
     }
-    let journal: InterchangeJournal = serde_json::from_slice(&raw).map_err(|error| {
+    let journal: InterchangeJournal = serde_json::from_slice(&read.bytes).map_err(|error| {
         BeadsError::Interchange(format!(
             "native Beads interchange journal is invalid: {error}"
         ))
@@ -191,10 +264,12 @@ pub(in crate::beads) fn recover_interchange_publication(
     };
     let entries = [
         (
+            BEADS_ISSUES_JSONL_FILE,
             interchange_paths(beads_dir, &journal.generation, "issues"),
             journal.had_issues,
         ),
         (
+            BEADS_MEMORIES_JSONL_FILE,
             interchange_paths(beads_dir, &journal.generation, "memories"),
             journal.had_memories,
         ),
@@ -202,7 +277,7 @@ pub(in crate::beads) fn recover_interchange_publication(
 
     let roll_forward = read_interchange_generation(tx)? == journal.generation;
     if roll_forward {
-        for ((target, staged, backup), had_target) in &entries {
+        for (target_name, (target, staged, backup), had_target) in &entries {
             if staged.is_file() {
                 if *had_target && !backup.is_file() {
                     if !target.is_file() {
@@ -210,7 +285,7 @@ pub(in crate::beads) fn recover_interchange_publication(
                             "interchange recovery lost prior snapshot".into(),
                         ));
                     }
-                    preserve_target(target, backup)?;
+                    preserve_target(beads_dir, target_name, target, backup)?;
                 } else {
                     remove_file_if_exists(target)?;
                 }
@@ -223,7 +298,7 @@ pub(in crate::beads) fn recover_interchange_publication(
             }
         }
     } else {
-        for ((target, staged, backup), had_target) in &entries {
+        for (_target_name, (target, staged, backup), had_target) in &entries {
             if backup.is_file() {
                 remove_file_if_exists(target)?;
                 oms_platform_user::rename(backup, target)?;
@@ -238,7 +313,7 @@ pub(in crate::beads) fn recover_interchange_publication(
         }
     }
 
-    for ((_target, staged, backup), _had_target) in &entries {
+    for (_target_name, (_target, staged, backup), _had_target) in &entries {
         remove_file_if_exists(staged)?;
         remove_file_if_exists(backup)?;
         remove_file_if_exists(&backup.with_extension("old.tmp"))?;
@@ -263,14 +338,23 @@ pub(super) fn publish_interchange_snapshot(
     assert_snapshot_bounds(snapshot)?;
     recover_interchange_publication(tx, beads_dir)?;
 
+    let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
+        BeadsError::Interchange(format!(
+            "unable to open `{}` securely for interchange publication: {error}",
+            beads_dir.display()
+        ))
+    })?;
+    let had_issues = check_optional_regular_target(&confined, BEADS_ISSUES_JSONL_FILE)?;
+    let had_memories = check_optional_regular_target(&confined, BEADS_MEMORIES_JSONL_FILE)?;
+
     let generation = generate_generation_hex()?;
     let issues = interchange_paths(beads_dir, &generation, "issues");
     let memories = interchange_paths(beads_dir, &generation, "memories");
     let journal = InterchangeJournal {
         version: INTERCHANGE_JOURNAL_VERSION,
         generation: generation.clone(),
-        had_issues: issues.0.is_file(),
-        had_memories: memories.0.is_file(),
+        had_issues,
+        had_memories,
     };
     let journal_path = beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE);
     let journal_tmp = beads_dir.join(format!("{BEADS_INTERCHANGE_JOURNAL_FILE}.tmp"));
@@ -293,9 +377,12 @@ pub(super) fn publish_interchange_snapshot(
         return Err(error);
     }
 
-    for (target, staged, backup) in [&issues, &memories] {
-        if target.is_file() {
-            preserve_target(target, backup)?;
+    for (target_name, (target, staged, backup), had_target) in [
+        (BEADS_ISSUES_JSONL_FILE, &issues, had_issues),
+        (BEADS_MEMORIES_JSONL_FILE, &memories, had_memories),
+    ] {
+        if had_target {
+            preserve_target(beads_dir, target_name, target, backup)?;
         }
         oms_platform_user::rename(staged, target)?;
     }
@@ -307,4 +394,20 @@ pub(super) fn publish_interchange_snapshot(
         params![INTERCHANGE_GENERATION_KEY, generation],
     )?;
     Ok(())
+}
+
+fn check_optional_regular_target(
+    confined: &ConfinedRoot,
+    filename: &str,
+) -> Result<bool, BeadsError> {
+    match confined.stat_entry(filename) {
+        Ok(info) if info.kind == EntryKind::File => Ok(true),
+        Ok(_) => Err(BeadsError::Interchange(format!(
+            "refused to overwrite non-regular interchange target `{filename}`"
+        ))),
+        Err(FsSafeError::NotFound { .. }) => Ok(false),
+        Err(error) => Err(BeadsError::Interchange(format!(
+            "unable to stat `{filename}` securely: {error}"
+        ))),
+    }
 }
