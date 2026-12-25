@@ -20,16 +20,17 @@ use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, ToolExecutionContext,
 };
 use oms_tool_board::{
-    AgentAuth, AgentCredentials, AgentPerm, BEADS_DATABASE_FILE, BEADS_GIT_PROGRAM_HANDLE,
+    AgentAuth, AgentCredentials, AgentPerm, BEADS_GIT_PROGRAM_HANDLE,
     BEADS_INTERCHANGE_JOURNAL_FILE, BEADS_ISSUES_JSONL_FILE, BEADS_MEMORIES_JSONL_FILE,
     BEADS_TOOL_ID, BOARD_TOOL_ID, BeadsError, BeadsInterchangeSnapshot, BeadsRepository,
     BeadsSyncOptions, BeadsToolExecutor, BoardError, BoardKind, BoardSearchQuery, BoardStore,
     BoardStoreConfig, BoardToolExecutor, BoardWriteGuard, ConcernEnforcementMode, CreateIssueInput,
     MAX_RATE_LIMIT_EVENTS_PER_AGENT, MemoryRecallQuery, PostRequest, PostType, SearchKind,
     SignedRequestBinding, ToolExecutor, VoteDirection, VoteRequest, WORKSPACE_ROOT_HANDLE,
-    WatchKind, WriteBlockReason, WriteGuardOutcome, discover_beads_init_root, discover_beads_root,
-    load_beads_config, module_manifest_toml,
+    WatchKind, WriteBlockReason, WriteGuardOutcome, discover_beads_init_root, module_manifest_toml,
 };
+#[cfg(unix)]
+use oms_tool_board::{BEADS_DATABASE_FILE, discover_beads_root, load_beads_config};
 use rusqlite::Connection;
 use serde_json::json;
 

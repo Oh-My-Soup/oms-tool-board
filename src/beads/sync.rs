@@ -220,6 +220,10 @@ fn make_entry_writable(path: &Path, _is_dir: bool) {
     }
     let mut perms = meta.permissions();
     if perms.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "function is `#[cfg(not(unix))]`, where Windows only clears the read-only attribute"
+        )]
         perms.set_readonly(false);
         let Ok(()) = fs::set_permissions(path, perms) else {
             return;
