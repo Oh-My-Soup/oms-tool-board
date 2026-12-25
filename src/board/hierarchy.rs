@@ -6,12 +6,13 @@ mod uri;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+pub(super) use self::identity::canonical_mount_string;
 pub use self::{
     identity::{BoardIdentity, BoardKind, identify_board, normalize_remote_url},
     uri::{
@@ -19,7 +20,7 @@ pub use self::{
     },
 };
 use self::{
-    identity::{canonical_mount_string, normalize_mount_key, resolve_dir},
+    identity::{normalize_mount_key, resolve_dir},
     uri::resolve_uri_in_conn,
 };
 use crate::board::{
@@ -194,12 +195,7 @@ impl BoardMountTable {
                     u64::try_from(tx.last_insert_rowid()).unwrap_or(0)
                 };
                 if let Some(ref mounted_path) = mount_str {
-                    tx.execute(
-                        "INSERT INTO mounts (path, board_id, created_at_watermark)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(path) DO UPDATE SET board_id = excluded.board_id",
-                        params![mounted_path, to_db(board_id), to_db(wm)],
-                    )?;
+                    upsert_mount_in_tx(tx, mounted_path, board_id, wm)?;
                 }
                 load_board_node(tx, board_id)
             },
@@ -436,11 +432,45 @@ fn mount_identity_in_tx(
         )?;
         u64::try_from(tx.last_insert_rowid()).unwrap_or(0)
     };
+    upsert_mount_in_tx(tx, mount_str, board_id, wm)?;
+    load_board_node(tx, board_id)
+}
+
+fn upsert_mount_in_tx(
+    tx: &Transaction<'_>,
+    mount_str: &str,
+    board_id: u64,
+    wm: u64,
+) -> Result<(), BoardError> {
+    let target_key = normalize_mount_key(Path::new(mount_str));
+    let mut existing_stmt = tx.prepare("SELECT path FROM mounts")?;
+    let stale_paths: Vec<String> = existing_stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|existing_path| {
+            existing_path != mount_str && {
+                let resolved_existing = resolve_dir(Path::new(existing_path))
+                    .unwrap_or_else(|_| PathBuf::from(existing_path));
+                normalize_mount_key(&resolved_existing) == target_key
+                    || normalize_mount_key(Path::new(existing_path)) == target_key
+            }
+        })
+        .collect();
+    drop(existing_stmt);
+    for stale in stale_paths {
+        tx.execute("DELETE FROM mounts WHERE path = ?1", params![stale])?;
+    }
+
     tx.execute(
-        "INSERT OR IGNORE INTO mounts (path, board_id, created_at_watermark) VALUES (?1, ?2, ?3)",
+        "INSERT INTO mounts (path, board_id, created_at_watermark)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(path) DO UPDATE SET
+            board_id = excluded.board_id,
+            created_at_watermark = excluded.created_at_watermark",
         params![mount_str, to_db(board_id), to_db(wm)],
     )?;
-    load_board_node(tx, board_id)
+    Ok(())
 }
 
 fn load_board_node(conn: &Connection, board_id: u64) -> Result<BoardNode, BoardError> {
@@ -507,7 +537,9 @@ pub(super) fn find_mount_in_conn(
 
     let mut best: Option<(String, u64, usize)> = None;
     for (mount_path, board_id) in rows {
-        let mount_norm = normalize_mount_key(Path::new(&mount_path));
+        let resolved_mount =
+            resolve_dir(Path::new(&mount_path)).unwrap_or_else(|_| PathBuf::from(&mount_path));
+        let mount_norm = normalize_mount_key(&resolved_mount);
         if path_is_same_or_under(&target_norm, &mount_norm) {
             let depth_len = mount_norm.len();
             if best
@@ -536,7 +568,9 @@ pub(super) fn relative_path_scope_in_conn(
 
     let mut best_mount: Option<String> = None;
     for mount in mounts {
-        let mount_norm = normalize_mount_key(Path::new(&mount));
+        let resolved_mount =
+            resolve_dir(Path::new(&mount)).unwrap_or_else(|_| PathBuf::from(&mount));
+        let mount_norm = normalize_mount_key(&resolved_mount);
         if path_is_same_or_under(&target_norm, &mount_norm)
             && best_mount
                 .as_ref()

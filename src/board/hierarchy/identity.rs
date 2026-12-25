@@ -297,15 +297,37 @@ fn read_bounded_text(path: &Path) -> Result<String, BoardError> {
 }
 
 pub(super) fn resolve_dir(dir: &Path) -> Result<PathBuf, BoardError> {
-    match oms_platform_user::canonicalize(dir) {
-        Ok(canon) => Ok(canon),
-        Err(_) => path::absolute(dir)
-            .map(|abs| oms_platform_user::shell_path(&abs))
-            .map_err(BoardError::Io),
+    if let Ok(canon) = oms_platform_user::canonicalize(dir) {
+        return Ok(canon);
     }
+    let abs = path::absolute(dir)
+        .map(|resolved| oms_platform_user::shell_path(&resolved))
+        .map_err(BoardError::Io)?;
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Ok(abs);
+        };
+        let Some(parent) = existing.parent() else {
+            return Ok(abs);
+        };
+        if parent == existing {
+            return Ok(abs);
+        }
+        tail.push(name.to_os_string());
+        existing = parent;
+    }
+    let Ok(mut resolved) = oms_platform_user::canonicalize(existing) else {
+        return Ok(abs);
+    };
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(oms_platform_user::shell_path(&resolved))
 }
 
-pub(super) fn canonical_mount_string(dir: &Path) -> Result<String, BoardError> {
+pub(in crate::board) fn canonical_mount_string(dir: &Path) -> Result<String, BoardError> {
     let resolved = resolve_dir(dir)?;
     Ok(resolved.to_string_lossy().into_owned())
 }

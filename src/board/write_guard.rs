@@ -1,7 +1,7 @@
 //! Pre-mutation write guard (`BoardWriteGuard`) enforcing active `DIBS` turf claims, `CONCERN`
 //! advisories/holds, persisted RFC `grants`, and `HALT` hard stops before filesystem mutations.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use oms_board_kernel::{
     clock::AgentId as KernelAgentId,
@@ -226,6 +226,11 @@ impl BoardWriteGuard {
         raw_path: &Path,
     ) -> Result<(u64, String), BoardError> {
         let raw_str = raw_path.to_string_lossy();
+        if raw_str.trim().is_empty() {
+            return Err(BoardError::InvalidArgument(
+                "target path must not be empty".into(),
+            ));
+        }
         if raw_str.starts_with("path:")
             || raw_str.starts_with("sym:")
             || raw_str.starts_with("res:")
@@ -236,9 +241,30 @@ impl BoardWriteGuard {
             return Ok((board_id, normalized));
         }
 
-        if let Some((_mount_path, board_id)) = find_mount_in_conn(conn, raw_path)? {
-            if let Some(scope) = relative_path_scope_in_conn(conn, board_id, raw_path)? {
-                return Ok((board_id, scope));
+        let resolved_candidate = if raw_path.is_absolute() || raw_path.has_root() {
+            Some(raw_path.to_path_buf())
+        } else {
+            if raw_path
+                .components()
+                .any(|comp| matches!(comp, Component::ParentDir))
+            {
+                return Err(BoardError::InvalidArgument(format!(
+                    "relative path `{}` must not contain `..` traversal",
+                    raw_path.display()
+                )));
+            }
+            self.store
+                .config()
+                .workspace_root
+                .as_deref()
+                .map(|root| root.join(raw_path))
+        };
+
+        if let Some(ref candidate) = resolved_candidate {
+            if let Some((_mount_path, board_id)) = find_mount_in_conn(conn, candidate)? {
+                if let Some(scope) = relative_path_scope_in_conn(conn, board_id, candidate)? {
+                    return Ok((board_id, scope));
+                }
             }
         }
 

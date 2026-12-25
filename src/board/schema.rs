@@ -624,11 +624,11 @@ fn create_board(tx: &Transaction<'_>, workspace_root: Option<&Path>) -> Result<(
         [],
     )?;
     if let Some(root) = workspace_root {
-        let normalized_root = oms_platform_user::shell_path(root);
+        let canonical_root = crate::board::hierarchy::canonical_mount_string(root)?;
         tx.execute(
             "INSERT OR IGNORE INTO mounts (path, board_id, created_at_watermark)
              VALUES (?1, 1, 0)",
-            params![normalized_root.to_string_lossy().as_ref()],
+            params![canonical_root],
         )?;
     }
     Ok(())

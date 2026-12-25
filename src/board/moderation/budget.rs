@@ -1,6 +1,6 @@
 //! Per-tripcode sliding-window rate limiting and finite mutation budget enforcement (`CS-37`).
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::board::{
@@ -90,11 +90,12 @@ pub(super) fn enforce_and_record_tripcode_budget(
     };
     let max_posts = raw_max_posts.min(max_rate_cap);
 
-    let cutoff_ms = now_ms.saturating_sub(window_ms);
-    tx.execute(
-        "DELETE FROM tripcode_rate_events WHERE agent_id = ?1 AND event_ms <= ?2",
-        params![to_db(agent.id), to_db(cutoff_ms)],
-    )?;
+    if let Some(cutoff_ms) = now_ms.checked_sub(window_ms) {
+        tx.execute(
+            "DELETE FROM tripcode_rate_events WHERE agent_id = ?1 AND event_ms <= ?2",
+            params![to_db(agent.id), to_db(cutoff_ms)],
+        )?;
+    }
 
     let (used_count, oldest_event_ms): (u64, Option<u64>) = tx.query_row(
         "SELECT COUNT(*), MIN(event_ms) FROM tripcode_rate_events WHERE agent_id = ?1",
@@ -204,12 +205,7 @@ impl BoardStore {
                 ),
             };
             let max_posts = raw_max_posts.min(max_rate_cap);
-            let cutoff_ms = now_ms.saturating_sub(window_ms);
-            let used_in_window: u64 = tx.query_row(
-                "SELECT COUNT(*) FROM tripcode_rate_events WHERE agent_id = ?1 AND event_ms > ?2",
-                params![to_db(agent_id), to_db(cutoff_ms)],
-                |row| read_u64(row, 0),
-            )?;
+            let used_in_window = count_active_rate_events(tx, agent_id, now_ms, window_ms)?;
             Ok(TripcodeBudget {
                 handle: canonical_handle,
                 max_posts_per_window: max_posts,
@@ -275,12 +271,7 @@ impl BoardStore {
                         to_db(wm),
                     ],
                 )?;
-                let cutoff_ms = now_ms.saturating_sub(window_ms);
-                let used_in_window: u64 = tx.query_row(
-                    "SELECT COUNT(*) FROM tripcode_rate_events WHERE agent_id = ?1 AND event_ms > ?2",
-                    params![to_db(target_id), to_db(cutoff_ms)],
-                    |row| read_u64(row, 0),
-                )?;
+                let used_in_window = count_active_rate_events(tx, target_id, now_ms, window_ms)?;
                 Ok(TripcodeBudget {
                     handle: canonical_handle,
                     max_posts_per_window,
@@ -291,5 +282,29 @@ impl BoardStore {
                 })
             },
         )
+    }
+}
+
+fn count_active_rate_events(
+    conn: &Connection,
+    agent_id: u64,
+    now_ms: u64,
+    window_ms: u64,
+) -> Result<u64, BoardError> {
+    match now_ms.checked_sub(window_ms) {
+        Some(cutoff_ms) => conn
+            .query_row(
+                "SELECT COUNT(*) FROM tripcode_rate_events WHERE agent_id = ?1 AND event_ms > ?2",
+                params![to_db(agent_id), to_db(cutoff_ms)],
+                |row| read_u64(row, 0),
+            )
+            .map_err(BoardError::from),
+        None => conn
+            .query_row(
+                "SELECT COUNT(*) FROM tripcode_rate_events WHERE agent_id = ?1",
+                params![to_db(agent_id)],
+                |row| read_u64(row, 0),
+            )
+            .map_err(BoardError::from),
     }
 }

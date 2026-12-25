@@ -8,7 +8,9 @@ use crate::board::{
     error::BoardError,
     hierarchy::load_alias_class_scopes,
     moderation::{resolve_target_agent, verify_moderator_authority},
-    scope::{is_lockable_scope, scope_to_turf_scope, scopes_overlap_on_boards},
+    scope::{
+        is_lockable_scope, scope_covers_on_boards, scope_to_turf_scope, scopes_overlap_on_boards,
+    },
     store::{AgentRow, BoardStore, read_u64, to_db},
     turf::{
         DEFAULT_DIBS_TTL_MS, build_kernel_governance_state, load_all_lock_rows,
@@ -377,7 +379,7 @@ pub(in crate::board) fn find_active_grant_for_agent(
     target_scope: &str,
     now_ms: u64,
 ) -> Result<Option<RfcGrant>, BoardError> {
-    let aliases = load_alias_class_scopes(conn, target_scope)?;
+    let target_aliases = load_alias_class_scopes(conn, target_scope)?;
     let mut stmt = conn.prepare(
         "SELECT id, agent_id, agent_handle, board_id, scope, kind, from_ms, until_ms, rfc_id, granted_by_handle, watermark
          FROM grants
@@ -389,9 +391,13 @@ pub(in crate::board) fn find_active_grant_for_agent(
         .collect::<Result<Vec<_>, _>>()?;
 
     for grant in grants {
-        if aliases.iter().any(|candidate| {
-            scopes_overlap_on_boards(&grant.scope, grant.board_id, candidate, board_id)
-        }) {
+        let grant_aliases = load_alias_class_scopes(conn, &grant.scope)?;
+        let covers_target = grant_aliases.iter().any(|grant_candidate| {
+            target_aliases.iter().any(|target_candidate| {
+                scope_covers_on_boards(grant_candidate, grant.board_id, target_candidate, board_id)
+            })
+        });
+        if covers_target {
             return Ok(Some(grant));
         }
     }
