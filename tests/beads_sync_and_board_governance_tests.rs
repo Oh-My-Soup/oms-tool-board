@@ -30,10 +30,13 @@ use oms_tool_board::{
 use serde_json::json;
 
 fn git(cwd: &Path, args: &[&str]) -> String {
+    let empty_global_cfg =
+        tempfile::NamedTempFile::new().expect("create isolated global gitconfig");
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_GLOBAL", empty_global_cfg.path())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LANG", "C")
         .env("LC_MESSAGES", "C")
@@ -234,8 +237,8 @@ fn beads_git_sync_merges_concurrent_edits_and_resolves_dependency_cycles_determi
             .dep_add(&issue_one.id, &issue_two.id, "blocks", "alice")
             .unwrap();
 
-        // Ensure B's timestamp is strictly newer on a shared memory update.
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // Three-way merge against the shared sync base deterministically preserves B's edit
+        // without relying on wall-clock sleeps.
         repo_b
             .update(UpdateIssueInput {
                 id: issue_two.id.clone(),
@@ -986,7 +989,7 @@ fn tripcode_rate_limit_and_budget_throttle_excessive_mutations_and_recover_after
             .with_rate_limit(3, 10_000)
             .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
         let store = BoardStore::open(cfg).unwrap();
-        let thread = store.new_thread(&worker_auth, "Rate limit test").unwrap();
+        let thread = store.new_thread(&mod_auth, "Rate limit test").unwrap();
 
         for idx in 1..=3 {
             store
