@@ -34,6 +34,9 @@ pub const BEADS_TOOL_ID: &str = "beads";
 /// Default workspace root handle advertised in static [`ToolDescriptor`] capabilities.
 pub const BEADS_WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
 
+/// Program handle advertised in static [`ToolDescriptor`] `ProcessSpawn` capability for `sync`.
+pub const BEADS_GIT_PROGRAM_HANDLE: &str = "git";
+
 /// Maximum batch IDs accepted in a single `close` operation.
 pub const BEADS_BATCH_ID_CAP: usize = 50;
 
@@ -497,12 +500,16 @@ impl BeadsToolExecutor {
             }
 
             "sync" => {
+                let allow_network = check_sync_capabilities(&invocation.granted_capabilities)?;
                 let repo = self.open_or_cached_repo()?;
-                let report = repo.sync(&BeadsSyncOptions {
-                    remote: args.remote,
-                    sync_ref: args.sync_branch,
-                    ..BeadsSyncOptions::default()
-                })?;
+                let report = repo.sync_with_network_policy(
+                    &BeadsSyncOptions {
+                        remote: args.remote,
+                        sync_ref: args.sync_branch,
+                        ..BeadsSyncOptions::default()
+                    },
+                    allow_network,
+                )?;
                 (
                     report.summary.clone(),
                     serde_json::json!({
@@ -521,6 +528,35 @@ impl BeadsToolExecutor {
         };
         Ok(result)
     }
+}
+
+fn check_sync_capabilities(granted: &[CapabilitySpec]) -> Result<bool, SdkError> {
+    if granted.is_empty() {
+        return Ok(true);
+    }
+    let mut git_spawn_granted = false;
+    let mut allow_network = false;
+    for capability in granted {
+        if let CapabilitySpec::ProcessSpawn {
+            allowed_program_handles,
+            allow_network: cap_network,
+        } = capability
+        {
+            if allowed_program_handles
+                .iter()
+                .any(|handle| handle.as_str() == BEADS_GIT_PROGRAM_HANDLE)
+            {
+                git_spawn_granted = true;
+                allow_network |= *cap_network;
+            }
+        }
+    }
+    if !git_spawn_granted {
+        return Err(SdkError::CapabilityDenied(
+            "beads `sync` requires granted `ProcessSpawn` capability for `git`".into(),
+        ));
+    }
+    Ok(allow_network)
 }
 
 fn collect_beads_ids(args: &BeadsToolArgs) -> Result<Vec<String>, SdkError> {
@@ -584,10 +620,16 @@ impl Tool for BeadsToolExecutor {
     fn descriptor(&self) -> ToolDescriptor {
         #[expect(
             clippy::expect_used,
-            reason = "the handle is a constant that passes validation, and `descriptor` cannot fail"
+            reason = "the handles are constants that pass validation, and `descriptor` cannot fail"
         )]
         let root_handle =
             ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).expect("static handle valid");
+        #[expect(
+            clippy::expect_used,
+            reason = "the handles are constants that pass validation, and `descriptor` cannot fail"
+        )]
+        let git_handle =
+            ResourceHandleId::new(BEADS_GIT_PROGRAM_HANDLE).expect("static git handle valid");
         ToolDescriptor {
             tool_id: BEADS_TOOL_ID.to_owned(),
             description: "Native SQLite WAL Beads project issue, strict dependency-DAG, atomic claim, and persistent project memory tracker."
@@ -669,6 +711,10 @@ impl Tool for BeadsToolExecutor {
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
             required_capabilities: vec![
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![git_handle],
+                    allow_network: true,
+                },
                 CapabilitySpec::FsRead {
                     root_handle: root_handle.clone(),
                     subpath: None,

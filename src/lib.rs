@@ -28,16 +28,17 @@ use std::{path::PathBuf, sync::Arc};
 
 pub use beads::{
     BEADS_BATCH_ID_CAP, BEADS_CONFIG_FILES, BEADS_DATABASE_FILE, BEADS_DETAIL_FIELD_CAP,
-    BEADS_DIR_NAME, BEADS_INTERCHANGE_JOURNAL_FILE, BEADS_ISSUES_JSONL_FILE, BEADS_LIST_RESULT_CAP,
-    BEADS_MEMORIES_JSONL_FILE, BEADS_SHOW_ID_CAP, BEADS_SYNC_REF, BEADS_TOOL_ID,
-    BLOCKING_DEPENDENCY_TYPES, BeadsBlockerSummary, BeadsConfig, BeadsDependency, BeadsError,
-    BeadsInterchangeSnapshot, BeadsIssue, BeadsIssueStatus, BeadsIssueType, BeadsMemory,
-    BeadsMergeReport, BeadsRepository, BeadsShowField, BeadsStats, BeadsSyncOptions,
-    BeadsSyncReport, BeadsToolExecutor, CreateIssueInput, DEFAULT_BEADS_SYNC_BRANCH,
-    DEFAULT_BEADS_SYNC_REMOTE, MAX_ANCESTOR_SEARCH_DEPTH, MAX_BEADS_CONFIG_BYTES,
-    MAX_BEADS_SYNC_ATTEMPTS, MAX_INTERCHANGE_BYTES, MAX_INTERCHANGE_RECORDS, PagedText,
-    UpdateIssueInput, discover_beads_init_root, discover_beads_root, load_beads_config,
-    page_characters, parse_beads_config_yaml, sanitize_issue_prefix,
+    BEADS_DIR_NAME, BEADS_GIT_PROGRAM_HANDLE, BEADS_INTERCHANGE_JOURNAL_FILE,
+    BEADS_ISSUES_JSONL_FILE, BEADS_LIST_RESULT_CAP, BEADS_MEMORIES_JSONL_FILE, BEADS_SHOW_ID_CAP,
+    BEADS_SYNC_REF, BEADS_TOOL_ID, BLOCKING_DEPENDENCY_TYPES, BeadsBlockerSummary, BeadsConfig,
+    BeadsDependency, BeadsError, BeadsInterchangeSnapshot, BeadsIssue, BeadsIssueStatus,
+    BeadsIssueType, BeadsMemory, BeadsMergeReport, BeadsRepository, BeadsShowField, BeadsStats,
+    BeadsSyncOptions, BeadsSyncReport, BeadsToolExecutor, CreateIssueInput,
+    DEFAULT_BEADS_SYNC_BRANCH, DEFAULT_BEADS_SYNC_REMOTE, MAX_ANCESTOR_SEARCH_DEPTH,
+    MAX_BEADS_CONFIG_BYTES, MAX_BEADS_SYNC_ATTEMPTS, MAX_INTERCHANGE_BYTES,
+    MAX_INTERCHANGE_RECORDS, PagedText, UpdateIssueInput, discover_beads_init_root,
+    discover_beads_root, load_beads_config, page_characters, parse_beads_config_yaml,
+    sanitize_issue_prefix,
 };
 pub use board::{
     ALL_AGENT_PERMS, AckReceipt, AgentAuth, AgentCredentials, AgentPerm, AuditPayload, AuthorKarma,

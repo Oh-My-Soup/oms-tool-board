@@ -39,6 +39,7 @@ pub(in crate::beads) fn ensure_native_beads_gitignore(beads_dir: &Path) {
         "oms-beads.sqlite*",
         BEADS_INTERCHANGE_JOURNAL_FILE,
         ".oms-interchange-*",
+        ".oms-sync-*",
     ];
     let existing_lines: Vec<&str> = existing.lines().map(str::trim).collect();
     let missing: Vec<&str> = required
@@ -94,15 +95,17 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), BeadsError> {
 }
 
 fn remove_file_best_effort(file: &Path) {
-    if let Err(error) = remove_file_if_exists(file) {
-        let _ = error;
-    }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort staging cleanup while already returning the primary publication error"
+    )]
+    let _ = remove_file_if_exists(file);
 }
 
 fn preserve_target(target: &Path, backup: &Path) -> Result<(), BeadsError> {
     if cfg!(windows) {
         remove_file_if_exists(backup)?;
-        fs::rename(target, backup)?;
+        oms_platform_user::rename(target, backup)?;
         return Ok(());
     }
     let temp_backup = backup.with_extension("old.tmp");
@@ -111,7 +114,7 @@ fn preserve_target(target: &Path, backup: &Path) -> Result<(), BeadsError> {
         remove_file_best_effort(&temp_backup);
         return Err(BeadsError::Io(error));
     }
-    if let Err(error) = fs::rename(&temp_backup, backup) {
+    if let Err(error) = oms_platform_user::rename(&temp_backup, backup) {
         remove_file_best_effort(&temp_backup);
         return Err(BeadsError::Io(error));
     }
@@ -208,10 +211,10 @@ pub(in crate::beads) fn recover_interchange_publication(
                         ));
                     }
                     preserve_target(target, backup)?;
-                } else if !*had_target {
+                } else {
                     remove_file_if_exists(target)?;
                 }
-                fs::rename(staged, target)?;
+                oms_platform_user::rename(staged, target)?;
             }
             if !target.is_file() {
                 return Err(BeadsError::Interchange(
@@ -223,7 +226,7 @@ pub(in crate::beads) fn recover_interchange_publication(
         for ((target, staged, backup), had_target) in &entries {
             if backup.is_file() {
                 remove_file_if_exists(target)?;
-                fs::rename(backup, target)?;
+                oms_platform_user::rename(backup, target)?;
             } else if !*had_target {
                 remove_file_if_exists(target)?;
             } else if !target.is_file() {
@@ -241,6 +244,7 @@ pub(in crate::beads) fn recover_interchange_publication(
         remove_file_if_exists(&backup.with_extension("old.tmp"))?;
     }
     remove_file_if_exists(&beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE))?;
+    oms_platform_user::sync_directory(beads_dir)?;
     Ok(())
 }
 
@@ -251,7 +255,7 @@ fn generate_generation_hex() -> Result<String, BeadsError> {
     Ok(hex::encode(bytes))
 }
 
-pub(in crate::beads) fn publish_interchange_snapshot(
+pub(super) fn publish_interchange_snapshot(
     tx: &Transaction<'_>,
     beads_dir: &Path,
     snapshot: &BeadsInterchangeSnapshot,
@@ -277,7 +281,8 @@ pub(in crate::beads) fn publish_interchange_snapshot(
         let mut encoded_journal = serde_json::to_vec(&journal)?;
         encoded_journal.push(b'\n');
         write_and_sync(&journal_tmp, &encoded_journal)?;
-        fs::rename(&journal_tmp, &journal_path)?;
+        oms_platform_user::rename(&journal_tmp, &journal_path)?;
+        oms_platform_user::sync_directory(beads_dir)?;
         Ok(())
     })();
 
@@ -292,8 +297,9 @@ pub(in crate::beads) fn publish_interchange_snapshot(
         if target.is_file() {
             preserve_target(target, backup)?;
         }
-        fs::rename(staged, target)?;
+        oms_platform_user::rename(staged, target)?;
     }
+    oms_platform_user::sync_directory(beads_dir)?;
 
     tx.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)

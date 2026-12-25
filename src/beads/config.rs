@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsString,
     fs::{self, File},
     io::Read,
     path::{self, Path, PathBuf},
@@ -286,7 +287,7 @@ fn validate_explicit_prefix(raw: &str) -> Result<(), BeadsError> {
 }
 
 /// Validate a Git remote name so it cannot be interpreted as a CLI flag or control sequence.
-pub(crate) fn validate_git_remote_name(remote: &str) -> Result<String, BeadsError> {
+pub(super) fn validate_git_remote_name(remote: &str) -> Result<String, BeadsError> {
     let trimmed = remote.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -303,7 +304,7 @@ pub(crate) fn validate_git_remote_name(remote: &str) -> Result<String, BeadsErro
 }
 
 /// Validate a Git branch name or `refs/heads/...` ref name cleanly.
-pub(crate) fn validate_git_branch_or_ref(raw: &str) -> Result<String, BeadsError> {
+pub(super) fn validate_git_branch_or_ref(raw: &str) -> Result<String, BeadsError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 255
@@ -330,18 +331,83 @@ pub(crate) fn validate_git_branch_or_ref(raw: &str) -> Result<String, BeadsError
 }
 
 fn normalize_dir_path(input: &Path) -> Result<PathBuf, BeadsError> {
-    match fs::canonicalize(input) {
-        Ok(canonical) => Ok(canonical),
-        Err(_) => path::absolute(input).map_err(BeadsError::Io),
+    match oms_platform_user::canonicalize(input) {
+        Ok(canonical) => return Ok(canonical),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => return Err(BeadsError::Io(error)),
+    }
+
+    let abs = oms_platform_user::shell_path(&path::absolute(input).map_err(BeadsError::Io)?);
+    let mut existing_prefix = abs.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    let canonical_prefix = loop {
+        match fs::symlink_metadata(existing_prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(BeadsError::InvalidArgument(format!(
+                    "path `{}` traverses a dangling or unresolvable symlink",
+                    existing_prefix.display()
+                )));
+            }
+            Ok(_) => match oms_platform_user::canonicalize(existing_prefix) {
+                Ok(canonical) => break canonical,
+                Err(error) => return Err(BeadsError::Io(error)),
+            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(name) = existing_prefix.file_name() else {
+                    return Err(BeadsError::InvalidArgument(format!(
+                        "path `{}` contains unresolvable traversal components",
+                        input.display()
+                    )));
+                };
+                let Some(parent) = existing_prefix.parent() else {
+                    return Err(BeadsError::Io(error));
+                };
+                tail.push(name.to_os_string());
+                existing_prefix = parent;
+            }
+            Err(error) => return Err(BeadsError::Io(error)),
+        }
+    };
+
+    let mut resolved = canonical_prefix;
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(oms_platform_user::shell_path(&resolved))
+}
+
+fn comparable_boundary_str(path: &Path) -> String {
+    let stripped = oms_platform_user::shell_path(path);
+    if cfg!(windows) {
+        let lower = stripped
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches('\\');
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            format!("{trimmed}\\")
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        stripped.to_string_lossy().into_owned()
     }
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
     if cfg!(windows) {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
+        comparable_boundary_str(left) == comparable_boundary_str(right)
     } else {
-        left == right
+        oms_platform_user::shell_path(left) == oms_platform_user::shell_path(right)
     }
 }
 
@@ -350,16 +416,17 @@ fn path_within_boundary(candidate: &Path, boundary: &Path) -> bool {
         return true;
     }
     if cfg!(windows) {
-        let cand_lower = candidate.to_string_lossy().to_ascii_lowercase();
-        let bound_lower = boundary.to_string_lossy().to_ascii_lowercase();
-        let prefix = if bound_lower.ends_with('\\') || bound_lower.ends_with('/') {
+        let cand_lower = comparable_boundary_str(candidate);
+        let bound_lower = comparable_boundary_str(boundary);
+        let prefix = if bound_lower.ends_with('\\') {
             bound_lower
         } else {
             format!("{bound_lower}\\")
         };
         cand_lower.starts_with(&prefix)
     } else {
-        candidate.starts_with(boundary)
+        oms_platform_user::shell_path(candidate)
+            .starts_with(oms_platform_user::shell_path(boundary))
     }
 }
 
@@ -421,9 +488,12 @@ pub fn discover_beads_root(
                         candidate.display()
                     )));
                 }
+                let canonical_current = oms_platform_user::canonicalize(&current)?;
                 if let Some(ref bound) = boundary {
-                    let canonical_beads = fs::canonicalize(&candidate)?;
-                    if !path_within_boundary(&canonical_beads, bound) {
+                    let canonical_beads = oms_platform_user::canonicalize(&candidate)?;
+                    if !path_within_boundary(&canonical_current, bound)
+                        || !path_within_boundary(&canonical_beads, bound)
+                    {
                         return Err(BeadsError::InvalidArgument(format!(
                             "discovered `{}` symlink-escapes confinement root `{}`",
                             candidate.display(),
@@ -431,7 +501,7 @@ pub fn discover_beads_root(
                         )));
                     }
                 }
-                return Ok(Some(current));
+                return Ok(Some(canonical_current));
             }
             Err(error)
                 if matches!(
@@ -506,8 +576,29 @@ pub fn discover_beads_init_root(
             }
         }
         let git_entry = current.join(".git");
-        if fs::metadata(&git_entry).is_ok() {
-            return Ok(current);
+        match fs::metadata(&git_entry) {
+            Ok(_) => {
+                let canonical_current = oms_platform_user::canonicalize(&current)?;
+                let canonical_git = oms_platform_user::canonicalize(&git_entry)?;
+                if let Some(ref bound) = boundary {
+                    if !path_within_boundary(&canonical_current, bound)
+                        || !path_within_boundary(&canonical_git, bound)
+                    {
+                        return Err(BeadsError::InvalidArgument(format!(
+                            "discovered `{}` escapes confinement root `{}`",
+                            git_entry.display(),
+                            bound.display()
+                        )));
+                    }
+                }
+                return Ok(canonical_current);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(BeadsError::Io(error)),
         }
         if let Some(ref bound) = boundary {
             if same_path(&current, bound) {
@@ -521,6 +612,15 @@ pub fn discover_beads_init_root(
             break;
         }
         current = parent.to_path_buf();
+    }
+    if let Some(ref bound) = boundary {
+        if !path_within_boundary(&start, bound) {
+            return Err(BeadsError::InvalidArgument(format!(
+                "start directory `{}` escapes confinement root `{}`",
+                start.display(),
+                bound.display()
+            )));
+        }
     }
     Ok(start)
 }

@@ -60,6 +60,9 @@ pub enum BeadsError {
     #[error("beads git sync failed: {0}")]
     SyncFailed(String),
 
+    #[error("beads capability denied: {0}")]
+    CapabilityDenied(String),
+
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 }
@@ -78,6 +81,7 @@ impl From<BeadsError> for SdkError {
             | BeadsError::Config(_)
             | BeadsError::Interchange(_)
             | BeadsError::InvalidArgument(_) => Self::InvalidArgument(err.to_string()),
+            BeadsError::CapabilityDenied(msg) => Self::CapabilityDenied(msg),
             BeadsError::Sqlite(_)
             | BeadsError::Json(_)
             | BeadsError::Io(_)

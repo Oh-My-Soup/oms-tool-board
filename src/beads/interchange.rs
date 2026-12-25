@@ -14,12 +14,13 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 
 pub use self::journal::BEADS_INTERCHANGE_JOURNAL_FILE;
-pub(super) use self::journal::{
-    ensure_native_beads_gitignore, publish_interchange_snapshot, recover_interchange_publication,
-};
-use self::merge::{
-    advance_issue_seq_past_imported, reconcile_dependencies_in_tx, upsert_merged_issue,
-    upsert_merged_memory,
+pub(super) use self::journal::{ensure_native_beads_gitignore, recover_interchange_publication};
+use self::{
+    journal::publish_interchange_snapshot,
+    merge::{
+        advance_issue_seq_past_imported, reconcile_dependencies_in_tx, upsert_merged_issue,
+        upsert_merged_memory,
+    },
 };
 use crate::beads::{
     error::BeadsError,
@@ -361,7 +362,7 @@ pub(super) fn import_initial_interchange_if_needed(
     Ok(())
 }
 
-pub(crate) fn assert_snapshot_bounds(
+pub(super) fn assert_snapshot_bounds(
     snapshot: &BeadsInterchangeSnapshot,
 ) -> Result<(), BeadsError> {
     for (label, content) in [

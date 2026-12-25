@@ -53,6 +53,6 @@ pub use repository::{
 };
 pub use sync::{BEADS_SYNC_REF, BeadsSyncOptions, BeadsSyncReport, MAX_BEADS_SYNC_ATTEMPTS};
 pub use tool::{
-    BEADS_BATCH_ID_CAP, BEADS_TOOL_ID, BEADS_TOOL_TEXT_CAP, BEADS_WORKSPACE_ROOT_HANDLE,
-    BeadsToolExecutor,
+    BEADS_BATCH_ID_CAP, BEADS_GIT_PROGRAM_HANDLE, BEADS_TOOL_ID, BEADS_TOOL_TEXT_CAP,
+    BEADS_WORKSPACE_ROOT_HANDLE, BeadsToolExecutor,
 };

@@ -295,10 +295,20 @@ pub(super) fn reconcile_dependencies_in_tx(
     tx: &Transaction<'_>,
     incoming: &[DepRow],
 ) -> Result<(usize, usize), BeadsError> {
-    let mut existing_ids_stmt = tx.prepare("SELECT id FROM issues")?;
-    let known_issues: BTreeSet<String> = existing_ids_stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut issues_stmt =
+        tx.prepare("SELECT id, parent_id, created_at, created_by FROM issues ORDER BY id ASC")?;
+    let issue_rows: Vec<(String, Option<String>, String, String)> = issues_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let known_issues: BTreeSet<String> =
+        issue_rows.iter().map(|(id, _, _, _)| id.clone()).collect();
 
     let mut existing_stmt = tx.prepare(
         "SELECT issue_id, depends_on_id, type, created_at, created_by FROM dependencies",
@@ -315,18 +325,33 @@ pub(super) fn reconcile_dependencies_in_tx(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut canonical: BTreeMap<(String, String, String), DepRow> = BTreeMap::new();
+    // Track earliest deterministic `(created_at, created_by)` metadata for matching `parent-child`
+    // edges, while driving the winning parent strictly from the post-LWW `issues.parent_id` column.
+    let mut parent_meta: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut canonical_other: BTreeMap<(String, String, String), DepRow> = BTreeMap::new();
     for dep in existing.iter().chain(incoming.iter()) {
+        if dep.dep_type == "parent-child" {
+            let pkey = (dep.issue_id.clone(), dep.depends_on_id.clone());
+            match parent_meta.get(&pkey) {
+                Some((prev_at, prev_by))
+                    if (prev_at.as_str(), prev_by.as_str())
+                        <= (dep.created_at.as_str(), dep.created_by.as_str()) => {}
+                _ => {
+                    parent_meta.insert(pkey, (dep.created_at.clone(), dep.created_by.clone()));
+                }
+            }
+            continue;
+        }
         let key = (
             dep.issue_id.clone(),
             dep.depends_on_id.clone(),
             dep.dep_type.clone(),
         );
-        match canonical.get(&key) {
+        match canonical_other.get(&key) {
             Some(prev)
                 if (&prev.created_at, &prev.created_by) <= (&dep.created_at, &dep.created_by) => {}
             _ => {
-                canonical.insert(key, dep.clone());
+                canonical_other.insert(key, dep.clone());
             }
         }
     }
@@ -335,9 +360,29 @@ pub(super) fn reconcile_dependencies_in_tx(
     let mut hierarchy = Vec::new();
     let mut blocking = Vec::new();
     let mut conflicts = 0usize;
-    let mut seen_parents = BTreeSet::new();
 
-    for dep in canonical.into_values() {
+    for (child_id, parent_opt, created_at, created_by) in &issue_rows {
+        let Some(parent_id) = parent_opt else {
+            continue;
+        };
+        if child_id == parent_id || !known_issues.contains(parent_id) {
+            conflicts = conflicts.saturating_add(1);
+            continue;
+        }
+        let (edge_created_at, edge_created_by) = parent_meta
+            .get(&(child_id.clone(), parent_id.clone()))
+            .cloned()
+            .unwrap_or_else(|| (created_at.clone(), created_by.clone()));
+        hierarchy.push(DepRow {
+            issue_id: child_id.clone(),
+            depends_on_id: parent_id.clone(),
+            dep_type: "parent-child".to_owned(),
+            created_at: edge_created_at,
+            created_by: edge_created_by,
+        });
+    }
+
+    for dep in canonical_other.into_values() {
         if dep.issue_id == dep.depends_on_id
             || !known_issues.contains(&dep.issue_id)
             || !known_issues.contains(&dep.depends_on_id)
@@ -345,13 +390,7 @@ pub(super) fn reconcile_dependencies_in_tx(
             conflicts = conflicts.saturating_add(1);
             continue;
         }
-        if dep.dep_type == "parent-child" {
-            if !seen_parents.insert(dep.issue_id.clone()) {
-                conflicts = conflicts.saturating_add(1);
-                continue;
-            }
-            hierarchy.push(dep);
-        } else if BLOCKING_DEPENDENCY_TYPES.contains(&dep.dep_type.as_str()) {
+        if BLOCKING_DEPENDENCY_TYPES.contains(&dep.dep_type.as_str()) {
             blocking.push(dep);
         } else {
             non_blocking.push(dep);

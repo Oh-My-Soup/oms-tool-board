@@ -4,25 +4,27 @@
 //! directory with scrubbed Git environment variables, so the user's working tree, staging index,
 //! and checked-out `HEAD` are never modified or dirtied.
 
+mod git;
+
 use std::{
-    env,
     fs::{self, File},
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use self::git::{
+    commit_exists, is_missing_remote_ref, is_network_remote_url, is_retryable_push_failure,
+    non_empty_detail, read_commit_snapshot, read_git_config_values, resolve_remote_url, run_git,
+    validate_git_oid,
+};
 use crate::beads::{
     config::{load_beads_config, validate_git_branch_or_ref, validate_git_remote_name},
     error::BeadsError,
     interchange::{
         BEADS_ISSUES_JSONL_FILE, BEADS_MEMORIES_JSONL_FILE, BeadsInterchangeSnapshot,
-        BeadsMergeReport, MAX_INTERCHANGE_BYTES, assert_snapshot_bounds,
+        BeadsMergeReport, assert_snapshot_bounds, ensure_native_beads_gitignore,
     },
     repository::BeadsRepository,
 };
@@ -36,49 +38,13 @@ pub const MAX_BEADS_SYNC_ATTEMPTS: usize = 3;
 /// Hard upper bound on sync retry attempts (`CS-37`).
 const HARD_MAX_SYNC_ATTEMPTS: usize = 5;
 
-/// Per-command Git subprocess timeout (`CS-37`).
-const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Maximum stdout/stderr bytes captured per Git command (`CS-37`).
-const GIT_OUTPUT_LIMIT_BYTES: usize = MAX_INTERCHANGE_BYTES + 1024 * 1024;
-
 const LAST_SYNC_OID_KEY: &str = "last_sync_oid";
-const SCRUBBED_GIT_ENV_KEYS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_COMMON_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_SHALLOW_FILE",
-    "GIT_QUARANTINE_PATH",
-    "GIT_TEMPLATE_DIR",
-    "GIT_ATTR_SOURCE",
-    "GIT_DEFAULT_HASH",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_AUTHOR_NAME",
-    "GIT_AUTHOR_EMAIL",
-    "GIT_AUTHOR_DATE",
-    "GIT_COMMITTER_NAME",
-    "GIT_COMMITTER_EMAIL",
-    "GIT_COMMITTER_DATE",
-    "LC_ALL",
-    "LC_MESSAGES",
-    "LANG",
-];
 
-const COPIED_REMOTE_CONFIG_SUFFIXES: &[&str] = &[
-    "proxy",
-    "proxyAuthMethod",
-    "uploadpack",
-    "receivepack",
-    "vcs",
-    "serverOption",
-];
+/// Safe non-command remote transport config suffixes copied from the workspace Git config.
+///
+/// Command-executing keys (`uploadpack`, `receivepack`, `vcs`) are deliberately excluded to
+/// prevent arbitrary command execution from untrusted repository `.git/config` files.
+const COPIED_REMOTE_CONFIG_SUFFIXES: &[&str] = &["proxy", "proxyAuthMethod", "serverOption"];
 
 /// Configuration options for [`BeadsRepository::sync`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,20 +79,21 @@ pub struct BeadsSyncReport {
     pub summary: String,
 }
 
-/// Ephemeral isolated workspace cleaned up unconditionally on `Drop`.
+/// Ephemeral isolated workspace inside `.beads/` cleaned up unconditionally on `Drop`.
 struct TempSyncDir {
     path: PathBuf,
 }
 
 impl TempSyncDir {
-    fn create() -> Result<Self, BeadsError> {
-        let base = env::temp_dir();
+    fn create_in(beads_dir: &Path) -> Result<Self, BeadsError> {
+        fs::create_dir_all(beads_dir)?;
+        ensure_native_beads_gitignore(beads_dir);
         for _ in 0..32 {
             let mut token = [0_u8; 12];
             getrandom::fill(&mut token).map_err(|error| {
                 BeadsError::SyncFailed(format!("OS CSPRNG unavailable for sync temp dir: {error}"))
             })?;
-            let candidate = base.join(format!("oms-beads-sync-{}", hex::encode(token)));
+            let candidate = beads_dir.join(format!(".oms-sync-{}", hex::encode(token)));
             match fs::create_dir(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -134,7 +101,7 @@ impl TempSyncDir {
             }
         }
         Err(BeadsError::SyncFailed(
-            "unable to allocate isolated temporary directory for Beads sync".into(),
+            "unable to allocate workspace-confined temporary directory for Beads sync".into(),
         ))
     }
 
@@ -153,12 +120,6 @@ impl Drop for TempSyncDir {
     }
 }
 
-struct GitOutput {
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-}
-
 impl BeadsRepository {
     /// Synchronize issues and project memories with a remote Git branch (default
     /// `refs/heads/oms-beads`) through an isolated temporary Git repository.
@@ -169,6 +130,14 @@ impl BeadsRepository {
     ///   available, falling back cleanly to LWW + acyclic DAG reconciliation).
     /// - Pushes updates atomically with `--force-with-lease` and bounded retries (`CS-37`).
     pub fn sync(&self, options: &BeadsSyncOptions) -> Result<BeadsSyncReport, BeadsError> {
+        self.sync_with_network_policy(options, true)
+    }
+
+    pub(super) fn sync_with_network_policy(
+        &self,
+        options: &BeadsSyncOptions,
+        allow_network: bool,
+    ) -> Result<BeadsSyncReport, BeadsError> {
         let cfg = load_beads_config(self.beads_dir())?;
         let remote = match options.remote.as_deref() {
             Some(explicit) if !explicit.trim().is_empty() => validate_git_remote_name(explicit)?,
@@ -234,6 +203,15 @@ impl BeadsRepository {
                 .collect::<Result<Vec<_>, _>>()?
         };
 
+        if !allow_network
+            && (is_network_remote_url(&fetch_url)
+                || push_urls.iter().any(|url| is_network_remote_url(url)))
+        {
+            return Err(BeadsError::CapabilityDenied(format!(
+                "beads sync remote `{remote}` requires network ProcessSpawn authority"
+            )));
+        }
+
         let object_format = run_git(
             self.root(),
             &["rev-parse", "--show-object-format"],
@@ -262,7 +240,7 @@ impl BeadsRepository {
         let temp_remote_name = format!("oms-beads-remote-{}", random_hex_8()?);
 
         for attempt in 1..=max_attempts {
-            let temp_dir = TempSyncDir::create()?;
+            let temp_dir = TempSyncDir::create_in(self.beads_dir())?;
             let temp_root = temp_dir.path();
             let empty_template = temp_root.join("empty-template");
             let empty_hooks = temp_root.join("empty-hooks");
@@ -274,14 +252,19 @@ impl BeadsRepository {
             File::create(&empty_global_cfg)?;
 
             let git_dir = temp_root.join(".git");
-            let isolated_env = [
+            let ceiling_dir = oms_platform_user::shell_path(self.beads_dir());
+            let init_env = [
                 (
                     "GIT_CONFIG_GLOBAL",
                     empty_global_cfg.to_string_lossy().into_owned(),
                 ),
                 ("GIT_CONFIG_NOSYSTEM", "1".to_owned()),
+                (
+                    "GIT_CEILING_DIRECTORIES",
+                    ceiling_dir.to_string_lossy().into_owned(),
+                ),
             ];
-            let transport_env = [
+            let isolated_env = [
                 (
                     "GIT_CONFIG_GLOBAL",
                     empty_global_cfg.to_string_lossy().into_owned(),
@@ -296,7 +279,7 @@ impl BeadsRepository {
             run_git(
                 temp_root,
                 &["init", "--quiet", &object_format_arg, &template_arg],
-                &isolated_env,
+                &init_env,
                 false,
             )?;
 
@@ -312,10 +295,11 @@ impl BeadsRepository {
                 ("core.autocrlf", "false"),
                 ("core.fsmonitor", "false"),
                 ("core.untrackedCache", "false"),
+                ("protocol.ext.allow", "never"),
             ] {
                 run_git(
                     temp_root,
-                    &["config", "--local", key, value],
+                    &["config", "--local", "--", key, value],
                     &isolated_env,
                     false,
                 )?;
@@ -335,6 +319,7 @@ impl BeadsRepository {
                         "set-url",
                         "--add",
                         "--push",
+                        "--",
                         &temp_remote_name,
                         push_url,
                     ],
@@ -348,7 +333,7 @@ impl BeadsRepository {
                     let flag = if idx == 0 { "--replace-all" } else { "--add" };
                     run_git(
                         temp_root,
-                        &["config", "--local", flag, &target_key, value],
+                        &["config", "--local", flag, "--", &target_key, value],
                         &isolated_env,
                         false,
                     )?;
@@ -361,10 +346,11 @@ impl BeadsRepository {
                     "fetch",
                     "--quiet",
                     "--no-tags",
+                    "--",
                     &temp_remote_name,
                     &sync_ref,
                 ],
-                &transport_env,
+                &isolated_env,
                 true,
             )?;
             let has_remote_snapshot = fetched.exit_code == 0;
@@ -385,6 +371,7 @@ impl BeadsRepository {
                 .stdout
                 .trim()
                 .to_owned();
+                validate_git_oid(&oid)?;
                 run_git(
                     temp_root,
                     &["update-ref", "refs/heads/oms-beads-sync", &oid],
@@ -506,6 +493,7 @@ impl BeadsRepository {
                 .stdout
                 .trim()
                 .to_owned();
+                validate_git_oid(&head_oid)?;
 
                 let lease_arg = format!("--force-with-lease={sync_ref}:{expected_remote_oid}");
                 let refspec = format!("HEAD:{sync_ref}");
@@ -517,10 +505,11 @@ impl BeadsRepository {
                         "--no-follow-tags",
                         "--no-signed",
                         &lease_arg,
+                        "--",
                         &temp_remote_name,
                         &refspec,
                     ],
-                    &transport_env,
+                    &isolated_env,
                     true,
                 )?;
 
@@ -623,282 +612,4 @@ fn random_hex_8() -> Result<String, BeadsError> {
     getrandom::fill(&mut bytes)
         .map_err(|error| BeadsError::SyncFailed(format!("OS CSPRNG unavailable: {error}")))?;
     Ok(hex::encode(bytes))
-}
-
-fn commit_exists(
-    repo_dir: &Path,
-    oid: &str,
-    extra_env: &[(&str, String)],
-) -> Result<bool, BeadsError> {
-    let spec = format!("{oid}^{{commit}}");
-    let out = run_git(repo_dir, &["cat-file", "-e", &spec], extra_env, true)?;
-    Ok(out.exit_code == 0)
-}
-
-fn read_commit_snapshot(
-    repo_dir: &Path,
-    revision: &str,
-    extra_env: &[(&str, String)],
-) -> Result<BeadsInterchangeSnapshot, BeadsError> {
-    let issues_rel = format!(".beads/{BEADS_ISSUES_JSONL_FILE}");
-    let memories_rel = format!(".beads/{BEADS_MEMORIES_JSONL_FILE}");
-    let issues_jsonl = read_git_blob_file(repo_dir, revision, &issues_rel, extra_env)?;
-    let memories_jsonl = read_git_blob_file(repo_dir, revision, &memories_rel, extra_env)?;
-    Ok(BeadsInterchangeSnapshot {
-        issues_jsonl,
-        memories_jsonl,
-    })
-}
-
-fn read_git_blob_file(
-    repo_dir: &Path,
-    revision: &str,
-    relative_path: &str,
-    extra_env: &[(&str, String)],
-) -> Result<String, BeadsError> {
-    let listed = run_git(
-        repo_dir,
-        &["ls-tree", "--name-only", revision, "--", relative_path],
-        extra_env,
-        false,
-    )?;
-    if listed.stdout.trim().is_empty() {
-        return Ok(String::new());
-    }
-    let object_spec = format!("{revision}:{relative_path}");
-    let obj_type = run_git(
-        repo_dir,
-        &["cat-file", "-t", &object_spec],
-        extra_env,
-        false,
-    )?;
-    if obj_type.stdout.trim() != "blob" {
-        return Err(BeadsError::SyncFailed(format!(
-            "`{relative_path}` in sync branch is not a regular git blob"
-        )));
-    }
-    let obj_size_raw = run_git(
-        repo_dir,
-        &["cat-file", "-s", &object_spec],
-        extra_env,
-        false,
-    )?;
-    let obj_size: usize = obj_size_raw.stdout.trim().parse().map_err(|_| {
-        BeadsError::SyncFailed(format!(
-            "git returned invalid blob size for `{relative_path}`"
-        ))
-    })?;
-    if obj_size > MAX_INTERCHANGE_BYTES {
-        return Err(BeadsError::SyncFailed(format!(
-            "`{relative_path}` ({obj_size} bytes) exceeds {MAX_INTERCHANGE_BYTES} byte sync limit"
-        )));
-    }
-    let shown = run_git(repo_dir, &["show", &object_spec], extra_env, false)?;
-    if shown.stdout.len() != obj_size {
-        return Err(BeadsError::SyncFailed(format!(
-            "git returned incomplete `{relative_path}` snapshot ({} of {obj_size} bytes)",
-            shown.stdout.len()
-        )));
-    }
-    Ok(shown.stdout)
-}
-
-fn read_git_config_values(root: &Path, key: &str) -> Result<Vec<String>, BeadsError> {
-    let out = run_git(root, &["config", "--null", "--get-all", key], &[], true)?;
-    if out.exit_code == 1 {
-        return Ok(Vec::new());
-    }
-    if out.exit_code != 0 {
-        return Err(BeadsError::SyncFailed(format!(
-            "unable to read git config `{key}`: {}",
-            non_empty_detail(&out)
-        )));
-    }
-    let mut values: Vec<String> = out.stdout.split('\0').map(ToOwned::to_owned).collect();
-    if values.last().is_some_and(String::is_empty) {
-        let _ = values.pop();
-    }
-    Ok(values)
-}
-
-fn resolve_remote_url(root: &Path, configured: &str) -> Result<String, BeadsError> {
-    let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        return Err(BeadsError::SyncFailed("empty git remote URL".into()));
-    }
-    if trimmed.starts_with('~') || trimmed.contains("://") || looks_like_scp_remote(trimmed) {
-        return Ok(trimmed.to_owned());
-    }
-    let candidate = Path::new(trimmed);
-    if candidate.is_absolute() {
-        return Ok(trimmed.to_owned());
-    }
-    let joined = root.join(candidate);
-    let resolved = fs::canonicalize(&joined).unwrap_or(joined);
-    Ok(resolved.to_string_lossy().into_owned())
-}
-
-fn looks_like_scp_remote(url: &str) -> bool {
-    if cfg!(windows)
-        && matches!(
-            url.as_bytes(),
-            [drive, b':', ..] if drive.is_ascii_alphabetic()
-        )
-    {
-        return false;
-    }
-    if let Some((host_part, path_part)) = url.split_once(':') {
-        return !host_part.is_empty()
-            && !host_part.contains('/')
-            && !host_part.contains('\\')
-            && !path_part.is_empty();
-    }
-    false
-}
-
-fn is_missing_remote_ref(out: &GitOutput) -> bool {
-    let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-    combined.contains("couldn't find remote ref")
-        || combined.contains("could not find remote ref")
-        || combined.contains("no such ref was fetched")
-}
-
-fn is_retryable_push_failure(out: &GitOutput) -> bool {
-    let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-    combined.contains("non-fast-forward")
-        || combined.contains("fetch first")
-        || combined.contains("stale info")
-        || combined.contains("stale-info")
-        || combined.contains("cannot lock ref")
-        || combined.contains("failed to update ref")
-        || combined.contains("reference already exists")
-}
-
-fn non_empty_detail(out: &GitOutput) -> String {
-    let stderr = out.stderr.trim();
-    if !stderr.is_empty() {
-        return stderr.to_owned();
-    }
-    let stdout = out.stdout.trim();
-    if !stdout.is_empty() {
-        return stdout.to_owned();
-    }
-    format!("git exited with status {}", out.exit_code)
-}
-
-fn run_git(
-    cwd: &Path,
-    args: &[&str],
-    extra_env: &[(&str, String)],
-    allow_failure: bool,
-) -> Result<GitOutput, BeadsError> {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    for &scrub_key in SCRUBBED_GIT_ENV_KEYS {
-        cmd.env_remove(scrub_key);
-    }
-    cmd.env("GCM_INTERACTIVE", "Never")
-        .env("GIT_EDITOR", "true")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LANG", "C")
-        .env("LC_MESSAGES", "C");
-
-    for (key, value) in extra_env {
-        cmd.env(key, value);
-    }
-
-    let mut child = cmd.spawn().map_err(|error| {
-        BeadsError::SyncFailed(format!(
-            "unable to spawn `git` for Beads sync (is git installed?): {error}"
-        ))
-    })?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_thread =
-        thread::spawn(move || read_pipe_bounded(stdout_pipe, GIT_OUTPUT_LIMIT_BYTES));
-    let stderr_thread = thread::spawn(move || read_pipe_bounded(stderr_pipe, 1024 * 1024));
-
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait()? {
-            Some(done) => break done,
-            None if started.elapsed() >= GIT_COMMAND_TIMEOUT => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort kill on timed-out git child"
-                )]
-                let _ = child.kill();
-                #[expect(clippy::let_underscore_must_use, reason = "reap timed-out git child")]
-                let _ = child.wait();
-                return Err(BeadsError::SyncFailed(format!(
-                    "git command timed out after {}s",
-                    GIT_COMMAND_TIMEOUT.as_secs()
-                )));
-            }
-            None => thread::sleep(Duration::from_millis(10)),
-        }
-    };
-
-    let (stdout_bytes, stdout_truncated) = stdout_thread
-        .join()
-        .map_err(|_| BeadsError::SyncFailed("git stdout reader thread panicked".into()))??;
-    let (stderr_bytes, _stderr_truncated) = stderr_thread
-        .join()
-        .map_err(|_| BeadsError::SyncFailed("git stderr reader thread panicked".into()))??;
-
-    if stdout_truncated {
-        return Err(BeadsError::SyncFailed(
-            "git stdout exceeded bounded Beads sync output cap".into(),
-        ));
-    }
-
-    let stdout = String::from_utf8(stdout_bytes)
-        .map_err(|_| BeadsError::SyncFailed("git returned non-UTF-8 stdout".into()))?;
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    let exit_code = status.code().unwrap_or(-1);
-    let output = GitOutput {
-        exit_code,
-        stdout,
-        stderr,
-    };
-
-    if !allow_failure && exit_code != 0 {
-        let subcmd = args.first().copied().unwrap_or("command");
-        return Err(BeadsError::SyncFailed(format!(
-            "git {subcmd} failed: {}",
-            non_empty_detail(&output)
-        )));
-    }
-    Ok(output)
-}
-
-fn read_pipe_bounded<R: Read>(
-    pipe: Option<R>,
-    max_bytes: usize,
-) -> Result<(Vec<u8>, bool), BeadsError> {
-    let Some(mut reader) = pipe else {
-        return Ok((Vec::new(), false));
-    };
-    let mut out = Vec::new();
-    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-    reader.by_ref().take(limit).read_to_end(&mut out)?;
-    let truncated = out.len() > max_bytes;
-    if truncated {
-        out.truncate(max_bytes);
-        let mut drain = [0_u8; 4096];
-        while let Ok(read_len) = reader.read(&mut drain) {
-            if read_len == 0 {
-                break;
-            }
-        }
-    }
-    Ok((out, truncated))
 }
