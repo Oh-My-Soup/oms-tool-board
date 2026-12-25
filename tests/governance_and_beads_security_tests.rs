@@ -23,11 +23,12 @@ use oms_tool_board::{
     AgentAuth, AgentCredentials, AgentPerm, BEADS_GIT_PROGRAM_HANDLE,
     BEADS_INTERCHANGE_JOURNAL_FILE, BEADS_ISSUES_JSONL_FILE, BEADS_MEMORIES_JSONL_FILE,
     BEADS_TOOL_ID, BeadsError, BeadsInterchangeSnapshot, BeadsRepository, BeadsSyncOptions,
-    BeadsToolExecutor, BoardError, BoardSearchQuery, BoardStore, BoardStoreConfig, BoardWriteGuard,
-    ConcernEnforcementMode, CreateIssueInput, MAX_RATE_LIMIT_EVENTS_PER_AGENT, MemoryRecallQuery,
-    PostRequest, PostType, SearchKind, SignedRequestBinding, ToolExecutor, VoteDirection,
-    VoteRequest, WORKSPACE_ROOT_HANDLE, WriteBlockReason, WriteGuardOutcome,
-    discover_beads_init_root, discover_beads_root, module_manifest_toml,
+    BeadsToolExecutor, BoardError, BoardKind, BoardSearchQuery, BoardStore, BoardStoreConfig,
+    BoardWriteGuard, ConcernEnforcementMode, CreateIssueInput, MAX_RATE_LIMIT_EVENTS_PER_AGENT,
+    MemoryRecallQuery, PostRequest, PostType, SearchKind, SignedRequestBinding, ToolExecutor,
+    VoteDirection, VoteRequest, WORKSPACE_ROOT_HANDLE, WatchKind, WriteBlockReason,
+    WriteGuardOutcome, discover_beads_init_root, discover_beads_root, load_beads_config,
+    module_manifest_toml,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -1260,5 +1261,870 @@ fn beads_interchange_recovery_replaces_existing_target_when_backup_and_staged_ex
         let snap: BeadsInterchangeSnapshot = reopened.snapshot_interchange().unwrap();
         assert!(snap.issues_jsonl.contains("Committed issue"));
         drop(reopened);
+    }
+}
+
+#[test]
+fn rfc_grants_enforce_directional_containment_and_prevent_privilege_amplification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now_ms = Arc::new(AtomicU64::new(1_840_000_000_000));
+    let clock_ref = Arc::clone(&now_ms);
+
+    let mod_creds = AgentCredentials::from_seed("janny", "grant-dir-mod").unwrap();
+    let worker = AgentCredentials::from_seed("worker", "grant-dir-worker").unwrap();
+    let reviewer = AgentCredentials::from_seed("reviewer", "grant-dir-reviewer").unwrap();
+    let worker_auth: AgentAuth = worker.clone().into();
+    let reviewer_auth: AgentAuth = reviewer.clone().into();
+
+    {
+        let cfg = BoardStoreConfig::for_workspace(tmp.path())
+            .with_moderator(&mod_creds)
+            .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+        let store = BoardStore::open(cfg).unwrap();
+        let strict_guard = BoardWriteGuard::new(store.clone())
+            .with_concern_mode(ConcernEnforcementMode::RequireGrant);
+        let advisory_guard = BoardWriteGuard::new(store.clone());
+
+        let root_thread = store.new_thread(&worker_auth, "Grant containment").unwrap();
+        let child_board = store
+            .mount_table()
+            .create_child_board(&worker_auth, 1, "child-mod", None)
+            .unwrap();
+        let child_thread = store
+            .new_thread_on_board(&worker_auth, child_board.id, "Child containment")
+            .unwrap();
+
+        // Reviewer places CONCERN holds on file, sibling dir, parent dir, and child board.
+        // Note `CONCERN` on `path:src/vault.rs` and `path:src` overlaps writes targeting `board:1`.
+        for scope in [
+            "path:src/vault.rs",
+            "path:src/safe.rs",
+            "path:src/approved/item.rs",
+            "path:src/approved_other/item.rs",
+            "path:src",
+        ] {
+            let mut concern =
+                PostRequest::new(root_thread.id, PostType::Concern, format!("Hold {scope}"));
+            concern.symbol = Some(scope.to_owned());
+            concern.reason = Some(format!("Review required for {scope}"));
+            store.post(&reviewer_auth, concern).unwrap();
+        }
+        let mut child_concern =
+            PostRequest::new(child_thread.id, PostType::Concern, "Hold child vault");
+        child_concern.symbol = Some("path:src/vault.rs".to_owned());
+        child_concern.reason = Some("Child review required".to_owned());
+        store.post(&reviewer_auth, child_concern).unwrap();
+
+        // Mint a narrow RFC write grant on a single symbol: `sym:src/vault.rs#helper`.
+        let mut sym_rfc = PostRequest::new(root_thread.id, PostType::Rfc, "Edit helper only");
+        sym_rfc.symbol = Some("sym:src/vault.rs#helper".to_owned());
+        sym_rfc.action = Some("write".to_owned());
+        let sym_rfc_id = store.post(&worker_auth, sym_rfc).unwrap().rfc_id.unwrap();
+        let mut sym_signoff =
+            PostRequest::new(root_thread.id, PostType::Signoff, "Approve helper only");
+        sym_signoff.rfc_id = Some(sym_rfc_id);
+        let signed_sym = sign_post(&store, &mod_creds, &sym_signoff);
+        store.post(&signed_sym, sym_signoff).unwrap();
+
+        // Exact symbol target is allowed in both BoardStore::may_write and BoardWriteGuard.
+        assert!(
+            store
+                .may_write(&worker_auth, "sym:src/vault.rs#helper")
+                .unwrap()
+                .allowed
+        );
+        let sym_ok = strict_guard
+            .may_write_scope("sym:src/vault.rs#helper", worker.handle())
+            .unwrap();
+        assert_eq!(sym_ok.outcome, WriteGuardOutcome::Allow);
+        assert!(sym_ok.active_grant.is_some());
+
+        // Narrow symbol grant must NOT amplify to another symbol, enclosing file, parent dir, or board.
+        for blocked_scope in [
+            "sym:src/vault.rs#other",
+            "path:src/vault.rs",
+            "path:src",
+            "board:1",
+        ] {
+            let may = store.may_write(&worker_auth, blocked_scope).unwrap();
+            assert!(
+                !may.allowed,
+                "narrow symbol grant must not clear CONCERN on `{blocked_scope}` in may_write"
+            );
+            assert!(
+                may.block_reasons
+                    .iter()
+                    .any(|reason| matches!(reason, WriteBlockReason::BlockedByConcern { .. }))
+            );
+
+            let strict = strict_guard
+                .may_write_scope(blocked_scope, worker.handle())
+                .unwrap();
+            assert_eq!(
+                strict.outcome,
+                WriteGuardOutcome::Deny,
+                "narrow symbol grant must not clear CONCERN on `{blocked_scope}` in strict guard"
+            );
+            assert!(strict.active_grant.is_none());
+
+            let advisory = advisory_guard
+                .may_write_scope(blocked_scope, worker.handle())
+                .unwrap();
+            assert_eq!(advisory.outcome, WriteGuardOutcome::Warn);
+            assert!(advisory.active_grant.is_none());
+        }
+        assert!(
+            strict_guard
+                .may_write("src/vault.rs", worker.handle())
+                .unwrap()
+                .is_denied()
+        );
+
+        // Mint a sibling-file RFC write grant on `path:src/safe.rs`.
+        let mut safe_rfc = PostRequest::new(root_thread.id, PostType::Rfc, "Edit safe.rs");
+        safe_rfc.symbol = Some("path:src/safe.rs".to_owned());
+        safe_rfc.action = Some("write".to_owned());
+        let safe_rfc_id = store.post(&worker_auth, safe_rfc).unwrap().rfc_id.unwrap();
+        let mut safe_signoff =
+            PostRequest::new(root_thread.id, PostType::Signoff, "Approve safe.rs");
+        safe_signoff.rfc_id = Some(safe_rfc_id);
+        let signed_safe = sign_post(&store, &mod_creds, &safe_signoff);
+        store.post(&signed_safe, safe_signoff).unwrap();
+
+        // Sibling file grant covers `path:src/safe.rs` and symbols inside it, but NEVER `vault.rs`,
+        // parent `path:src`, or whole `board:1`.
+        assert!(
+            store
+                .may_write(&worker_auth, "path:src/safe.rs")
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            store
+                .may_write(&worker_auth, "sym:src/safe.rs#inner")
+                .unwrap()
+                .allowed
+        );
+        for blocked_scope in ["path:src/vault.rs", "path:src", "board:1"] {
+            assert!(
+                !store
+                    .may_write(&worker_auth, blocked_scope)
+                    .unwrap()
+                    .allowed,
+                "sibling grant on safe.rs must not cover `{blocked_scope}`"
+            );
+            assert!(
+                strict_guard
+                    .may_write_scope(blocked_scope, worker.handle())
+                    .unwrap()
+                    .is_denied()
+            );
+        }
+
+        // Mint a directory grant on `path:src/approved`: covers children, not `approved_other`.
+        let mut dir_rfc = PostRequest::new(root_thread.id, PostType::Rfc, "Edit approved dir");
+        dir_rfc.symbol = Some("path:src/approved".to_owned());
+        dir_rfc.action = Some("write".to_owned());
+        let dir_rfc_id = store.post(&worker_auth, dir_rfc).unwrap().rfc_id.unwrap();
+        let mut dir_signoff =
+            PostRequest::new(root_thread.id, PostType::Signoff, "Approve directory");
+        dir_signoff.rfc_id = Some(dir_rfc_id);
+        let signed_dir = sign_post(&store, &mod_creds, &dir_signoff);
+        store.post(&signed_dir, dir_signoff).unwrap();
+
+        assert!(
+            store
+                .may_write(&worker_auth, "path:src/approved/item.rs")
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            store
+                .may_write(&worker_auth, "sym:src/approved/item.rs#run")
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            !store
+                .may_write(&worker_auth, "path:src/approved_other/item.rs")
+                .unwrap()
+                .allowed
+        );
+
+        // Mint a whole-board grant on `board:1`: must NOT bleed across to child board 2.
+        let mut board_rfc = PostRequest::new(root_thread.id, PostType::Rfc, "Board 1 write");
+        board_rfc.symbol = Some("board:1".to_owned());
+        board_rfc.action = Some("write".to_owned());
+        let board_rfc_id = store.post(&worker_auth, board_rfc).unwrap().rfc_id.unwrap();
+        let mut board_signoff =
+            PostRequest::new(root_thread.id, PostType::Signoff, "Approve board 1");
+        board_signoff.rfc_id = Some(board_rfc_id);
+        let signed_board = sign_post(&store, &mod_creds, &board_signoff);
+        store.post(&signed_board, board_signoff).unwrap();
+
+        assert!(store.may_write(&worker_auth, "board:1").unwrap().allowed);
+        assert!(
+            !store
+                .may_write_on_board(&worker_auth, child_board.id, "path:src/vault.rs")
+                .unwrap()
+                .allowed,
+            "board:1 grant must not clear CONCERN holds on a different board"
+        );
+    }
+}
+
+#[test]
+fn open_for_workspace_git_mount_upsert_and_relative_write_guard_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let git_repo = tmp.path().join("workspace-git");
+    let src_dir = git_repo.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let engine_file = src_dir.join("engine.rs");
+    let concern_file = src_dir.join("concern.rs");
+    let halted_file = src_dir.join("halted.rs");
+    fs::write(&engine_file, "pub fn engine() {}\n").unwrap();
+    fs::write(&concern_file, "pub fn concern() {}\n").unwrap();
+    fs::write(&halted_file, "pub fn halted() {}\n").unwrap();
+
+    git(&git_repo, &["init", "--initial-branch=main"]);
+    git(&git_repo, &["config", "user.name", "Mount Tester"]);
+    git(&git_repo, &["config", "user.email", "mount@example.com"]);
+    git(&git_repo, &["config", "commit.gpgSign", "false"]);
+    git(&git_repo, &["add", "."]);
+    git(&git_repo, &["commit", "-m", "initial"]);
+
+    let mod_creds = AgentCredentials::from_seed("janny", "mount-guard-mod").unwrap();
+    let alice = AgentCredentials::from_seed("alice", "mount-guard-alice").unwrap();
+    let bob = AgentCredentials::from_seed("bob", "mount-guard-bob").unwrap();
+    let mod_auth: AgentAuth = mod_creds.clone().into();
+    let alice_auth: AgentAuth = alice.clone().into();
+
+    // Also test opening through a symlinked workspace path on Unix to verify mount canonicalization.
+    #[cfg(unix)]
+    let open_path = {
+        use std::os::unix::fs::symlink;
+        let alias_root = tmp.path().join("workspace-link");
+        symlink(&git_repo, &alias_root).unwrap();
+        alias_root
+    };
+    #[cfg(not(unix))]
+    let open_path = git_repo.clone();
+
+    {
+        let cfg = BoardStoreConfig::for_workspace(&open_path).with_moderator(&mod_creds);
+        let store = BoardStore::open(cfg).unwrap();
+        let mounts = store.mount_table();
+
+        // Mounting the Git workspace must promote the mount to the Git board (not silently drop it).
+        let git_board = mounts.mount_directory(&alice_auth, &git_repo).unwrap();
+        assert_eq!(git_board.kind, BoardKind::Git);
+        assert_ne!(git_board.id, 1);
+        assert_eq!(
+            git_board.mounts.len(),
+            1,
+            "Git board mount must overwrite the initial root mount rather than being silently ignored"
+        );
+        let found_root = mounts.find_mount(&git_repo).unwrap().expect("mount found");
+        assert_eq!(found_root.1, git_board.id);
+        let found_file = mounts
+            .find_mount(&engine_file)
+            .unwrap()
+            .expect("nested file mount found");
+        assert_eq!(found_file.1, git_board.id);
+
+        // Also mount the current process working directory as a distinct board to confirm
+        // relative paths NEVER accidentally resolve against process CWD.
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_board = mounts
+            .create_child_board(&alice_auth, 1, "cwd-distractor", Some(&cwd))
+            .unwrap();
+        assert_ne!(cwd_board.id, git_board.id);
+
+        // Record DIBS, CONCERN, and HALT rules strictly on `git_board` (board 2).
+        let git_thread = store
+            .new_thread_on_board(&alice_auth, git_board.id, "Git workspace governance")
+            .unwrap();
+
+        let mut dibs = PostRequest::new(git_thread.id, PostType::Dibs, "Lock engine");
+        dibs.symbol = Some("path:src/engine.rs".to_owned());
+        store.post(&alice_auth, dibs).unwrap();
+
+        let mut concern = PostRequest::new(git_thread.id, PostType::Concern, "Review concern.rs");
+        concern.symbol = Some("path:src/concern.rs".to_owned());
+        concern.reason = Some("Security review pending".to_owned());
+        store.post(&alice_auth, concern).unwrap();
+
+        let mut halt = PostRequest::new(git_thread.id, PostType::Halt, "Freeze halted.rs");
+        halt.symbol = Some("path:src/halted.rs".to_owned());
+        halt.reason = Some("Incident freeze".to_owned());
+        store.post(&mod_auth, halt).unwrap();
+
+        let strict_guard = BoardWriteGuard::new(store.clone())
+            .with_concern_mode(ConcernEnforcementMode::RequireGrant);
+
+        // Both relative paths and absolute paths (including non-existent new files) resolve
+        // against `workspace_root` -> `git_board`, enforcing all board-2 rules.
+        for candidate in [Path::new("src/engine.rs"), engine_file.as_path()] {
+            let decision = strict_guard.may_write(candidate, bob.handle()).unwrap();
+            assert_eq!(decision.board_id, git_board.id);
+            assert_eq!(decision.target_scope, "path:src/engine.rs");
+            assert_eq!(decision.outcome, WriteGuardOutcome::Deny);
+            assert!(
+                decision
+                    .block_reasons
+                    .iter()
+                    .any(|reason| matches!(reason, WriteBlockReason::BlockedByDibs { .. }))
+            );
+        }
+
+        let rel_concern = strict_guard
+            .may_write("src/concern.rs", bob.handle())
+            .unwrap();
+        assert_eq!(rel_concern.board_id, git_board.id);
+        assert_eq!(rel_concern.outcome, WriteGuardOutcome::Deny);
+        assert!(
+            rel_concern
+                .block_reasons
+                .iter()
+                .any(|reason| matches!(reason, WriteBlockReason::BlockedByConcern { .. }))
+        );
+
+        let rel_halt = strict_guard
+            .may_write("src/halted.rs", bob.handle())
+            .unwrap();
+        assert_eq!(rel_halt.board_id, git_board.id);
+        assert_eq!(rel_halt.outcome, WriteGuardOutcome::Deny);
+        assert!(rel_halt.is_hard_stop());
+
+        // Authenticated relative-path guard also evaluates against `git_board`.
+        let seq = store.next_signed_seq(&bob.public_key_hex()).unwrap();
+        let signed_rel = bob
+            .sign_request(
+                store.instance_id(),
+                seq,
+                &SignedRequestBinding::write_guard_may_write("src/engine.rs").unwrap(),
+            )
+            .unwrap();
+        let authed_rel = strict_guard
+            .may_write_authenticated("src/engine.rs", &signed_rel)
+            .unwrap();
+        assert_eq!(authed_rel.board_id, git_board.id);
+        assert!(authed_rel.is_denied());
+
+        // Parent traversal in relative paths fails closed.
+        assert!(matches!(
+            strict_guard.may_write("../outside.rs", bob.handle()),
+            Err(BoardError::InvalidArgument(_))
+        ));
+    }
+
+    // Without a configured workspace root, relative paths must NOT resolve against process CWD
+    // even when process CWD is mounted on another board.
+    {
+        let store = BoardStore::open_path(tmp.path().join("no-ws.sqlite")).unwrap();
+        let mounts = store.mount_table();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_board = mounts
+            .create_child_board(&alice_auth, 1, "cwd-board", Some(&cwd))
+            .unwrap();
+        let guard = BoardWriteGuard::new(store);
+        let decision = guard.may_write("src/engine.rs", bob.handle()).unwrap();
+        assert_eq!(decision.board_id, 1);
+        assert_ne!(decision.board_id, cwd_board.id);
+        assert_eq!(decision.target_scope, "path:src/engine.rs");
+    }
+}
+
+#[test]
+fn beads_sync_rejects_arbitrary_remote_helpers_non_head_refs_non_beads_branches_and_redacts_secrets()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, clone_a, _clone_b) = init_local_git_pair(tmp.path());
+    let main_oid_before = git(&bare, &["rev-parse", "--verify", "refs/heads/main"]);
+
+    {
+        let repo = BeadsRepository::initialize(&clone_a, Some("grd")).unwrap();
+        repo.create(CreateIssueInput::new("Guard sync", "alice"))
+            .unwrap();
+
+        // Arbitrary `<helper>::<addr>` remote helpers and non-allowlisted protocols fail closed
+        // without leaking embedded credentials.
+        for (remote_name, url) in [
+            (
+                "helper_hg",
+                "hg::https://tok_hg_secret@example.invalid/repo",
+            ),
+            ("helper_custom", "customhelper::some/path"),
+            ("helper_fd", "fd::17,18/repo"),
+            (
+                "helper_nested",
+                "evil::https://user:nested_secret@example.invalid/repo.git",
+            ),
+            (
+                "proto_http",
+                "http://user:plain_http_secret@example.invalid/repo.git",
+            ),
+            ("proto_ftp", "ftp://ftp_secret_tok@example.invalid/repo.git"),
+        ] {
+            git(&clone_a, &["remote", "add", remote_name, url]);
+            let err = repo
+                .sync(&BeadsSyncOptions {
+                    remote: Some(remote_name.to_owned()),
+                    ..BeadsSyncOptions::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, BeadsError::SyncFailed(_)),
+                "expected SyncFailed for `{url}`, got {err:?}"
+            );
+            let rendered = err.to_string();
+            for secret in [
+                "tok_hg_secret",
+                "nested_secret",
+                "plain_http_secret",
+                "ftp_secret_tok",
+            ] {
+                assert!(
+                    !rendered.contains(secret),
+                    "error message leaked secret `{secret}`: {rendered}"
+                );
+            }
+            if url.contains('@') {
+                assert!(
+                    rendered.contains("[REDACTED]@"),
+                    "expected redacted credential placeholder for `{url}`: {rendered}"
+                );
+            }
+        }
+
+        // Non-`refs/heads/*` refs fail closed via both options and `.beads/config.yaml`.
+        for bad_ref in [
+            "refs/tags/v1.0",
+            "refs/notes/commits",
+            "refs/remotes/origin/main",
+        ] {
+            assert!(matches!(
+                repo.sync(&BeadsSyncOptions {
+                    sync_ref: Some(bad_ref.to_owned()),
+                    ..BeadsSyncOptions::default()
+                }),
+                Err(BeadsError::Config(_))
+            ));
+        }
+        fs::write(
+            repo.beads_dir().join("config.yaml"),
+            "sync-branch: refs/tags/v9.9\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            repo.sync(&BeadsSyncOptions::default()),
+            Err(BeadsError::Config(_))
+        ));
+
+        // Hostile `sync-branch: main` targeting an existing remote branch with non-`.beads/`
+        // files MUST fail closed and leave `origin/main` completely untouched.
+        fs::write(repo.beads_dir().join("config.yaml"), "sync-branch: main\n").unwrap();
+        assert!(matches!(
+            repo.sync(&BeadsSyncOptions::default()),
+            Err(BeadsError::SyncFailed(_))
+        ));
+        assert_eq!(
+            git(&bare, &["rev-parse", "--verify", "refs/heads/main"]),
+            main_oid_before,
+            "sync must never wipe or advance a remote branch containing non-.beads files"
+        );
+        let main_tree = git(&bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        assert!(main_tree.contains("README.md"));
+
+        // Restore valid dedicated sync branch config before testing stderr credential redaction.
+        fs::write(
+            repo.beads_dir().join("config.yaml"),
+            "sync-branch: oms-beads\n",
+        )
+        .unwrap();
+
+        // Real `git fetch` failures against credential-bearing URLs must never leak the embedded
+        // token in `BeadsError::SyncFailed` and must clean up ephemeral temp dirs cleanly.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let secret_token = "ghp_super_secret_beads_token_987654";
+        for (name, failing_url) in [
+            (
+                "redacted_https",
+                format!("https://{secret_token}@127.0.0.1:{closed_port}/org/repo.git"),
+            ),
+            (
+                "redacted_file",
+                format!("file://{secret_token}@localhost/nonexistent-oms-beads-repo.git"),
+            ),
+        ] {
+            git(&clone_a, &["remote", "add", name, &failing_url]);
+            let fetch_err = repo
+                .sync(&BeadsSyncOptions {
+                    remote: Some(name.to_owned()),
+                    ..BeadsSyncOptions::default()
+                })
+                .unwrap_err();
+            assert!(matches!(fetch_err, BeadsError::SyncFailed(_)));
+            let err_text = fetch_err.to_string();
+            assert!(
+                !err_text.contains(secret_token),
+                "git stderr leaked embedded URL token for `{name}`: {err_text}"
+            );
+        }
+
+        let leftover_sync_dirs: Vec<_> = fs::read_dir(repo.beads_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".oms-sync-")
+            })
+            .collect();
+        assert_eq!(leftover_sync_dirs.len(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn beads_confined_files_reject_symlinks_on_init_sync_config_import_and_recovery() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let victim_gitignore = outside_dir.join("victim-gitignore.txt");
+    let victim_config = outside_dir.join("victim-config.yaml");
+    let victim_issues = outside_dir.join("victim-issues.jsonl");
+    let victim_journal = outside_dir.join("victim-journal.json");
+    fs::write(&victim_gitignore, "original-outside-content\n").unwrap();
+    fs::write(&victim_config, "issue-prefix: leaked\n").unwrap();
+    fs::write(&victim_issues, "").unwrap();
+    fs::write(
+        &victim_journal,
+        json!({
+            "version": 1,
+            "generation": "0123456789abcdef0123456789abcdef",
+            "had_issues": false,
+            "had_memories": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Symlinked `.beads/.gitignore` fails closed during `initialize` without modifying target.
+    let ws_init = tmp.path().join("ws-init");
+    fs::create_dir_all(ws_init.join(".beads")).unwrap();
+    symlink(&victim_gitignore, ws_init.join(".beads").join(".gitignore")).unwrap();
+    assert!(matches!(
+        BeadsRepository::initialize(&ws_init, Some("sym")),
+        Err(BeadsError::Interchange(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(&victim_gitignore).unwrap(),
+        "original-outside-content\n",
+        "symlinked .beads/.gitignore must never modify external target files"
+    );
+
+    // Symlinked `.beads` directory itself fails closed during `initialize`.
+    let ws_dir_link = tmp.path().join("ws-dir-link");
+    fs::create_dir_all(&ws_dir_link).unwrap();
+    symlink(&outside_dir, ws_dir_link.join(".beads")).unwrap();
+    assert!(matches!(
+        BeadsRepository::initialize(&ws_dir_link, Some("sym")),
+        Err(BeadsError::Config(_))
+    ));
+
+    // Symlinked `.beads/config.yaml` fails closed in `load_beads_config`.
+    let ws_cfg = tmp.path().join("ws-cfg");
+    fs::create_dir_all(ws_cfg.join(".beads")).unwrap();
+    symlink(&victim_config, ws_cfg.join(".beads").join("config.yaml")).unwrap();
+    assert!(matches!(
+        load_beads_config(&ws_cfg.join(".beads")),
+        Err(BeadsError::Config(_))
+    ));
+
+    // Symlinked `.beads/.gitignore`, `issues.jsonl`, and recovery journal fail closed during
+    // `sync`, `import_jsonl_files`, `export_jsonl`, and `open`.
+    let (_bare, clone_a, _clone_b) = init_local_git_pair(&tmp.path().join("git-pair"));
+    {
+        let repo = BeadsRepository::initialize(&clone_a, Some("sym")).unwrap();
+        repo.create(CreateIssueInput::new("Confined issue", "alice"))
+            .unwrap();
+
+        // Replace `.beads/.gitignore` with a symlink -> `sync` fails closed and preserves victim.
+        let gitignore = repo.beads_dir().join(".gitignore");
+        fs::remove_file(&gitignore).unwrap();
+        symlink(&victim_gitignore, &gitignore).unwrap();
+        assert!(matches!(
+            repo.sync(&BeadsSyncOptions::default()),
+            Err(BeadsError::Interchange(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&victim_gitignore).unwrap(),
+            "original-outside-content\n"
+        );
+        fs::remove_file(&gitignore).unwrap();
+
+        // Symlinked `issues.jsonl` fails closed on both `import_jsonl_files` and `export_jsonl`.
+        let issues_jsonl = repo.beads_dir().join(BEADS_ISSUES_JSONL_FILE);
+        symlink(&victim_issues, &issues_jsonl).unwrap();
+        assert!(matches!(
+            repo.import_jsonl_files(),
+            Err(BeadsError::Interchange(_))
+        ));
+        assert!(matches!(
+            repo.export_jsonl(),
+            Err(BeadsError::Interchange(_))
+        ));
+        assert_eq!(fs::read_to_string(&victim_issues).unwrap(), "");
+        fs::remove_file(&issues_jsonl).unwrap();
+
+        // Symlinked interchange journal fails closed when reopening the repository.
+        symlink(
+            &victim_journal,
+            repo.beads_dir().join(BEADS_INTERCHANGE_JOURNAL_FILE),
+        )
+        .unwrap();
+        drop(repo);
+        assert!(matches!(
+            BeadsRepository::open(&clone_a),
+            Err(BeadsError::Interchange(_))
+        ));
+    }
+}
+
+#[test]
+fn tripcode_budgets_govern_inbox_mutations_and_zero_epoch_rate_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now_ms = Arc::new(AtomicU64::new(0));
+    let clock_ref = Arc::clone(&now_ms);
+
+    let mod_creds = AgentCredentials::from_seed("janny", "inbox-budget-mod").unwrap();
+    let worker = AgentCredentials::from_seed("worker", "inbox-budget-worker").unwrap();
+    let mod_auth: AgentAuth = mod_creds.clone().into();
+    let worker_auth: AgentAuth = worker.clone().into();
+
+    {
+        let cfg = BoardStoreConfig::for_workspace(tmp.path())
+            .with_moderator(&mod_creds)
+            .with_rate_limit(2, 10_000)
+            .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+        let store = BoardStore::open(cfg).unwrap();
+        let thread = store.new_thread(&mod_auth, "Zero clock & inbox").unwrap();
+        let mention_post = store
+            .post(
+                &mod_auth,
+                PostRequest::new(
+                    thread.id,
+                    PostType::Info,
+                    format!("Ping @{} check this", worker.handle()),
+                ),
+            )
+            .unwrap();
+
+        // At `now_ms == 0` (< `window_ms`), rate events must NOT be purged as expired.
+        store
+            .post(
+                &worker_auth,
+                PostRequest::new(thread.id, PostType::Info, "Zero-epoch post one"),
+            )
+            .unwrap();
+        store
+            .post(
+                &worker_auth,
+                PostRequest::new(thread.id, PostType::Info, "Zero-epoch post two"),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .tripcode_budget(worker.handle())
+                .unwrap()
+                .used_in_window,
+            2
+        );
+
+        let wm_before_throttle = store.current_watermark().unwrap();
+        assert!(matches!(
+            store.post(
+                &worker_auth,
+                PostRequest::new(thread.id, PostType::Info, "Zero-epoch post three"),
+            ),
+            Err(BoardError::RateLimitExceeded { limit: 2, .. })
+        ));
+        assert!(matches!(
+            store.watch(&worker_auth, WatchKind::Thread, thread.id),
+            Err(BoardError::RateLimitExceeded { limit: 2, .. })
+        ));
+        assert!(matches!(
+            store.ack(&worker_auth, &[mention_post.id], None),
+            Err(BoardError::RateLimitExceeded { limit: 2, .. })
+        ));
+        assert!(matches!(
+            store.unwatch(&worker_auth, WatchKind::Thread, thread.id),
+            Err(BoardError::RateLimitExceeded { limit: 2, .. })
+        ));
+        assert_eq!(store.current_watermark().unwrap(), wm_before_throttle);
+
+        // Halfway through the window (`now_ms = 5_000 < window_ms`), events at 0 are still active.
+        now_ms.store(5_000, Ordering::SeqCst);
+        assert_eq!(
+            store
+                .tripcode_budget(worker.handle())
+                .unwrap()
+                .used_in_window,
+            2
+        );
+        assert!(matches!(
+            store.watch(&worker_auth, WatchKind::Thread, thread.id),
+            Err(BoardError::RateLimitExceeded { limit: 2, .. })
+        ));
+
+        // Once `now_ms == window_ms`, the window expires cleanly.
+        now_ms.store(10_000, Ordering::SeqCst);
+        assert_eq!(
+            store
+                .tripcode_budget(worker.handle())
+                .unwrap()
+                .used_in_window,
+            0
+        );
+
+        // Finite budget of 3 is consumed by `watch`, `ack`, and `unwatch`, then blocks further
+        // inbox mutations without advancing watermark.
+        store
+            .set_tripcode_budget(&mod_auth, worker.handle(), 50, 10_000, Some(3))
+            .unwrap();
+
+        store
+            .watch(&worker_auth, WatchKind::Thread, thread.id)
+            .unwrap();
+        assert_eq!(
+            store
+                .tripcode_budget(worker.handle())
+                .unwrap()
+                .remaining_budget,
+            Some(2)
+        );
+        store.ack(&worker_auth, &[mention_post.id], None).unwrap();
+        assert_eq!(
+            store
+                .tripcode_budget(worker.handle())
+                .unwrap()
+                .remaining_budget,
+            Some(1)
+        );
+        store
+            .unwatch(&worker_auth, WatchKind::Thread, thread.id)
+            .unwrap();
+        assert_eq!(
+            store
+                .tripcode_budget(worker.handle())
+                .unwrap()
+                .remaining_budget,
+            Some(0)
+        );
+
+        let wm_exhausted = store.current_watermark().unwrap();
+        assert!(matches!(
+            store.watch(&worker_auth, WatchKind::Thread, thread.id),
+            Err(BoardError::BudgetExhausted { .. })
+        ));
+        assert!(matches!(
+            store.unwatch(&worker_auth, WatchKind::Thread, thread.id),
+            Err(BoardError::BudgetExhausted { .. })
+        ));
+        assert!(matches!(
+            store.ack(&worker_auth, &[mention_post.id], None),
+            Err(BoardError::BudgetExhausted { .. })
+        ));
+        assert_eq!(store.current_watermark().unwrap(), wm_exhausted);
+    }
+}
+
+#[test]
+fn beads_interchange_merge_rejects_issue_revision_overflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    {
+        let repo = BeadsRepository::initialize(tmp.path(), Some("ovf")).unwrap();
+
+        let max_db_rev = u64::try_from(i64::MAX).unwrap();
+
+        // Incoming revision above `i64::MAX` fails closed immediately on import.
+        let above_i64_max = format!(
+            "{}\n",
+            json!({
+                "id": "ovf-1",
+                "rev": max_db_rev.checked_add(1).unwrap(),
+                "title": "Out-of-range revision",
+                "status": "open",
+                "priority": 2,
+                "issue_type": "task",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "updated_at": "2026-01-01T00:00:00.000Z"
+            })
+        );
+        assert!(matches!(
+            repo.merge_interchange(&above_i64_max, ""),
+            Err(BeadsError::Interchange(_))
+        ));
+
+        // Seed an issue right at `i64::MAX` revision.
+        let at_max = format!(
+            "{}\n",
+            json!({
+                "id": "ovf-2",
+                "rev": max_db_rev,
+                "title": "Max revision issue",
+                "status": "open",
+                "priority": 2,
+                "issue_type": "task",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "updated_at": "2026-01-02T00:00:00.000Z"
+            })
+        );
+        repo.merge_interchange(&at_max, "").unwrap();
+
+        // Older incoming edit at `rev == i64::MAX` loses LWW -> bumping past `i64::MAX` must error.
+        let older_losing = format!(
+            "{}\n",
+            json!({
+                "id": "ovf-2",
+                "rev": max_db_rev,
+                "title": "Stale competing edit",
+                "status": "open",
+                "priority": 2,
+                "issue_type": "task",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "updated_at": "2026-01-01T00:00:00.000Z"
+            })
+        );
+        assert!(matches!(
+            repo.merge_interchange(&older_losing, ""),
+            Err(BeadsError::Interchange(_))
+        ));
+
+        // Newer incoming edit with `rev <= local.rev (i64::MAX)` wins LWW -> bumping local.rev
+        // past `i64::MAX` must error rather than saturating.
+        let newer_winning = format!(
+            "{}\n",
+            json!({
+                "id": "ovf-2",
+                "rev": 10,
+                "title": "Newer winning edit",
+                "status": "open",
+                "priority": 2,
+                "issue_type": "task",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "updated_at": "2026-01-03T00:00:00.000Z"
+            })
+        );
+        assert!(matches!(
+            repo.merge_interchange(&newer_winning, ""),
+            Err(BeadsError::Interchange(_))
+        ));
     }
 }
