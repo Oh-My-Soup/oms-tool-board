@@ -298,7 +298,7 @@ pub(super) fn resolve_remote_url(root: &Path, configured: &str) -> Result<String
             redact_url_credentials(trimmed)
         )));
     }
-    if trimmed.starts_with('~') || looks_like_scp_remote(trimmed) {
+    if trimmed.starts_with('~') || looks_like_scp_remote(trimmed) || is_unc_remote_path(trimmed) {
         return Ok(trimmed.to_owned());
     }
     let candidate = Path::new(trimmed);
@@ -314,11 +314,94 @@ pub(super) fn resolve_remote_url(root: &Path, configured: &str) -> Result<String
 }
 
 pub(super) fn is_network_remote_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("file://") {
+    let trimmed = url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            return !is_local_file_url_authority_and_path(rest);
+        }
+        return true;
+    }
+    is_unc_remote_path(trimmed) || looks_like_scp_remote(trimmed)
+}
+
+/// Returns `true` only for strictly local `file:` URLs (`file:///...` or `file://localhost/...`)
+/// whose path portion does not smuggle a UNC/network share (`file:////host/share`,
+/// `file:///\\host\share`, `file://attacker.example/share/...`).
+fn is_local_file_url_authority_and_path(after_scheme: &str) -> bool {
+    if after_scheme.is_empty() {
         return false;
     }
-    lower.contains("://") || looks_like_scp_remote(url.trim())
+    if let Some(after_slash) = after_scheme.strip_prefix('/') {
+        // `file:///local/path` or `file:///C:/local/path`; reject `file:////host/share` or
+        // `file:///\\host\share`.
+        return !after_slash.is_empty()
+            && !after_slash.starts_with('/')
+            && !after_slash.starts_with('\\');
+    }
+    let Some(sep_idx) = after_scheme.find(['/', '\\']) else {
+        return false;
+    };
+    let Some(authority) = after_scheme.get(..sep_idx) else {
+        return false;
+    };
+    let Some(path_tail) = after_scheme.get(sep_idx.saturating_add(1)..) else {
+        return false;
+    };
+    authority.eq_ignore_ascii_case("localhost")
+        && !path_tail.is_empty()
+        && !path_tail.starts_with('/')
+        && !path_tail.starts_with('\\')
+}
+
+/// Returns `true` for Windows UNC paths (`\\host\share`, `\\?\UNC\host\share`, `/\host\share`,
+/// `\/host/share`) and POSIX-style UNC paths (`//host/share`, `//?/UNC/host/share`) while
+/// allowing genuine local Windows verbatim drive paths (`\\?\C:\...`) and POSIX local paths
+/// (`/tmp/...`, `///tmp/...`).
+fn is_unc_remote_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let Some(&second) = bytes.get(1) else {
+        return false;
+    };
+    let is_sep = |byte: u8| byte == b'/' || byte == b'\\';
+    if !(is_sep(first) && is_sep(second)) {
+        return false;
+    }
+
+    let rest = raw.get(2..).unwrap_or("");
+    // Three or more leading forward slashes (`///tmp/repo.git`) normalize to POSIX `/` local
+    // paths unless immediately followed by a backslash.
+    if first == b'/' && second == b'/' && rest.starts_with('/') {
+        return false;
+    }
+
+    // Check Windows device/verbatim namespaces (`\\?\...`, `\\.\...`, `//?/...`, `//./...`).
+    if let Some(after_ns) = rest
+        .strip_prefix("?\\")
+        .or_else(|| rest.strip_prefix("?/"))
+        .or_else(|| rest.strip_prefix(".\\"))
+        .or_else(|| rest.strip_prefix("./"))
+    {
+        if after_ns.len() >= 4
+            && after_ns
+                .get(..3)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("unc"))
+            && after_ns.as_bytes().get(3).is_some_and(|&sep| is_sep(sep))
+        {
+            return true;
+        }
+        // Verbatim local drive path (`\\?\C:\repo.git` or `//?/C:/repo.git`) is local.
+        if matches!(
+            after_ns.as_bytes(),
+            [drive, b':', sep, ..] if drive.is_ascii_alphabetic() && is_sep(*sep)
+        ) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn looks_like_scp_remote(url: &str) -> bool {
@@ -561,5 +644,57 @@ mod tests {
                 .any(|(key, val)| *key == "GIT_ALLOW_PROTOCOL" && val.is_none()),
             "GIT_ALLOW_PROTOCOL must be explicitly scrubbed from spawned git commands"
         );
+    }
+
+    #[test]
+    fn network_remote_classification_flags_remote_file_urls_and_unc_paths_while_allowing_local_files()
+     {
+        let root = Path::new("/tmp/workspace");
+
+        for network_url in [
+            "file://attacker.example/share/repo.git",
+            "FILE://attacker.example/share/repo.git",
+            "file://10.0.0.1/share/repo.git",
+            "file:////attacker.example/share/repo.git",
+            r"file:///\\attacker.example\share\repo.git",
+            "file://localhost//attacker.example/share/repo.git",
+            r"file://localhost/\attacker.example\share\repo.git",
+            r"\\attacker.example\share\repo.git",
+            "//attacker.example/share/repo.git",
+            r"\\?\UNC\attacker.example\share\repo.git",
+            "//?/UNC/attacker.example/share/repo.git",
+            r"/\attacker.example\share\repo.git",
+            r"\/attacker.example/share/repo.git",
+            "https://github.com/org/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "git://example.com/org/repo.git",
+            "git@github.com:org/repo.git",
+        ] {
+            assert!(
+                is_network_remote_url(network_url),
+                "expected `{network_url}` to be classified as a network remote"
+            );
+            let resolved = resolve_remote_url(root, network_url).unwrap();
+            assert!(
+                is_network_remote_url(&resolved),
+                "resolved `{resolved}` from `{network_url}` must stay classified as a network remote"
+            );
+        }
+
+        for local_url in [
+            "file:///tmp/repo.git",
+            "file:///C:/repo.git",
+            "file://localhost/tmp/repo.git",
+            "file://LOCALHOST/tmp/repo.git",
+            "/tmp/repo.git",
+            "///tmp/repo.git",
+            "../bare.git",
+            r"\\?\C:\Users\me\repo.git",
+        ] {
+            assert!(
+                !is_network_remote_url(local_url),
+                "expected `{local_url}` to be classified as a local remote"
+            );
+        }
     }
 }

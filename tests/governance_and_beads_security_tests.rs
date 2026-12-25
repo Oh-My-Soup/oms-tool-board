@@ -22,13 +22,13 @@ use oms_sdk::{
 use oms_tool_board::{
     AgentAuth, AgentCredentials, AgentPerm, BEADS_DATABASE_FILE, BEADS_GIT_PROGRAM_HANDLE,
     BEADS_INTERCHANGE_JOURNAL_FILE, BEADS_ISSUES_JSONL_FILE, BEADS_MEMORIES_JSONL_FILE,
-    BEADS_TOOL_ID, BeadsError, BeadsInterchangeSnapshot, BeadsRepository, BeadsSyncOptions,
-    BeadsToolExecutor, BoardError, BoardKind, BoardSearchQuery, BoardStore, BoardStoreConfig,
-    BoardWriteGuard, ConcernEnforcementMode, CreateIssueInput, MAX_RATE_LIMIT_EVENTS_PER_AGENT,
-    MemoryRecallQuery, PostRequest, PostType, SearchKind, SignedRequestBinding, ToolExecutor,
-    VoteDirection, VoteRequest, WORKSPACE_ROOT_HANDLE, WatchKind, WriteBlockReason,
-    WriteGuardOutcome, discover_beads_init_root, discover_beads_root, load_beads_config,
-    module_manifest_toml,
+    BEADS_TOOL_ID, BOARD_TOOL_ID, BeadsError, BeadsInterchangeSnapshot, BeadsRepository,
+    BeadsSyncOptions, BeadsToolExecutor, BoardError, BoardKind, BoardSearchQuery, BoardStore,
+    BoardStoreConfig, BoardToolExecutor, BoardWriteGuard, ConcernEnforcementMode, CreateIssueInput,
+    MAX_RATE_LIMIT_EVENTS_PER_AGENT, MemoryRecallQuery, PostRequest, PostType, SearchKind,
+    SignedRequestBinding, ToolExecutor, VoteDirection, VoteRequest, WORKSPACE_ROOT_HANDLE,
+    WatchKind, WriteBlockReason, WriteGuardOutcome, discover_beads_init_root, discover_beads_root,
+    load_beads_config, module_manifest_toml,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -2680,5 +2680,865 @@ fn beads_repository_initialize_and_open_reject_symlinked_sqlite_database_and_sid
             "external-sidecar-data\n"
         );
         fs::remove_file(&sidecar_path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn write_guard_blocks_dangling_symlinks_loops_and_workspace_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let child_ws = ws.join("child-board");
+    let sub_dir = ws.join("sub");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&child_ws).unwrap();
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_existing = outside_dir.join("existing.rs");
+    fs::write(&outside_existing, "pub fn outside() {}\n").unwrap();
+
+    let mod_creds = AgentCredentials::from_seed("janny", "symlink-guard-mod").unwrap();
+    let owner = AgentCredentials::from_seed("owner", "symlink-guard-owner").unwrap();
+    let attacker = AgentCredentials::from_seed("attacker", "symlink-guard-attacker").unwrap();
+    let mod_auth: AgentAuth = mod_creds.clone().into();
+    let owner_auth: AgentAuth = owner.clone().into();
+
+    let cfg = BoardStoreConfig::for_workspace(&ws).with_moderator(&mod_creds);
+    let store = BoardStore::open(cfg).unwrap();
+    let mounts = store.mount_table();
+    let child_board = mounts
+        .create_child_board(&owner_auth, 1, "child", Some(&child_ws))
+        .unwrap();
+
+    let root_thread = store.new_thread(&owner_auth, "Root governance").unwrap();
+    let child_thread = store
+        .new_thread_on_board(&owner_auth, child_board.id, "Child governance")
+        .unwrap();
+
+    // Protect `path:src` with DIBS, `path:halted_dir` with HALT, `path:review_dir` with CONCERN,
+    // and freeze `child_board` with a whole-board HALT.
+    let mut dibs = PostRequest::new(root_thread.id, PostType::Dibs, "Lock src");
+    dibs.symbol = Some("path:src".to_owned());
+    store.post(&owner_auth, dibs).unwrap();
+
+    let mut halt = PostRequest::new(root_thread.id, PostType::Halt, "Freeze halted_dir");
+    halt.symbol = Some("path:halted_dir".to_owned());
+    halt.reason = Some("Security freeze".to_owned());
+    store.post(&mod_auth, halt).unwrap();
+
+    let mut concern = PostRequest::new(root_thread.id, PostType::Concern, "Review required");
+    concern.symbol = Some("path:review_dir".to_owned());
+    concern.reason = Some("Needs RFC grant".to_owned());
+    store.post(&owner_auth, concern).unwrap();
+
+    let mut child_halt = PostRequest::new(child_thread.id, PostType::Halt, "Freeze child board");
+    child_halt.symbol = Some(format!("board:{}", child_board.id));
+    child_halt.reason = Some("Child incident".to_owned());
+    store.post(&mod_auth, child_halt).unwrap();
+
+    // Plant dangling symlinks (none of the target files exist yet).
+    let direct_link = ws.join("link");
+    symlink(ws.join("src").join("new_secret.rs"), &direct_link).unwrap();
+
+    let rel_link = ws.join("rel_link");
+    symlink(Path::new("src/new_secret.rs"), &rel_link).unwrap();
+
+    let up_link = sub_dir.join("up_link");
+    symlink(Path::new("../src/new_secret.rs"), &up_link).unwrap();
+
+    let chain_start = ws.join("hop1");
+    symlink(Path::new("hop2"), &chain_start).unwrap();
+    symlink(Path::new("halted_dir/new_frozen.rs"), ws.join("hop2")).unwrap();
+
+    let concern_link = ws.join("concern_link");
+    symlink(Path::new("review_dir/new_reviewed.rs"), &concern_link).unwrap();
+
+    let child_link = ws.join("to_child");
+    symlink(child_ws.join("new_child.rs"), &child_link).unwrap();
+
+    let loop_a = ws.join("loop_a");
+    let loop_b = ws.join("loop_b");
+    symlink(Path::new("loop_b"), &loop_a).unwrap();
+    symlink(Path::new("loop_a"), &loop_b).unwrap();
+
+    let escape_dangling = ws.join("escape_missing");
+    symlink(outside_dir.join("new_victim.rs"), &escape_dangling).unwrap();
+
+    let escape_existing = ws.join("escape_existing");
+    symlink(&outside_existing, &escape_existing).unwrap();
+
+    let guard = BoardWriteGuard::new(store.clone());
+    let strict_guard =
+        BoardWriteGuard::new(store.clone()).with_concern_mode(ConcernEnforcementMode::RequireGrant);
+
+    // 1. Direct, relative, and parent-traversing dangling symlinks into DIBS-locked `path:src`
+    //    must resolve to `path:src/new_secret.rs` and deny writes.
+    for target in [
+        direct_link.as_path(),
+        Path::new("link"),
+        rel_link.as_path(),
+        Path::new("rel_link"),
+        up_link.as_path(),
+        Path::new("sub/up_link"),
+    ] {
+        let decision = guard.may_write(target, attacker.handle()).unwrap();
+        assert_eq!(decision.outcome, WriteGuardOutcome::Deny, "{target:?}");
+        assert!(!decision.is_allowed(), "{target:?}");
+        assert_eq!(decision.target_scope, "path:src/new_secret.rs");
+        assert!(
+            decision
+                .block_reasons
+                .iter()
+                .any(|reason| matches!(reason, WriteBlockReason::BlockedByDibs { .. })),
+            "expected BlockedByDibs for {target:?}, got {:?}",
+            decision.block_reasons
+        );
+    }
+
+    // Authenticated guard path also blocks dangling symlinks.
+    let seq = store.next_signed_seq(&attacker.public_key_hex()).unwrap();
+    let link_str = direct_link.to_string_lossy().into_owned();
+    let signed_auth = attacker
+        .sign_request(
+            store.instance_id(),
+            seq,
+            &SignedRequestBinding::write_guard_may_write(&link_str).unwrap(),
+        )
+        .unwrap();
+    let authed_decision = guard
+        .may_write_authenticated(&direct_link, &signed_auth)
+        .unwrap();
+    assert!(authed_decision.is_denied());
+    assert_eq!(authed_decision.target_scope, "path:src/new_secret.rs");
+
+    // 2. Chained dangling symlink into HALTed directory hits hard stop.
+    let chained = guard.may_write(&chain_start, attacker.handle()).unwrap();
+    assert_eq!(chained.outcome, WriteGuardOutcome::Deny);
+    assert!(chained.is_hard_stop());
+    assert_eq!(chained.target_scope, "path:halted_dir/new_frozen.rs");
+
+    // 3. Dangling symlink into CONCERN-held directory blocks under RequireGrant.
+    let concerned = strict_guard
+        .may_write(&concern_link, attacker.handle())
+        .unwrap();
+    assert_eq!(concerned.outcome, WriteGuardOutcome::Deny);
+    assert_eq!(concerned.target_scope, "path:review_dir/new_reviewed.rs");
+    assert!(
+        concerned
+            .block_reasons
+            .iter()
+            .any(|reason| matches!(reason, WriteBlockReason::BlockedByConcern { .. }))
+    );
+
+    // 4. Dangling symlink targeting a HALTed child board resolves onto that child board and denies.
+    let child_decision = guard.may_write(&child_link, attacker.handle()).unwrap();
+    assert_eq!(child_decision.outcome, WriteGuardOutcome::Deny);
+    assert!(child_decision.is_hard_stop());
+    assert_eq!(child_decision.board_id, child_board.id);
+    assert_eq!(child_decision.target_scope, "path:new_child.rs");
+
+    // 5. Symlink loops fail closed.
+    assert!(guard.may_write(&loop_a, attacker.handle()).is_err());
+    assert!(guard.may_write("loop_a", attacker.handle()).is_err());
+    assert!(
+        guard
+            .may_write(loop_a.join("nested.rs"), attacker.handle())
+            .is_err()
+    );
+
+    // 6. Symlinks escaping the mounted workspace (dangling or existing) fail closed.
+    for escape in [
+        escape_dangling.as_path(),
+        Path::new("escape_missing"),
+        escape_existing.as_path(),
+        Path::new("escape_existing"),
+    ] {
+        assert!(
+            matches!(
+                guard.may_write(escape, attacker.handle()),
+                Err(BoardError::InvalidArgument(_))
+            ),
+            "workspace-escaping symlink {escape:?} must fail closed"
+        );
+    }
+}
+
+#[test]
+fn unhalt_enforces_directional_board_containment_and_board_scoped_path_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mod_creds = AgentCredentials::from_seed("janny", "unhalt-scope-mod").unwrap();
+    let worker = AgentCredentials::from_seed("worker", "unhalt-scope-worker").unwrap();
+    let mod_auth: AgentAuth = mod_creds.clone().into();
+    let worker_auth: AgentAuth = worker.clone().into();
+
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
+    let board2 = store
+        .create_board(&mod_auth, "sub-board-2", "Sub Board 2")
+        .unwrap();
+    let t1 = store.new_thread(&mod_auth, "Board 1 ops").unwrap();
+    let t2 = store
+        .new_thread_on_board(&mod_auth, board2, "Board 2 ops")
+        .unwrap();
+
+    // (a) Global `HALT board:*` must NOT be cleared by `UNHALT board:2`.
+    let mut global_halt = PostRequest::new(t1.id, PostType::Halt, "Global emergency freeze");
+    global_halt.symbol = Some("board:*".to_owned());
+    global_halt.reason = Some("Global incident".to_owned());
+    store.post(&mod_auth, global_halt).unwrap();
+
+    let mut unhalt_b2 = PostRequest::new(t2.id, PostType::Unhalt, "Attempt narrow board:2 unhalt");
+    unhalt_b2.target = Some(format!("board:{board2}"));
+    store.post(&mod_auth, unhalt_b2).unwrap();
+
+    let turf_after_b2 = store.turf(None).unwrap();
+    assert!(
+        turf_after_b2
+            .halts
+            .iter()
+            .any(|halt| halt.scope == "board:*"),
+        "UNHALT board:2 must never deactivate a global board:* HALT"
+    );
+    assert!(
+        !store
+            .may_write(&worker_auth, "path:src/app.rs")
+            .unwrap()
+            .allowed,
+        "board 1 must remain halted while global board:* HALT is active"
+    );
+    assert!(
+        !store
+            .may_write_on_board(&worker_auth, board2, "path:src/sub.rs")
+            .unwrap()
+            .allowed,
+        "board 2 must remain halted while global board:* HALT is active"
+    );
+
+    // Explicit `UNHALT board:*` lifts the global HALT cleanly.
+    let mut unhalt_global = PostRequest::new(t1.id, PostType::Unhalt, "Lift global freeze");
+    unhalt_global.target = Some("board:*".to_owned());
+    store.post(&mod_auth, unhalt_global).unwrap();
+    assert_eq!(store.turf(None).unwrap().halts.len(), 0);
+    assert!(
+        store
+            .may_write(&worker_auth, "path:src/app.rs")
+            .unwrap()
+            .allowed
+    );
+
+    // `UNHALT board:2` lifts board 2's own HALT without clearing sibling board 3's HALT or
+    // ancestor board 1's HALT.
+    let board3 = store
+        .create_board(&mod_auth, "sub-board-3", "Sub Board 3")
+        .unwrap();
+    let t3 = store
+        .new_thread_on_board(&mod_auth, board3, "Board 3 ops")
+        .unwrap();
+
+    let mut halt_b2 = PostRequest::new(t2.id, PostType::Halt, "Freeze board 2");
+    halt_b2.symbol = Some(format!("board:{board2}"));
+    store.post(&mod_auth, halt_b2).unwrap();
+
+    let mut halt_b3 = PostRequest::new(t3.id, PostType::Halt, "Freeze board 3");
+    halt_b3.symbol = Some(format!("board:{board3}"));
+    store.post(&mod_auth, halt_b3).unwrap();
+
+    let mut lift_b2 = PostRequest::new(t2.id, PostType::Unhalt, "Lift board 2");
+    lift_b2.target = Some(format!("board:{board2}"));
+    store.post(&mod_auth, lift_b2).unwrap();
+
+    assert!(
+        store
+            .may_write_on_board(&worker_auth, board2, "path:src/sub.rs")
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !store
+            .may_write_on_board(&worker_auth, board3, "path:src/sub3.rs")
+            .unwrap()
+            .allowed,
+        "UNHALT board:2 must not clear sibling board 3's HALT"
+    );
+
+    let mut lift_b3 = PostRequest::new(t3.id, PostType::Unhalt, "Lift board 3");
+    lift_b3.target = Some(format!("board:{board3}"));
+    store.post(&mod_auth, lift_b3).unwrap();
+
+    // Also verify `UNHALT board:2` never clears ancestor `board:1`'s HALT.
+    let mut halt_b1 = PostRequest::new(t1.id, PostType::Halt, "Freeze board 1");
+    halt_b1.symbol = Some("board:1".to_owned());
+    store.post(&mod_auth, halt_b1).unwrap();
+
+    let mut attempt_lift_b2 = PostRequest::new(t2.id, PostType::Unhalt, "Unhalt board 2 only");
+    attempt_lift_b2.target = Some(format!("board:{board2}"));
+    store.post(&mod_auth, attempt_lift_b2).unwrap();
+
+    assert!(
+        store
+            .turf(None)
+            .unwrap()
+            .halts
+            .iter()
+            .any(|halt| halt.scope == "board:1"),
+        "UNHALT board:2 must not clear ancestor board:1 HALT"
+    );
+    assert!(
+        !store
+            .may_write(&worker_auth, "path:src/app.rs")
+            .unwrap()
+            .allowed
+    );
+
+    let mut lift_b1 = PostRequest::new(t1.id, PostType::Unhalt, "Lift board 1");
+    lift_b1.target = Some("board:1".to_owned());
+    store.post(&mod_auth, lift_b1).unwrap();
+
+    // (b) `HALT path:src/auth.rs` on board 1 must NOT be cleared by `UNHALT path:src/auth.rs` on board 2.
+    let mut halt_b1_path = PostRequest::new(t1.id, PostType::Halt, "Freeze auth on board 1");
+    halt_b1_path.symbol = Some("path:src/auth.rs".to_owned());
+    store.post(&mod_auth, halt_b1_path).unwrap();
+
+    let mut halt_b2_path = PostRequest::new(t2.id, PostType::Halt, "Freeze auth on board 2");
+    halt_b2_path.symbol = Some("path:src/auth.rs".to_owned());
+    store.post(&mod_auth, halt_b2_path).unwrap();
+
+    let mut unhalt_b2_path = PostRequest::new(t2.id, PostType::Unhalt, "Unhalt auth on board 2");
+    unhalt_b2_path.symbol = Some("path:src/auth.rs".to_owned());
+    store.post(&mod_auth, unhalt_b2_path).unwrap();
+
+    assert!(
+        store
+            .may_write_on_board(&worker_auth, board2, "path:src/auth.rs")
+            .unwrap()
+            .allowed,
+        "board 2 path HALT should be lifted by UNHALT on board 2"
+    );
+    let b1_decision = store.may_write(&worker_auth, "path:src/auth.rs").unwrap();
+    assert!(
+        !b1_decision.allowed,
+        "UNHALT path:src/auth.rs on board 2 must never clear board 1's HALT"
+    );
+    assert!(
+        b1_decision
+            .block_reasons
+            .iter()
+            .any(|reason| matches!(reason, WriteBlockReason::BlockedByHalt { .. }))
+    );
+}
+
+#[tokio::test]
+async fn banned_and_read_revoked_agents_are_denied_all_authenticated_read_operations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mod_creds = AgentCredentials::from_seed("janny", "read-enforce-mod").unwrap();
+    let revoked = AgentCredentials::from_seed("revoked", "read-enforce-revoked").unwrap();
+    let banned = AgentCredentials::from_seed("banned", "read-enforce-banned").unwrap();
+    let reader = AgentCredentials::from_seed("reader", "read-enforce-reader").unwrap();
+
+    let mod_auth: AgentAuth = mod_creds.clone().into();
+    let revoked_auth: AgentAuth = revoked.clone().into();
+    let banned_auth: AgentAuth = banned.clone().into();
+    let reader_auth: AgentAuth = reader.clone().into();
+
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
+    let tool = BoardToolExecutor::new(store.clone());
+
+    // Register agents before revoking permissions / banning.
+    let _ = store.whoami(&revoked_auth).unwrap();
+    let _ = store.whoami(&banned_auth).unwrap();
+    let _ = store.whoami(&reader_auth).unwrap();
+
+    let thread = store.new_thread(&mod_auth, "Sensitive governance").unwrap();
+    let mut seed_post = PostRequest::new(
+        thread.id,
+        PostType::Pitfall,
+        format!(
+            "Internal finding mentioning @{} and @{}",
+            revoked.handle(),
+            banned.handle()
+        ),
+    );
+    seed_post.claim = Some("Internal secret architecture invariant".to_owned());
+    seed_post.scope = vec!["path:src/secret.rs".to_owned()];
+    seed_post.error_signatures = vec!["ERR_PRIVATE_99".to_owned()];
+    let posted = store.post(&mod_auth, seed_post).unwrap();
+    let claim_id = posted.claim_id.unwrap();
+
+    // Place a HALT so we can also confirm banned `may_write` does not leak HALT details.
+    let mut halt = PostRequest::new(thread.id, PostType::Halt, "Sensitive halt");
+    halt.symbol = Some("path:src/secret.rs".to_owned());
+    halt.reason = Some("Classified incident details".to_owned());
+    store.post(&mod_auth, halt).unwrap();
+
+    // Strip all permissions (including `Read`) from `revoked` via CHMOD.
+    let mut chmod = PostRequest::new(thread.id, PostType::Chmod, "Revoke read access");
+    chmod.target = Some(revoked.handle().to_owned());
+    chmod.perms = Some(vec![]);
+    store.post(&mod_auth, chmod).unwrap();
+
+    // Ban `banned` via BAN.
+    let mut ban = PostRequest::new(thread.id, PostType::Ban, "Ban actor");
+    ban.target = Some(banned.handle().to_owned());
+    ban.reason = Some("Policy violation".to_owned());
+    store.post(&mod_auth, ban).unwrap();
+
+    // Direct `BoardStore` read APIs reject both revoked and banned agents with PermissionDenied.
+    for (label, auth) in [("revoked", &revoked_auth), ("banned", &banned_auth)] {
+        assert!(
+            matches!(store.whoami(auth), Err(BoardError::PermissionDenied(_))),
+            "{label} agent must be denied whoami"
+        );
+        assert!(
+            matches!(
+                store.inbox(auth, None, 50, 0),
+                Err(BoardError::PermissionDenied(_))
+            ),
+            "{label} agent must be denied inbox"
+        );
+        assert!(
+            matches!(
+                store.search_as(auth, &BoardSearchQuery::default()),
+                Err(BoardError::PermissionDenied(_))
+            ),
+            "{label} agent must be denied search_as"
+        );
+        assert!(
+            matches!(store.brief(auth, &[]), Err(BoardError::PermissionDenied(_))),
+            "{label} agent must be denied brief"
+        );
+    }
+
+    // `may_write` denies Read-revoked agents with PermissionDenied and returns an AgentBanned-only
+    // decision for banned agents without leaking active HALT reasons.
+    assert!(matches!(
+        store.may_write(&revoked_auth, "path:src/secret.rs"),
+        Err(BoardError::PermissionDenied(_))
+    ));
+    let banned_may_write = store.may_write(&banned_auth, "path:src/secret.rs").unwrap();
+    assert!(!banned_may_write.allowed);
+    assert_eq!(
+        banned_may_write.block_reasons,
+        vec![WriteBlockReason::AgentBanned {
+            handle: banned.handle().to_owned(),
+        }]
+    );
+    assert!(
+        banned_may_write
+            .reasons
+            .iter()
+            .all(|reason| !reason.contains("Classified incident details")),
+        "banned may_write must not leak HALT details"
+    );
+
+    // Every `BoardToolExecutor` read operation denies both Read-revoked and banned agents.
+    let read_ops: Vec<serde_json::Value> = vec![
+        json!({ "op": "whoami" }),
+        json!({ "op": "brief" }),
+        json!({ "op": "search", "query": "secret" }),
+        json!({ "op": "inbox" }),
+        json!({ "op": "threads" }),
+        json!({ "op": "thread", "id": thread.id }),
+        json!({ "op": "probe", "statement": "Internal secret" }),
+        json!({ "op": "claim", "id": claim_id }),
+        json!({ "op": "turf" }),
+        json!({ "op": "resolve_uri", "uri": format!("board://post/{}", posted.id) }),
+        json!({ "op": "list_grants" }),
+        json!({ "op": "karma" }),
+        json!({ "op": "list_subboards" }),
+        json!({ "op": "forum_feed" }),
+        json!({ "op": "thread_tree", "thread": thread.id }),
+        json!({ "op": "recall_memory", "error_signatures": ["ERR_PRIVATE_99"] }),
+    ];
+
+    let mut call_id = 10_u64;
+    for (label, creds) in [("revoked", &revoked), ("banned", &banned)] {
+        for base_args in &read_ops {
+            call_id += 1;
+            let seq = store.next_signed_seq(&creds.public_key_hex()).unwrap();
+            let signed_args = creds
+                .sign_tool_arguments(store.instance_id(), seq, base_args)
+                .unwrap();
+            let inv = ToolInvocation {
+                logical_call_id: LogicalCallId::new(call_id),
+                tool_id: BOARD_TOOL_ID.to_owned(),
+                arguments_json: signed_args,
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                turn_id: TurnId::initial(),
+                binding: None,
+                granted_capabilities: Vec::new(),
+            };
+            let res = tool.execute(inv, tool_ctx(call_id)).await;
+            assert!(
+                matches!(res, Err(SdkError::CapabilityDenied(_))),
+                "{label} agent must receive CapabilityDenied for {}, got {res:?}",
+                base_args["op"]
+            );
+        }
+    }
+
+    // Legitimate agent with `Read` permission still succeeds on board read operations.
+    let ok_seq = store.next_signed_seq(&reader.public_key_hex()).unwrap();
+    let ok_args = reader
+        .sign_tool_arguments(store.instance_id(), ok_seq, &json!({ "op": "threads" }))
+        .unwrap();
+    let ok_inv = ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id + 1),
+        tool_id: BOARD_TOOL_ID.to_owned(),
+        arguments_json: ok_args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    };
+    assert!(tool.execute(ok_inv, tool_ctx(call_id + 1)).await.is_ok());
+}
+
+#[test]
+fn purging_dismiss_debunk_restores_debunk_and_contested_claim_standing_when_last_dismissal_removed()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let mod_creds = AgentCredentials::from_seed("janny", "purge-dismiss-mod").unwrap();
+    let author = AgentCredentials::from_seed("author", "purge-dismiss-author").unwrap();
+    let challenger = AgentCredentials::from_seed("challenger", "purge-dismiss-challenger").unwrap();
+    let mod_auth: AgentAuth = mod_creds.clone().into();
+    let author_auth: AgentAuth = author.clone().into();
+    let challenger_auth: AgentAuth = challenger.clone().into();
+
+    let store =
+        BoardStore::open(BoardStoreConfig::for_workspace(tmp.path()).with_moderator(&mod_creds))
+            .unwrap();
+    let thread = store.new_thread(&author_auth, "Claim standing").unwrap();
+
+    // 1. Create claim and contest it with a DEBUNK.
+    let mut claim_req = PostRequest::new(thread.id, PostType::Info, "Benchmark evidence");
+    claim_req.claim = Some("WAL checkpoints never stall readers".to_owned());
+    claim_req.tier = Some(2);
+    let claim_id = store
+        .post(&author_auth, claim_req)
+        .unwrap()
+        .claim_id
+        .unwrap();
+
+    let mut debunk_req = PostRequest::new(thread.id, PostType::Debunk, "Counterexample trace");
+    debunk_req.target = Some(format!("claim:{claim_id}"));
+    let debunk_post = store.post(&challenger_auth, debunk_req).unwrap();
+
+    let contested_view = store.get_claim(claim_id).unwrap();
+    assert!(contested_view.claim.standing.contested);
+    assert!(!contested_view.debunks[0].dismissed);
+
+    // 2. Post two DISMISS-DEBUNK posts referencing the same DEBUNK.
+    let mut dismiss_one_req =
+        PostRequest::new(thread.id, PostType::DismissDebunk, "First dismissal");
+    dismiss_one_req.target_post_id = Some(debunk_post.id);
+    dismiss_one_req.reason = Some("Retracted initial trace".to_owned());
+    let dismiss_one = store.post(&challenger_auth, dismiss_one_req).unwrap();
+
+    let mut dismiss_two_req =
+        PostRequest::new(thread.id, PostType::DismissDebunk, "Second dismissal");
+    dismiss_two_req.target_post_id = Some(debunk_post.id);
+    dismiss_two_req.reason = Some("Moderator confirmation".to_owned());
+    let dismiss_two = store.post(&mod_auth, dismiss_two_req).unwrap();
+
+    let dismissed_view = store.get_claim(claim_id).unwrap();
+    assert!(!dismissed_view.claim.standing.contested);
+    assert!(dismissed_view.debunks[0].dismissed);
+
+    // 3. Purging only the first DISMISS-DEBUNK keeps `dismissed == true` and `contested == false`
+    //    while the second unpurged DISMISS-DEBUNK still exists.
+    let mut purge_one = PostRequest::new(thread.id, PostType::Purge, "Purge first dismissal");
+    purge_one.target_post_id = Some(dismiss_one.id);
+    purge_one.reason = Some("Duplicate dismissal".to_owned());
+    let signed_purge_one = sign_post(&store, &mod_creds, &purge_one);
+    store.post(&signed_purge_one, purge_one).unwrap();
+
+    let after_first_purge = store.get_claim(claim_id).unwrap();
+    assert!(
+        !after_first_purge.claim.standing.contested,
+        "claim must remain uncontested while another unpurged DISMISS-DEBUNK exists"
+    );
+    assert!(
+        after_first_purge.debunks[0].dismissed,
+        "debunk must remain dismissed while another unpurged DISMISS-DEBUNK exists"
+    );
+
+    // 4. Purging the final remaining DISMISS-DEBUNK restores `dismissed == false` and re-contests
+    //    the claim.
+    let mut purge_two = PostRequest::new(thread.id, PostType::Purge, "Purge second dismissal");
+    purge_two.target_post_id = Some(dismiss_two.id);
+    purge_two.reason = Some("Dismissal was invalid".to_owned());
+    let signed_purge_two = sign_post(&store, &mod_creds, &purge_two);
+    store.post(&signed_purge_two, purge_two).unwrap();
+
+    let after_second_purge = store.get_claim(claim_id).unwrap();
+    assert!(
+        !after_second_purge.debunks[0].dismissed,
+        "purging the last DISMISS-DEBUNK must restore posts.dismissed = 0"
+    );
+    assert!(
+        after_second_purge.claim.standing.contested,
+        "claim must return to contested == true once its debunk is no longer dismissed"
+    );
+}
+
+#[tokio::test]
+async fn beads_sync_blocks_remote_file_urls_and_unc_paths_when_network_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, clone_a, _clone_b) = init_local_git_pair(tmp.path());
+
+    let repo = BeadsRepository::initialize(&clone_a, Some("net")).unwrap();
+    repo.create(CreateIssueInput::new("Offline sync policy check", "alice"))
+        .unwrap();
+    drop(repo);
+
+    let executor = BeadsToolExecutor::new(&clone_a);
+    let no_network_caps = vec![CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![ResourceHandleId::new(BEADS_GIT_PROGRAM_HANDLE).unwrap()],
+        allow_network: false,
+    }];
+
+    // Remote-host `file://` URLs and UNC paths MUST be rejected when `allow_network == false`.
+    let blocked_remotes = [
+        "file://attacker.example/share/repo.git",
+        "file:////attacker.example/share/repo.git",
+        r"\\attacker.example\share\repo.git",
+        "//attacker.example/share/repo.git",
+        r"\\?\UNC\attacker.example\share\repo.git",
+    ];
+    for (idx, remote_url) in blocked_remotes.iter().enumerate() {
+        git(&clone_a, &["remote", "set-url", "origin", remote_url]);
+        let call_id = 100 + (idx as u64);
+        let inv = ToolInvocation {
+            logical_call_id: LogicalCallId::new(call_id),
+            tool_id: BEADS_TOOL_ID.to_owned(),
+            arguments_json: json!({ "op": "sync" }),
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::initial(),
+            binding: None,
+            granted_capabilities: no_network_caps.clone(),
+        };
+        let res = executor.execute(inv, tool_ctx(call_id)).await;
+        assert!(
+            matches!(res, Err(SdkError::CapabilityDenied(_))),
+            "remote `{remote_url}` must fail closed with CapabilityDenied when allow_network=false, got {res:?}"
+        );
+    }
+
+    // A remote-host `file://` configured only on `--push` also fails closed when `allow_network == false`.
+    let bare_local_str = bare.to_string_lossy().into_owned();
+    git(&clone_a, &["remote", "set-url", "origin", &bare_local_str]);
+    git(
+        &clone_a,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "file://attacker.example/share/push.git",
+        ],
+    );
+    let push_inv = ToolInvocation {
+        logical_call_id: LogicalCallId::new(200),
+        tool_id: BEADS_TOOL_ID.to_owned(),
+        arguments_json: json!({ "op": "sync" }),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: no_network_caps.clone(),
+    };
+    assert!(matches!(
+        executor.execute(push_inv, tool_ctx(200)).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Genuine local `file:///...` remote succeeds when `allow_network == false`.
+    let local_file_url = format!(
+        "file:///{}",
+        bare.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    git(
+        &clone_a,
+        &["remote", "set-url", "--push", "origin", &local_file_url],
+    );
+    git(&clone_a, &["remote", "set-url", "origin", &local_file_url]);
+    let local_inv = ToolInvocation {
+        logical_call_id: LogicalCallId::new(201),
+        tool_id: BEADS_TOOL_ID.to_owned(),
+        arguments_json: json!({ "op": "sync" }),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: no_network_caps,
+    };
+    assert!(
+        executor.execute(local_inv, tool_ctx(201)).await.is_ok(),
+        "genuine local file:/// remote must succeed when allow_network=false"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_open_rejects_beads_journal_symlink_and_board_store_symlink_confinement() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // (a) Beads rollback `-journal` symlink fails closed on both `open` and `initialize`
+    //     without touching the external target.
+    {
+        let ws = tmp.path().join("ws-beads-journal");
+        let db_path = {
+            let repo = BeadsRepository::initialize(&ws, Some("jrn")).unwrap();
+            repo.db_path().to_path_buf()
+        };
+        // Switch database to rollback journal mode so SQLite probes `-journal` on open/WAL switch.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = DELETE;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "delete");
+        }
+        let victim = outside_dir.join("beads-journal-victim");
+        fs::write(&victim, "untouched-journal-target\n").unwrap();
+        let journal_link = ws
+            .join(".beads")
+            .join(format!("{BEADS_DATABASE_FILE}-journal"));
+        symlink(&victim, &journal_link).unwrap();
+
+        assert!(matches!(
+            BeadsRepository::open(&ws),
+            Err(BeadsError::Config(_))
+        ));
+        assert!(matches!(
+            BeadsRepository::initialize(&ws, Some("jrn")),
+            Err(BeadsError::Config(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "untouched-journal-target\n",
+            "symlinked -journal sidecar must never touch external victim"
+        );
+    }
+
+    // (b) BoardStore::open rejects symlinked `.oms`, `.oms/board`, `board.sqlite`, and
+    //     `-wal`/`-shm`/`-journal` sidecars without creating or modifying external targets.
+    {
+        // 1. Symlinked `.oms` directory
+        let ws_oms = tmp.path().join("ws-board-oms-link");
+        let ext_oms = outside_dir.join("ext-oms");
+        fs::create_dir_all(&ws_oms).unwrap();
+        fs::create_dir_all(&ext_oms).unwrap();
+        symlink(&ext_oms, ws_oms.join(".oms")).unwrap();
+        assert!(matches!(
+            BoardStore::open(BoardStoreConfig::for_workspace(&ws_oms)),
+            Err(BoardError::InvalidArgument(_))
+        ));
+        assert!(!ext_oms.join("board").exists());
+
+        // 2. Symlinked `.oms/board` directory
+        let ws_board_dir = tmp.path().join("ws-board-dir-link");
+        let ext_board = outside_dir.join("ext-board");
+        fs::create_dir_all(ws_board_dir.join(".oms")).unwrap();
+        fs::create_dir_all(&ext_board).unwrap();
+        symlink(&ext_board, ws_board_dir.join(".oms").join("board")).unwrap();
+        assert!(matches!(
+            BoardStore::open(BoardStoreConfig::for_workspace(&ws_board_dir)),
+            Err(BoardError::InvalidArgument(_))
+        ));
+        assert!(!ext_board.join("board.sqlite").exists());
+
+        // 3. Dangling symlink at `.oms/board/board.sqlite`
+        let ws_db_dangling = tmp.path().join("ws-board-db-dangling");
+        let ext_missing = outside_dir.join("never-created-board.sqlite");
+        fs::create_dir_all(ws_db_dangling.join(".oms").join("board")).unwrap();
+        symlink(
+            &ext_missing,
+            ws_db_dangling
+                .join(".oms")
+                .join("board")
+                .join("board.sqlite"),
+        )
+        .unwrap();
+        assert!(matches!(
+            BoardStore::open(BoardStoreConfig::for_workspace(&ws_db_dangling)),
+            Err(BoardError::InvalidArgument(_))
+        ));
+        assert!(!ext_missing.exists());
+
+        // 4. Existing-target symlink at `.oms/board/board.sqlite`
+        let ws_db_existing = tmp.path().join("ws-board-db-existing");
+        let ext_existing = outside_dir.join("existing-victim.sqlite");
+        fs::write(&ext_existing, "do-not-overwrite\n").unwrap();
+        fs::create_dir_all(ws_db_existing.join(".oms").join("board")).unwrap();
+        symlink(
+            &ext_existing,
+            ws_db_existing
+                .join(".oms")
+                .join("board")
+                .join("board.sqlite"),
+        )
+        .unwrap();
+        assert!(matches!(
+            BoardStore::open(BoardStoreConfig::for_workspace(&ws_db_existing)),
+            Err(BoardError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&ext_existing).unwrap(),
+            "do-not-overwrite\n"
+        );
+
+        // 5. Symlinked `-wal`, `-shm`, and `-journal` sidecars for BoardStore
+        let ws_sidecar = tmp.path().join("ws-board-sidecars");
+        {
+            let store = BoardStore::open(BoardStoreConfig::for_workspace(&ws_sidecar)).unwrap();
+            drop(store);
+        }
+        let board_db = ws_sidecar.join(".oms").join("board").join("board.sqlite");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let victim = outside_dir.join(format!("board-victim{suffix}"));
+            fs::write(&victim, "external-board-sidecar\n").unwrap();
+            let sidecar_path = ws_sidecar
+                .join(".oms")
+                .join("board")
+                .join(format!("board.sqlite{suffix}"));
+            if fs::symlink_metadata(&sidecar_path).is_ok() {
+                fs::remove_file(&sidecar_path).unwrap();
+            }
+            symlink(&victim, &sidecar_path).unwrap();
+            assert!(
+                matches!(
+                    BoardStore::open(BoardStoreConfig::for_workspace(&ws_sidecar)),
+                    Err(BoardError::InvalidArgument(_))
+                ),
+                "BoardStore::open must reject symlinked `{suffix}` sidecar"
+            );
+            assert!(
+                matches!(
+                    BoardStore::open_path(&board_db),
+                    Err(BoardError::InvalidArgument(_))
+                ),
+                "BoardStore::open_path must reject symlinked `{suffix}` sidecar"
+            );
+            assert_eq!(
+                fs::read_to_string(&victim).unwrap(),
+                "external-board-sidecar\n"
+            );
+            fs::remove_file(&sidecar_path).unwrap();
+        }
     }
 }

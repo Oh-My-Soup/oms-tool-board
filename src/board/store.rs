@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeSet,
-    fs,
     path::{self, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -34,7 +33,10 @@ use crate::{
         },
         scope::normalize_scope,
     },
-    database::open_sqlite_wal,
+    database::{
+        SqlitePathCheckError, open_sqlite_wal, prepare_sqlite_parent_dirs,
+        validate_sqlite_db_and_sidecars,
+    },
 };
 
 /// Most scopes of one question about the board.
@@ -237,11 +239,9 @@ impl BoardStore {
                 "rate limit `window_ms` must be >= 1".into(),
             ));
         }
-        if let Some(parent) = config.db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        prepare_sqlite_parent_dirs(&config.db_path, config.workspace_root.as_deref())
+            .map_err(map_sqlite_path_error)?;
+        validate_sqlite_db_and_sidecars(&config.db_path, false).map_err(map_sqlite_path_error)?;
         let mut conn = open_sqlite_wal(&config.db_path)?;
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -512,7 +512,7 @@ impl BoardStore {
         Ok(out)
     }
 
-    pub(super) fn with_authenticated_read<T, F>(
+    pub(super) fn with_authenticated_agent<T, F>(
         &self,
         auth: AuthInput<'_>,
         binding: &SignedRequestBinding,
@@ -537,6 +537,27 @@ impl BoardStore {
         let out = operation(&tx, &agent, wm, now_ms)?;
         tx.commit()?;
         Ok(out)
+    }
+
+    pub(super) fn with_authenticated_read<T, F>(
+        &self,
+        auth: AuthInput<'_>,
+        binding: &SignedRequestBinding,
+        operation: F,
+    ) -> Result<T, BoardError>
+    where
+        F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64) -> Result<T, BoardError>,
+    {
+        self.with_authenticated_agent(auth, binding, |tx, agent, wm, now_ms| {
+            if agent.banned {
+                return Err(BoardError::PermissionDenied(format!(
+                    "agent `{}` is banned",
+                    agent.handle
+                )));
+            }
+            enforce_agent_perm(agent, AgentPerm::Read)?;
+            operation(tx, agent, wm, now_ms)
+        })
     }
 
     /// Read from one state of the board, even when another process writes at the same time.
@@ -852,6 +873,14 @@ pub(super) fn read_clock_watermark_conn(conn: &Connection) -> Result<u64, BoardE
         row.get(0)
     })?;
     u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
+}
+
+fn map_sqlite_path_error(err: SqlitePathCheckError) -> BoardError {
+    match err {
+        SqlitePathCheckError::NotFound => BoardError::NotFound("board database not found".into()),
+        SqlitePathCheckError::Rejected(msg) => BoardError::InvalidArgument(msg),
+        SqlitePathCheckError::Io(io_err) => BoardError::Io(io_err),
+    }
 }
 
 fn read_board_mounts(conn: &Connection, board_id: u64) -> Result<Vec<String>, BoardError> {

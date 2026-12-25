@@ -316,7 +316,11 @@ impl BeadsRepository {
         };
 
         if !allow_network
-            && (is_network_remote_url(&fetch_url)
+            && (is_network_remote_url(&configured_fetch_url)
+                || is_network_remote_url(&fetch_url)
+                || configured_push_urls
+                    .iter()
+                    .any(|url| is_network_remote_url(url))
                 || push_urls.iter().any(|url| is_network_remote_url(url)))
         {
             return Err(BeadsError::CapabilityDenied(format!(

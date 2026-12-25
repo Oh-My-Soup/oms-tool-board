@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
-    hierarchy::{find_mount_in_conn, relative_path_scope_in_conn},
+    hierarchy::{
+        MAX_BOARD_TREE_DEPTH, find_mount_in_conn, normalize_mount_key, path_is_same_or_under,
+        relative_path_scope_in_conn, resolve_dir,
+    },
     identity::{AgentAuth, SignedRequestBinding},
     moderation::{RfcGrant, find_active_grant_for_agent},
-    scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
+    scope::{normalize_scope, parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
     store::{BoardStore, read_clock_watermark_conn, read_u64},
     turf::{
         WriteBlockReason, build_kernel_governance_state, load_active_hold_rows, load_all_lock_rows,
@@ -241,9 +244,8 @@ impl BoardWriteGuard {
             return Ok((board_id, normalized));
         }
 
-        let resolved_candidate = if raw_path.is_absolute() || raw_path.has_root() {
-            Some(raw_path.to_path_buf())
-        } else {
+        let is_relative_to_workspace = !(raw_path.is_absolute() || raw_path.has_root());
+        let resolved_candidate = if is_relative_to_workspace {
             if raw_path
                 .components()
                 .any(|comp| matches!(comp, Component::ParentDir))
@@ -258,12 +260,52 @@ impl BoardWriteGuard {
                 .workspace_root
                 .as_deref()
                 .map(|root| root.join(raw_path))
+        } else {
+            Some(raw_path.to_path_buf())
         };
 
         if let Some(ref candidate) = resolved_candidate {
             if let Some((_mount_path, board_id)) = find_mount_in_conn(conn, candidate)? {
                 if let Some(scope) = relative_path_scope_in_conn(conn, board_id, candidate)? {
                     return Ok((board_id, scope));
+                }
+            }
+
+            if ancestor_has_mount(conn, candidate)? {
+                return Err(BoardError::InvalidArgument(format!(
+                    "path `{}` escapes mounted workspace via symlink or traversal",
+                    raw_path.display()
+                )));
+            }
+
+            if let Some(ws_root) = self.store.config().workspace_root.as_deref() {
+                let resolved_cand = resolve_dir(candidate)?;
+                let resolved_ws = resolve_dir(ws_root)?;
+                let cand_norm = normalize_mount_key(&resolved_cand);
+                let ws_norm = normalize_mount_key(&resolved_ws);
+                let started_in_ws =
+                    is_relative_to_workspace || ancestor_under_root(candidate, &ws_norm)?;
+                if started_in_ws {
+                    if !path_is_same_or_under(&cand_norm, &ws_norm) {
+                        return Err(BoardError::InvalidArgument(format!(
+                            "path `{}` escapes workspace root via symlink or traversal",
+                            raw_path.display()
+                        )));
+                    }
+                    if cand_norm == ws_norm {
+                        return Ok((1, "board:1".to_owned()));
+                    }
+                    let prefix = if ws_norm.ends_with('/') {
+                        ws_norm
+                    } else {
+                        format!("{ws_norm}/")
+                    };
+                    if let Some(rel) = cand_norm.strip_prefix(&prefix) {
+                        let clean_rel = rel.trim_matches('/');
+                        if !clean_rel.is_empty() {
+                            return Ok((1, normalize_scope(&format!("path:{clean_rel}"), None)?));
+                        }
+                    }
                 }
             }
         }
@@ -498,6 +540,44 @@ fn lookup_agent_flags_in_conn(
         Some((id, is_mod, banned)) => (Some(id), is_mod, banned),
         None => (None, false, false),
     })
+}
+
+fn ancestor_has_mount(conn: &Connection, candidate: &Path) -> Result<bool, BoardError> {
+    let mut current = candidate.parent();
+    for _ in 0..MAX_BOARD_TREE_DEPTH {
+        let Some(ancestor) = current else {
+            break;
+        };
+        if find_mount_in_conn(conn, ancestor)?.is_some() {
+            return Ok(true);
+        }
+        let next = ancestor.parent();
+        if next == Some(ancestor) {
+            break;
+        }
+        current = next;
+    }
+    Ok(false)
+}
+
+fn ancestor_under_root(candidate: &Path, ws_norm: &str) -> Result<bool, BoardError> {
+    let mut current = candidate.parent();
+    for _ in 0..MAX_BOARD_TREE_DEPTH {
+        let Some(ancestor) = current else {
+            break;
+        };
+        let resolved_ancestor = resolve_dir(ancestor)?;
+        let ancestor_norm = normalize_mount_key(&resolved_ancestor);
+        if path_is_same_or_under(&ancestor_norm, ws_norm) {
+            return Ok(true);
+        }
+        let next = ancestor.parent();
+        if next == Some(ancestor) {
+            break;
+        }
+        current = next;
+    }
+    Ok(false)
 }
 
 fn validate_caller_tripcode(raw: &str) -> Result<String, BoardError> {

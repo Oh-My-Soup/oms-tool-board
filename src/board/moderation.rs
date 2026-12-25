@@ -490,6 +490,22 @@ pub(super) fn apply_moderation_effects(
             }
             if target.post_type == PostType::DismissDebunk {
                 if let Some(debunk_pid) = target.target_id {
+                    let active_dismissals: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM posts
+                         WHERE post_type = 'DISMISS-DEBUNK'
+                           AND target_kind = 'post'
+                           AND target_id = ?1
+                           AND purged = 0
+                           AND obsoleted_by_id IS NULL",
+                        params![to_db(debunk_pid)],
+                        |row| row.get(0),
+                    )?;
+                    if active_dismissals == 0 {
+                        tx.execute(
+                            "UPDATE posts SET dismissed = 0 WHERE id = ?1",
+                            params![to_db(debunk_pid)],
+                        )?;
+                    }
                     let debunk_claim: Option<i64> = tx
                         .query_row(
                             "SELECT target_id FROM posts WHERE id = ?1 AND target_kind = 'claim'",

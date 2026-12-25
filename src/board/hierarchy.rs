@@ -13,15 +13,13 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 pub(super) use self::identity::canonical_mount_string;
+pub(in crate::board) use self::identity::{normalize_mount_key, resolve_dir};
+use self::uri::resolve_uri_in_conn;
 pub use self::{
     identity::{BoardIdentity, BoardKind, identify_board, normalize_remote_url},
     uri::{
         BoardUri, MAX_BOARD_URI_BYTES, ResolvedBoardUri, format_board_thread_uri, parse_board_uri,
     },
-};
-use self::{
-    identity::{normalize_mount_key, resolve_dir},
-    uri::resolve_uri_in_conn,
 };
 use crate::board::{
     error::BoardError,
@@ -602,7 +600,7 @@ pub(super) fn relative_path_scope_in_conn(
     Ok(Some(normalized))
 }
 
-fn path_is_same_or_under(target_norm: &str, mount_norm: &str) -> bool {
+pub(in crate::board) fn path_is_same_or_under(target_norm: &str, mount_norm: &str) -> bool {
     if target_norm == mount_norm {
         return true;
     }

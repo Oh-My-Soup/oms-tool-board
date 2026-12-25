@@ -17,7 +17,7 @@ use crate::board::{
         load_post_from_conn, parse_typed_numeric_ref,
     },
     post_type::PostType,
-    scope::{parse_board_scope_id, scopes_overlap_on_boards},
+    scope::{parse_board_scope_id, scope_covers_on_boards},
     store::{AgentRow, read_u64, to_db},
     supersession::{Supersedable, supersede},
     turf::{DEFAULT_DIBS_TTL_MS, load_active_halt_rows},
@@ -426,7 +426,7 @@ pub(super) fn apply_post_effects(
             } else if let Some(target_bid) = parse_board_scope_id(&unhalt_scope) {
                 let active_halts = load_active_halt_rows(tx)?;
                 for halt_row in active_halts {
-                    if scopes_overlap_on_boards(
+                    if scope_covers_on_boards(
                         &unhalt_scope,
                         target_bid,
                         &halt_row.view.scope,
@@ -446,8 +446,13 @@ pub(super) fn apply_post_effects(
             } else {
                 tx.execute(
                     "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                             WHERE active = 1 AND scope = ?3",
-                    params![agent.handle, i64::try_from(wm).unwrap_or(0), unhalt_scope,],
+                             WHERE active = 1 AND board_id = ?3 AND scope = ?4",
+                    params![
+                        agent.handle,
+                        i64::try_from(wm).unwrap_or(0),
+                        to_db(board_id),
+                        unhalt_scope,
+                    ],
                 )?;
             }
         }

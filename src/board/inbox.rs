@@ -84,7 +84,6 @@ impl BoardStore {
     ) -> Result<Vec<InboxItem>, BoardError> {
         let binding = SignedRequestBinding::inbox(up_to_watermark, limit, offset)?;
         self.with_authenticated_read(auth, &binding, |tx, agent, _wm, _now_ms| {
-            enforce_agent_perm(agent, AgentPerm::Read)?;
             load_inbox_for_agent(tx, agent, up_to_watermark, limit, offset)
         })
     }

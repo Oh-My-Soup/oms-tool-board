@@ -14,7 +14,7 @@ use crate::board::{
     error::BoardError,
     hierarchy::{board_ancestors_conn, load_alias_class_scopes},
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
-    moderation::find_active_grant_for_agent,
+    moderation::{AgentPerm, enforce_agent_perm, find_active_grant_for_agent},
     scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
     store::{BoardStore, read_clock_watermark_conn},
 };
@@ -174,16 +174,23 @@ impl BoardStore {
         let binding = SignedRequestBinding::may_write_on_board(board_id, raw_scope.as_ref())?;
         let target_scope = self.normalize_scope_str(raw_scope.as_ref())?;
         let effective_board_id = parse_board_scope_id(&target_scope).unwrap_or(board_id);
-        self.with_authenticated_read(auth, &binding, |tx, agent, wm, now_ms| {
+        self.with_authenticated_agent(auth, &binding, |tx, agent, wm, now_ms| {
             let mut block_reasons = Vec::new();
             let mut reasons = Vec::new();
 
             if agent.banned {
-                reasons.push(format!("Agent `{}` is banned.", agent.handle));
-                block_reasons.push(WriteBlockReason::AgentBanned {
-                    handle: agent.handle.clone(),
+                return Ok(MayWriteDecision {
+                    allowed: false,
+                    agent: agent.handle.clone(),
+                    target_scope,
+                    block_reasons: vec![WriteBlockReason::AgentBanned {
+                        handle: agent.handle.clone(),
+                    }],
+                    reasons: vec![format!("Agent `{}` is banned.", agent.handle)],
+                    watermark: wm,
                 });
             }
+            enforce_agent_perm(agent, AgentPerm::Read)?;
 
             // 1. Evaluate Verus-verified `BoardGovernanceState::evaluate_may_write` (Theorems 1 & 2),
             //    honoring symbol `alias_root` equivalence classes and ancestor-board HALTs.
@@ -327,18 +334,26 @@ impl BoardStore {
 
     /// `turf`: Inspect active/stale `DIBS` locks, `CONCERN` holds, active `HALT`s, and `RFC`s.
     pub fn turf(&self, filter_scopes: Option<&[String]>) -> Result<TurfView, BoardError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        self.turf_with_conn(&guard, filter_scopes)
+    }
+
+    pub(super) fn turf_with_conn(
+        &self,
+        conn: &Connection,
+        filter_scopes: Option<&[String]>,
+    ) -> Result<TurfView, BoardError> {
         let mut normalized_filters = Vec::new();
         if let Some(raw_list) = filter_scopes {
             for raw in raw_list {
                 normalized_filters.push(self.normalize_scope_str(raw)?);
             }
         }
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
-        let now_ms = self.now_ms(&guard)?;
-        let wm = read_clock_watermark_conn(&guard)?;
+        let now_ms = self.now_ms(conn)?;
+        let wm = read_clock_watermark_conn(conn)?;
         let matches_filter = |scope: &str, item_board_id: u64| -> bool {
             normalized_filters.is_empty()
                 || normalized_filters.iter().any(|filter| {
@@ -346,22 +361,22 @@ impl BoardStore {
                 })
         };
 
-        let locks = load_all_lock_rows(&guard, now_ms, wm)?
+        let locks = load_all_lock_rows(conn, now_ms, wm)?
             .into_iter()
             .filter(|lock| matches_filter(&lock.view.scope, lock.board_id))
             .map(|lock| lock.view)
             .collect();
-        let holds = load_active_hold_rows(&guard, now_ms)?
+        let holds = load_active_hold_rows(conn, now_ms)?
             .into_iter()
             .filter(|hold| matches_filter(&hold.view.scope, hold.board_id))
             .map(|hold| hold.view)
             .collect();
-        let halts = load_active_halt_rows(&guard)?
+        let halts = load_active_halt_rows(conn)?
             .into_iter()
             .filter(|halt| matches_filter(&halt.view.scope, halt.board_id))
             .map(|halt| halt.view)
             .collect();
-        let rfcs = load_rfc_rows(&guard)?
+        let rfcs = load_rfc_rows(conn)?
             .into_iter()
             .filter(|(rfc_board_id, rfc)| matches_filter(&rfc.scope, *rfc_board_id))
             .map(|(_, rfc)| rfc)

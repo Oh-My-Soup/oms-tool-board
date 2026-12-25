@@ -1,9 +1,11 @@
 //! Stable board identification for Git repositories, linked worktrees, and plain directories.
 
 use std::{
+    collections::VecDeque,
+    ffi::OsString,
     fs::{self, File},
-    io::Read,
-    path::{self, Path, PathBuf},
+    io::{ErrorKind, Read},
+    path::{self, Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,12 @@ use crate::board::{blob::sha256_hex, error::BoardError, hierarchy::MAX_BOARD_TRE
 
 /// Maximum bytes read from `.git/config` or `.git` pointer files during board identification.
 const MAX_GIT_METADATA_BYTES: usize = 256 * 1024;
+
+/// Maximum symlink hops resolved when canonicalizing non-existent or dangling paths (`CS-37`).
+const MAX_SYMLINK_HOPS: usize = MAX_BOARD_TREE_DEPTH;
+
+/// Maximum total path component steps evaluated during symlink-aware resolution (`CS-37`).
+const MAX_PATH_RESOLUTION_STEPS: usize = 4096;
 
 /// Kind of board in the hierarchy tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -200,10 +208,7 @@ fn discover_git_checkout(start: &Path) -> Result<Option<DiscoveredGitCheckout>, 
             }
             Ok(_) => {}
             Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(error) => return Err(BoardError::Io(error)),
         }
         let Some(parent) = current.parent() else {
@@ -296,35 +301,141 @@ fn read_bounded_text(path: &Path) -> Result<String, BoardError> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-pub(super) fn resolve_dir(dir: &Path) -> Result<PathBuf, BoardError> {
-    if let Ok(canon) = oms_platform_user::canonicalize(dir) {
-        return Ok(canon);
+enum PathStep {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<PathStep>, input: &Path) {
+    let steps: Vec<PathStep> = input
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Prefix(prefix) => Some(PathStep::Prefix(prefix.as_os_str().to_os_string())),
+            Component::RootDir => Some(PathStep::RootDir),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PathStep::ParentDir),
+            Component::Normal(name) => Some(PathStep::Normal(name.to_os_string())),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
     }
+}
+
+pub(in crate::board) fn resolve_dir(dir: &Path) -> Result<PathBuf, BoardError> {
+    match oms_platform_user::canonicalize(dir) {
+        Ok(canon) => return Ok(canon),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(error) => return Err(BoardError::Io(error)),
+    }
+
     let abs = path::absolute(dir)
         .map(|resolved| oms_platform_user::shell_path(&resolved))
         .map_err(BoardError::Io)?;
-    let mut existing = abs.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return Ok(abs);
-        };
-        let Some(parent) = existing.parent() else {
-            return Ok(abs);
-        };
-        if parent == existing {
-            return Ok(abs);
+
+    let mut queue = VecDeque::new();
+    push_components_front(&mut queue, &abs);
+
+    let mut resolved = PathBuf::new();
+    let mut symlink_hops = 0usize;
+    let mut steps = 0usize;
+
+    while let Some(step) = queue.pop_front() {
+        steps = steps.saturating_add(1);
+        if steps > MAX_PATH_RESOLUTION_STEPS {
+            return Err(BoardError::InvalidArgument(format!(
+                "path `{}` exceeds maximum path resolution steps ({MAX_PATH_RESOLUTION_STEPS})",
+                dir.display()
+            )));
         }
-        tail.push(name.to_os_string());
-        existing = parent;
+
+        match step {
+            PathStep::Prefix(prefix) => resolved.push(prefix),
+            PathStep::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            PathStep::ParentDir => {
+                let _ = resolved.pop();
+            }
+            PathStep::Normal(name) => {
+                let candidate = resolved.join(&name);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops = symlink_hops.saturating_add(1);
+                        if symlink_hops > MAX_SYMLINK_HOPS {
+                            return Err(BoardError::InvalidArgument(format!(
+                                "path `{}` exceeds maximum symlink resolution depth ({MAX_SYMLINK_HOPS})",
+                                dir.display()
+                            )));
+                        }
+                        let link_target = fs::read_link(&candidate).map_err(BoardError::Io)?;
+                        let clean_target = oms_platform_user::shell_path(&link_target);
+                        if clean_target.is_absolute() {
+                            resolved.clear();
+                        } else if clean_target.has_root() {
+                            resolved = resolved
+                                .components()
+                                .take_while(|comp| matches!(comp, Component::Prefix(_)))
+                                .collect();
+                        }
+                        push_components_front(&mut queue, &clean_target);
+                    }
+                    Ok(_) => resolved = candidate,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        resolved = candidate;
+                    }
+                    Err(error) => return Err(BoardError::Io(error)),
+                }
+            }
+        }
     }
-    let Ok(mut resolved) = oms_platform_user::canonicalize(existing) else {
-        return Ok(abs);
+
+    // Canonicalize the deepest existing non-symlink prefix (for Windows 8.3 short names and
+    // case-preserving filesystem normalization) while re-appending the non-existent tail.
+    let mut existing = resolved.as_path();
+    let mut tail = Vec::new();
+    let canonical_prefix = loop {
+        match fs::symlink_metadata(existing) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(BoardError::InvalidArgument(format!(
+                    "path `{}` traverses an unresolved symlink at `{}`",
+                    dir.display(),
+                    existing.display()
+                )));
+            }
+            Ok(_) => {
+                let canon = oms_platform_user::canonicalize(existing).map_err(BoardError::Io)?;
+                break Some(canon);
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                let Some(name) = existing.file_name() else {
+                    break None;
+                };
+                let Some(parent) = existing.parent() else {
+                    break None;
+                };
+                if parent == existing {
+                    break None;
+                }
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            Err(error) => return Err(BoardError::Io(error)),
+        }
     };
+
+    let mut final_path = canonical_prefix.unwrap_or(resolved);
     for part in tail.into_iter().rev() {
-        resolved.push(part);
+        final_path.push(part);
     }
-    Ok(oms_platform_user::shell_path(&resolved))
+    Ok(oms_platform_user::shell_path(&final_path))
 }
 
 pub(in crate::board) fn canonical_mount_string(dir: &Path) -> Result<String, BoardError> {
@@ -332,7 +443,7 @@ pub(in crate::board) fn canonical_mount_string(dir: &Path) -> Result<String, Boa
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-pub(super) fn normalize_mount_key(path: &Path) -> String {
+pub(in crate::board) fn normalize_mount_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
     let trimmed = if stripped.len() > 1 {
@@ -365,5 +476,34 @@ mod tests {
             normalize_remote_url("ssh://git@GITHUB.COM/Oh-My-Soup/oms-tool-board.git"),
             "github.com/Oh-My-Soup/oms-tool-board"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_dir_follows_dangling_and_chained_symlinks_and_rejects_loops() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let sub = ws.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let canon_ws = oms_platform_user::canonicalize(&ws).unwrap();
+        let expected_target = canon_ws.join("src").join("new_secret.rs");
+
+        symlink(ws.join("src").join("new_secret.rs"), ws.join("abs_link")).unwrap();
+        symlink(Path::new("src/new_secret.rs"), ws.join("rel_link")).unwrap();
+        symlink(Path::new("../src/new_secret.rs"), sub.join("up_link")).unwrap();
+        symlink(Path::new("hop2"), ws.join("hop1")).unwrap();
+        symlink(Path::new("src/new_secret.rs"), ws.join("hop2")).unwrap();
+
+        assert_eq!(resolve_dir(&ws.join("abs_link")).unwrap(), expected_target);
+        assert_eq!(resolve_dir(&ws.join("rel_link")).unwrap(), expected_target);
+        assert_eq!(resolve_dir(&sub.join("up_link")).unwrap(), expected_target);
+        assert_eq!(resolve_dir(&ws.join("hop1")).unwrap(), expected_target);
+
+        symlink(Path::new("loop_b"), ws.join("loop_a")).unwrap();
+        symlink(Path::new("loop_a"), ws.join("loop_b")).unwrap();
+        assert!(resolve_dir(&ws.join("loop_a")).is_err());
+        assert!(resolve_dir(&ws.join("loop_a").join("missing.rs")).is_err());
     }
 }

@@ -68,57 +68,58 @@ impl BoardStore {
         raw_scopes: &[String],
     ) -> Result<BoardBriefing, BoardError> {
         let binding = SignedRequestBinding::brief(raw_scopes)?;
-        let verified = self.resolve_auth_input(auth, &binding)?;
-        let mut scopes = Vec::new();
-        for sc in raw_scopes {
-            scopes.push(self.normalize_scope_str(sc)?);
-        }
-        if scopes.is_empty() {
-            scopes.push("board:1".to_owned());
-        }
+        self.with_authenticated_read(auth, &binding, |tx, agent, wm, _now_ms| {
+            let mut scopes = Vec::new();
+            for sc in raw_scopes {
+                scopes.push(self.normalize_scope_str(sc)?);
+            }
+            if scopes.is_empty() {
+                scopes.push("board:1".to_owned());
+            }
 
-        let turf = self.turf(Some(&scopes))?;
-        let contested_hits = self.search(&BoardSearchQuery {
-            kinds: vec![SearchKind::Claim],
-            contested: Some(true),
-            scope: scopes.clone(),
-            limit: Some(20),
-            ..Default::default()
-        })?;
-
-        let top_hits = self.search(&BoardSearchQuery {
-            scope: scopes.clone(),
-            limit: Some(10),
-            ..Default::default()
-        })?;
-
-        self.with_authenticated_read(
-            AuthInput::PreVerified(&verified),
-            &binding,
-            |tx, agent, wm, _now_ms| {
-                let unread = load_inbox_for_agent(tx, agent, None, usize::MAX / 2, 0)?.len();
-                let contested_claims = contested_hits
-                    .iter()
-                    .map(|hit| load_claim_from_conn(tx, hit.id))
-                    .collect::<Result<_, _>>()?;
-                let latest_rollup = load_latest_rollup(tx, &scopes)?;
-                Ok(BoardBriefing {
-                    scope: scopes,
-                    active_halts: turf.halts,
-                    active_locks: turf.locks.into_iter().filter(|lock| !lock.stale).collect(),
-                    active_holds: turf.holds,
-                    open_rfcs: turf
-                        .rfcs
-                        .into_iter()
-                        .filter(|rfc| rfc.phase == "open")
-                        .collect(),
-                    contested_claims,
-                    latest_rollup,
-                    top_hits,
-                    unread_inbox_count: unread,
-                    watermark: wm,
-                })
-            },
-        )
+            let turf = self.turf_with_conn(tx, Some(&scopes))?;
+            let contested_hits = self.search_with_conn(
+                tx,
+                &BoardSearchQuery {
+                    kinds: vec![SearchKind::Claim],
+                    contested: Some(true),
+                    scope: scopes.clone(),
+                    limit: Some(20),
+                    ..Default::default()
+                },
+                Some(agent.id),
+            )?;
+            let top_hits = self.search_with_conn(
+                tx,
+                &BoardSearchQuery {
+                    scope: scopes.clone(),
+                    limit: Some(10),
+                    ..Default::default()
+                },
+                Some(agent.id),
+            )?;
+            let unread = load_inbox_for_agent(tx, agent, None, usize::MAX / 2, 0)?.len();
+            let contested_claims = contested_hits
+                .iter()
+                .map(|hit| load_claim_from_conn(tx, hit.id))
+                .collect::<Result<_, _>>()?;
+            let latest_rollup = load_latest_rollup(tx, &scopes)?;
+            Ok(BoardBriefing {
+                scope: scopes,
+                active_halts: turf.halts,
+                active_locks: turf.locks.into_iter().filter(|lock| !lock.stale).collect(),
+                active_holds: turf.holds,
+                open_rfcs: turf
+                    .rfcs
+                    .into_iter()
+                    .filter(|rfc| rfc.phase == "open")
+                    .collect(),
+                contested_claims,
+                latest_rollup,
+                top_hits,
+                unread_inbox_count: unread,
+                watermark: wm,
+            })
+        })
     }
 }
