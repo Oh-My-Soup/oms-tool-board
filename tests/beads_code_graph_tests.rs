@@ -1,0 +1,1158 @@
+//! Behavior-named integration and security tests for the Beads workspace code-graph index.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use oms_contracts::{
+    BranchId, CapabilitySpec, ContentBlock, FsConstraints, LogicalCallId, RelativeResourcePath,
+    ResourceHandleId, SessionId, ToolInvocation, TurnId,
+};
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, SdkError, ToolExecutionContext,
+};
+use oms_tool_board::{
+    BEADS_DIR_NAME, BEADS_TOOL_ID, BeadsCodeGraphIndexer, BeadsCodeGraphStore, BeadsToolExecutor,
+    CODE_GRAPH_DATABASE_FILE, CodeGraphConfig, CodeGraphError, CodeGraphMode, CodeGraphQuery,
+    CodeGraphQueryKind, CodeGraphSymbolKind, ToolExecutor,
+    beads::{
+        BEADS_WORKSPACE_ROOT_HANDLE,
+        code_graph::{
+            HARD_MAX_EDGES_PER_FILE, HARD_MAX_FILE_BYTES, HARD_MAX_FILES, HARD_MAX_QUERY_RESULTS,
+            HARD_MAX_SYMBOLS_PER_FILE,
+        },
+    },
+};
+use serde_json::json;
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in code-graph test")),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    }
+}
+
+fn make_invocation(
+    call_id: u64,
+    args: serde_json::Value,
+    granted_capabilities: Vec<CapabilitySpec>,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: BEADS_TOOL_ID.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities,
+    }
+}
+
+fn full_workspace_caps() -> Vec<CapabilitySpec> {
+    let root = ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).unwrap();
+    vec![
+        CapabilitySpec::FsRead {
+            root_handle: root.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: root,
+            subpath: None,
+            max_write_bytes: Some(16 * 1024 * 1024),
+        },
+    ]
+}
+
+fn read_only_workspace_caps() -> Vec<CapabilitySpec> {
+    let root = ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).unwrap();
+    vec![CapabilitySpec::FsRead {
+        root_handle: root,
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }]
+}
+
+fn write_workspace_file(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(full, content).unwrap();
+}
+
+#[test]
+fn incremental_code_graph_indexes_skips_mtime_and_hash_prunes_deleted_and_queries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Unindexed workspace read-only open returns None and creates nothing on disk.
+    assert!(BeadsCodeGraphStore::open_readonly(&ws).unwrap().is_none());
+    assert!(!ws.join(BEADS_DIR_NAME).exists());
+
+    write_workspace_file(
+        &ws,
+        "src/lib.rs",
+        "mod engine;\nuse std::collections::BTreeMap;\npub struct WorkspaceIndex {}\npub fn build_graph() {}\n",
+    );
+    write_workspace_file(
+        &ws,
+        "src/engine.rs",
+        "use crate::WorkspaceIndex;\npub trait GraphWalker {}\npub enum WalkOutcome { Done }\n",
+    );
+    write_workspace_file(
+        &ws,
+        "web/app.ts",
+        "import { render } from \"./ui\";\nexport class DashboardView {}\nexport function bootApp() {}\n",
+    );
+    write_workspace_file(
+        &ws,
+        "scripts/helper.py",
+        "from pathlib import Path\nclass RepoScanner:\n    pass\ndef scan_tree():\n    pass\n",
+    );
+    write_workspace_file(&ws, "assets/blob.bin", "\0\x01\x02binary-data");
+
+    // Start clock well ahead of file mtimes so subsequent runs exercise racy-clean mtime skip.
+    let now_ms = Arc::new(AtomicU64::new(4_102_444_800_000)); // year 2100 UTC
+    let clock_ref = Arc::clone(&now_ms);
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+
+    // 1. Initial full population.
+    let first = indexer.index().unwrap();
+    assert_eq!(first.mode, CodeGraphMode::Incremental);
+    assert_eq!(first.files_scanned, 5);
+    assert_eq!(first.files_added, 5);
+    assert_eq!(first.files_changed, 0);
+    assert_eq!(first.files_removed, 0);
+    assert_eq!(first.files_skipped_mtime, 0);
+    assert_eq!(first.files_skipped_hash, 0);
+    assert!(!first.partial_coverage);
+    assert!(first.symbols_indexed >= 7);
+    assert!(first.edges_indexed >= 4);
+
+    // `.beads/.gitignore` ignores `oms-graph.sqlite*`, and `.beads/` itself is never indexed.
+    let gitignore = fs::read_to_string(ws.join(BEADS_DIR_NAME).join(".gitignore")).unwrap();
+    assert!(gitignore.contains("oms-graph.sqlite*"));
+    assert!(
+        store
+            .files()
+            .unwrap()
+            .iter()
+            .all(|file| !file.path.starts_with(".beads"))
+    );
+
+    // Binary file is hashed & indexed with 0 symbols/edges.
+    let bin_file = store.file("assets/blob.bin").unwrap().unwrap();
+    assert!(bin_file.content_hash.is_some());
+    assert_eq!(store.symbols_for_file("assets/blob.bin").unwrap().len(), 0);
+
+    // Relative module/import resolution works cleanly.
+    let lib_edges = store.edges_for_file("src/lib.rs").unwrap();
+    assert!(
+        lib_edges.iter().any(|edge| edge.target == "engine"
+            && edge.resolved_path.as_deref() == Some("src/engine.rs"))
+    );
+    let ts_edges = store.edges_for_file("web/app.ts").unwrap();
+    assert!(
+        ts_edges
+            .iter()
+            .any(|edge| edge.target == "./ui" && edge.resolved_path.as_deref() == Some("web/ui"))
+    );
+
+    // 2. Second run with unchanged mtimes skips all 5 files via fast mtime path (zero reads).
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+    let second = indexer.index().unwrap();
+    assert_eq!(second.files_scanned, 5);
+    assert_eq!(second.files_added, 0);
+    assert_eq!(second.files_changed, 0);
+    assert_eq!(second.files_removed, 0);
+    assert_eq!(second.files_skipped_mtime, 5);
+    assert_eq!(second.files_skipped_hash, 0);
+
+    // 3. Rewrite identical bytes after resetting last_indexed_unix_secs to 0 (forces hash path,
+    //    simulating a touched file with unchanged SHA-256 content).
+    store.set_meta(&[("last_indexed_unix_secs", "0")]).unwrap();
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+    let third = indexer.index().unwrap();
+    assert_eq!(third.files_scanned, 5);
+    assert_eq!(third.files_added, 0);
+    assert_eq!(third.files_changed, 0);
+    assert_eq!(third.files_removed, 0);
+    assert_eq!(third.files_skipped_mtime, 0);
+    assert_eq!(third.files_skipped_hash, 5);
+
+    // 4. Modify one file, add one file, delete one file -> incremental update + pruning.
+    write_workspace_file(
+        &ws,
+        "src/engine.rs",
+        "use crate::WorkspaceIndex;\npub trait GraphWalkerV2 {}\npub fn run_walker() {}\n",
+    );
+    write_workspace_file(
+        &ws,
+        "cmd/main.go",
+        "package main\nimport \"fmt\"\nfunc MainEntry() {}\n",
+    );
+    fs::remove_file(ws.join("scripts/helper.py")).unwrap();
+    // Make `src/engine.rs` detectable even if edited in the same second by clearing racy cutoff.
+    store.set_meta(&[("last_indexed_unix_secs", "0")]).unwrap();
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+
+    let fourth = indexer.index().unwrap();
+    assert_eq!(fourth.files_added, 1);
+    assert_eq!(fourth.files_changed, 1);
+    assert_eq!(fourth.files_removed, 1);
+    assert!(store.file("scripts/helper.py").unwrap().is_none());
+    assert!(store.file("cmd/main.go").unwrap().is_some());
+
+    // Deleted file's symbols and edges were cascade-pruned.
+    let pruned_query = store
+        .query(
+            &CodeGraphQuery {
+                query: "RepoScanner".to_owned(),
+                kind: CodeGraphQueryKind::Symbol,
+                ..Default::default()
+            },
+            50,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(pruned_query.symbols.len(), 0);
+
+    // Updated file's old symbol was replaced by new symbol.
+    let new_sym = store
+        .query(
+            &CodeGraphQuery {
+                query: "GraphWalkerV2".to_owned(),
+                kind: CodeGraphQueryKind::Symbol,
+                language: Some("rust".to_owned()),
+                ..Default::default()
+            },
+            50,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(new_sym.symbols.len(), 1);
+    assert_eq!(new_sym.symbols[0].kind, CodeGraphSymbolKind::Trait);
+    assert_eq!(new_sym.symbols[0].file_path, "src/engine.rs");
+
+    // Import query finds Go and Rust imports cleanly.
+    let import_hits = store
+        .query(
+            &CodeGraphQuery {
+                query: "WorkspaceIndex".to_owned(),
+                kind: CodeGraphQueryKind::Import,
+                ..Default::default()
+            },
+            50,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(import_hits.edges.len(), 1);
+    assert_eq!(import_hits.edges[0].source_path, "src/engine.rs");
+
+    // Forced full mode re-extracts all 5 current files without skipping.
+    let full_indexer = BeadsCodeGraphIndexer::new(
+        store.clone(),
+        CodeGraphConfig::default().with_force_full(true),
+    )
+    .unwrap();
+    let full_report = full_indexer.index().unwrap();
+    assert_eq!(full_report.mode, CodeGraphMode::Full);
+    assert_eq!(full_report.files_scanned, 5);
+    assert_eq!(full_report.files_changed, 5);
+    assert_eq!(full_report.files_skipped_mtime, 0);
+    assert_eq!(full_report.files_skipped_hash, 0);
+
+    // Read-only store opens cleanly and reports accurate status.
+    let ro_store = BeadsCodeGraphStore::open_readonly(&ws).unwrap().unwrap();
+    let status = ro_store.status(None, &[]).unwrap();
+    assert!(status.indexed);
+    assert_eq!(status.total_files, 5);
+    assert!(status.total_symbols >= 6);
+    assert!(status.total_edges >= 4);
+    assert_eq!(status.languages.get("rust"), Some(&2));
+    assert_eq!(status.languages.get("go"), Some(&1));
+}
+
+#[cfg(unix)]
+#[test]
+fn confined_code_graph_indexer_never_follows_escaping_file_or_dir_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let outside = tmp.path().join("outside-secrets");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    write_workspace_file(&ws, "src/safe.rs", "pub fn safe_entry() {}\n");
+    fs::write(outside.join("secret.rs"), "pub fn leaked_secret_fn() {}\n").unwrap();
+    fs::create_dir_all(outside.join("nested")).unwrap();
+    fs::write(
+        outside.join("nested/vault.rs"),
+        "pub struct VaultSecretKey {}\n",
+    )
+    .unwrap();
+
+    symlink(outside.join("secret.rs"), ws.join("src/link_secret.rs")).unwrap();
+    symlink(outside.join("nested"), ws.join("src/link_dir")).unwrap();
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default()).unwrap();
+    let report = indexer.index().unwrap();
+
+    assert_eq!(report.files_scanned, 1);
+    assert!(
+        report.symlinks_skipped >= 2,
+        "expected both file and dir symlinks skipped, got {}",
+        report.symlinks_skipped
+    );
+
+    let all_files = store.files().unwrap();
+    assert_eq!(all_files.len(), 1);
+    assert_eq!(all_files[0].path, "src/safe.rs");
+
+    let leak_query = store
+        .query(
+            &CodeGraphQuery {
+                query: "Secret".to_owned(),
+                kind: CodeGraphQueryKind::All,
+                ..Default::default()
+            },
+            50,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(leak_query.symbols.len(), 0);
+    assert_eq!(leak_query.files.len(), 0);
+
+    // Starting a walk directly on a symlinked subpath also fails closed.
+    let sub_indexer = BeadsCodeGraphIndexer::new(
+        store,
+        CodeGraphConfig::default().with_subpath("src/link_dir"),
+    )
+    .unwrap();
+    assert!(matches!(
+        sub_indexer.index(),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn code_graph_store_enforces_nofollow_sidecars_hardening_and_macos_var_ancestor_symlink() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    // 1. Simulate macOS `/var -> /private/var` ancestor symlink above workspace root.
+    let real_private_var = tmp.path().join("private_var");
+    let real_ws = real_private_var.join("project");
+    fs::create_dir_all(&real_ws).unwrap();
+    write_workspace_file(&real_ws, "src/main.rs", "pub fn ancestor_ok() {}\n");
+
+    let var_symlink = tmp.path().join("var_alias");
+    symlink(&real_private_var, &var_symlink).unwrap();
+    let aliased_ws = var_symlink.join("project");
+
+    let store = BeadsCodeGraphStore::open(&aliased_ws).unwrap();
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default()).unwrap();
+    let report = indexer.index().unwrap();
+    assert_eq!(report.files_added, 1);
+
+    // Verify hardened owner-only 0600 mode on SQLite DB file.
+    let db_path = real_ws.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE);
+    let mode = fs::symlink_metadata(&db_path).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o600, "code-graph sqlite db must be hardened to 0600");
+
+    // Read-only open through the same `/var`-like ancestor symlink succeeds cleanly.
+    let ro = BeadsCodeGraphStore::open_readonly(&aliased_ws)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro.status(None, &[]).unwrap().total_files, 1);
+    drop(ro);
+    drop(store);
+
+    // 2. Symlinked `.beads` directory inside workspace fails closed without creating external files.
+    let ws_beads_link = tmp.path().join("ws-beads-link");
+    let ext_beads = outside.join("ext-beads");
+    fs::create_dir_all(&ws_beads_link).unwrap();
+    fs::create_dir_all(&ext_beads).unwrap();
+    symlink(&ext_beads, ws_beads_link.join(BEADS_DIR_NAME)).unwrap();
+    assert!(matches!(
+        BeadsCodeGraphStore::open(&ws_beads_link),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        BeadsCodeGraphStore::open_readonly(&ws_beads_link),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(!ext_beads.join(CODE_GRAPH_DATABASE_FILE).exists());
+
+    // 3. Dangling and existing-target symlinked `.beads/oms-graph.sqlite` fail closed.
+    let ws_db_link = tmp.path().join("ws-db-link");
+    fs::create_dir_all(ws_db_link.join(BEADS_DIR_NAME)).unwrap();
+    let victim_db = outside.join("victim-graph.sqlite");
+    fs::write(&victim_db, "preserve-me\n").unwrap();
+    symlink(
+        &victim_db,
+        ws_db_link
+            .join(BEADS_DIR_NAME)
+            .join(CODE_GRAPH_DATABASE_FILE),
+    )
+    .unwrap();
+    assert!(matches!(
+        BeadsCodeGraphStore::open(&ws_db_link),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        BeadsCodeGraphStore::open_readonly(&ws_db_link),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert_eq!(fs::read_to_string(&victim_db).unwrap(), "preserve-me\n");
+
+    // 4. Symlinked `-wal`, `-shm`, and `-journal` sidecars fail closed on open & open_readonly.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let victim = outside.join(format!("sidecar-victim{suffix}"));
+        fs::write(&victim, "keep-sidecar-victim\n").unwrap();
+        let sidecar = real_ws
+            .join(BEADS_DIR_NAME)
+            .join(format!("{CODE_GRAPH_DATABASE_FILE}{suffix}"));
+        if fs::symlink_metadata(&sidecar).is_ok() {
+            fs::remove_file(&sidecar).unwrap();
+        }
+        symlink(&victim, &sidecar).unwrap();
+        assert!(
+            matches!(
+                BeadsCodeGraphStore::open(&real_ws),
+                Err(CodeGraphError::SymlinkRejected(_))
+            ),
+            "open must reject symlinked `{suffix}` sidecar"
+        );
+        assert!(
+            matches!(
+                BeadsCodeGraphStore::open_readonly(&real_ws),
+                Err(CodeGraphError::SymlinkRejected(_))
+            ),
+            "open_readonly must reject symlinked `{suffix}` sidecar"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "keep-sidecar-victim\n"
+        );
+        fs::remove_file(&sidecar).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn beads_index_op_enforces_r13_capabilities_fail_closed_across_modes_and_constraints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/public.rs", "pub fn public_api() {}\n");
+    write_workspace_file(&ws, "src/nested/deep.rs", "pub fn deep_nested_api() {}\n");
+    write_workspace_file(&ws, "src/large.rs", &"a".repeat(256));
+    write_workspace_file(&ws, "secrets/vault.rs", "pub fn private_vault() {}\n");
+
+    let tool = BeadsToolExecutor::new(&ws);
+
+    // 0. `invocation_capabilities` declares FsRead+FsWrite (no ProcessSpawn) for write modes
+    //    and ONLY FsRead for read-only status/query modes.
+    let write_caps_decl = tool
+        .invocation_capabilities(&json!({ "op": "index", "mode": "incremental" }))
+        .unwrap();
+    assert!(
+        write_caps_decl
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::FsRead { .. }))
+    );
+    assert!(
+        write_caps_decl
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::FsWrite { .. }))
+    );
+    assert!(
+        !write_caps_decl
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::ProcessSpawn { .. }))
+    );
+
+    for ro_mode in ["status", "query", "symbols", "imports"] {
+        let ro_decl = tool
+            .invocation_capabilities(&json!({ "op": "index", "mode": ro_mode }))
+            .unwrap();
+        assert!(
+            ro_decl
+                .iter()
+                .any(|cap| matches!(cap, CapabilitySpec::FsRead { .. }))
+        );
+        assert!(
+            !ro_decl
+                .iter()
+                .any(|cap| matches!(cap, CapabilitySpec::FsWrite { .. }))
+        );
+    }
+
+    // 1. Empty `granted_capabilities` MUST fail closed with `SdkError::CapabilityDenied` for ALL modes.
+    for (idx, mode) in ["incremental", "full", "status", "query"]
+        .iter()
+        .enumerate()
+    {
+        let res = tool
+            .execute(
+                make_invocation(
+                    idx as u64 + 1,
+                    json!({ "op": "index", "mode": mode }),
+                    vec![],
+                ),
+                make_ctx(idx as u64 + 1),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(SdkError::CapabilityDenied(_))),
+            "empty grants must deny mode `{mode}`, got {res:?}"
+        );
+    }
+
+    // 2. Wrong `root_handle` fails closed.
+    let wrong_root = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("different-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    assert!(matches!(
+        tool.execute(
+            make_invocation(10, json!({ "op": "index", "mode": "status" }), wrong_root),
+            make_ctx(10)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // 3. Read-only `FsRead` allows `status` & `query` (without creating `.beads`), but denies writes.
+    let ro_status = tool
+        .execute(
+            make_invocation(
+                11,
+                json!({ "op": "index", "mode": "status" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(11),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ro_status.details_json["status"]["indexed"], json!(false));
+    assert!(!ws.join(BEADS_DIR_NAME).exists());
+
+    for write_mode in ["incremental", "full"] {
+        let denied = tool
+            .execute(
+                make_invocation(
+                    12,
+                    json!({ "op": "index", "mode": write_mode }),
+                    read_only_workspace_caps(),
+                ),
+                make_ctx(12),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SdkError::CapabilityDenied(_))),
+            "read-only grant must deny `{write_mode}`, got {denied:?}"
+        );
+    }
+
+    // 4. `FsWrite` scoped to `src` (not covering `.beads`) denies write indexing.
+    let root_handle = ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).unwrap();
+    let bad_write_subpath_caps = vec![
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: root_handle.clone(),
+            subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+            max_write_bytes: Some(1024 * 1024),
+        },
+    ];
+    assert!(matches!(
+        tool.execute(
+            make_invocation(
+                13,
+                json!({ "op": "index", "mode": "incremental" }),
+                bad_write_subpath_caps
+            ),
+            make_ctx(13)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // 5. Narrow `FsRead` subpath (`src`) + `.beads` `FsWrite` + `max_read_bytes: Some(64)`:
+    let narrow_caps = vec![
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+            constraints: FsConstraints {
+                max_read_bytes: Some(64),
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: root_handle.clone(),
+            subpath: Some(RelativeResourcePath::parse(BEADS_DIR_NAME).unwrap()),
+            max_write_bytes: Some(1024 * 1024),
+        },
+    ];
+
+    // 5a. Whole-workspace index or out-of-scope subpath fails closed.
+    assert!(matches!(
+        tool.execute(
+            make_invocation(14, json!({ "op": "index" }), narrow_caps.clone()),
+            make_ctx(14)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(matches!(
+        tool.execute(
+            make_invocation(
+                15,
+                json!({ "op": "index", "subpath": "secrets" }),
+                narrow_caps.clone()
+            ),
+            make_ctx(15)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // 5b. Requesting `max_file_bytes` above `FsConstraints::max_read_bytes` (64) fails closed.
+    assert!(matches!(
+        tool.execute(
+            make_invocation(
+                16,
+                json!({ "op": "index", "subpath": "src", "max_file_bytes": 128 }),
+                narrow_caps.clone()
+            ),
+            make_ctx(16)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // 5c. In-scope subpath `src` succeeds and clamps reads to 64 bytes (`src/large.rs` oversized).
+    let ok_narrow = tool
+        .execute(
+            make_invocation(
+                17,
+                json!({ "op": "index", "subpath": "src" }),
+                narrow_caps.clone(),
+            ),
+            make_ctx(17),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_narrow.details_json["report"]["files_scanned"], json!(3));
+    assert_eq!(
+        ok_narrow.details_json["report"]["files_skipped_oversized"],
+        json!(1)
+    );
+
+    // 6. Full workspace index succeeds, then narrow read-only query cannot read `secrets/` or
+    //    nested subdirectories when `allow_subdirectories == false`.
+    let full_out = tool
+        .execute(
+            make_invocation(18, json!({ "op": "index" }), full_workspace_caps()),
+            make_ctx(18),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_out.details_json["report"]["files_scanned"], json!(4));
+
+    let narrow_ro_src = vec![CapabilitySpec::FsRead {
+        root_handle,
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(1024),
+            allow_list_dir: false,
+            allow_subdirectories: false,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    // Query without subpath (whole workspace) or for `secrets` is denied.
+    assert!(matches!(
+        tool.execute(
+            make_invocation(
+                19,
+                json!({ "op": "index", "mode": "query", "query": "vault" }),
+                narrow_ro_src.clone()
+            ),
+            make_ctx(19)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(matches!(
+        tool.execute(
+            make_invocation(
+                20,
+                json!({ "op": "index", "mode": "query", "subpath": "secrets", "query": "vault" }),
+                narrow_ro_src.clone()
+            ),
+            make_ctx(20)
+        )
+        .await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    // Query scoped to `src` succeeds and only returns direct `src/` entries (hiding `src/nested/deep.rs`
+    // because `allow_subdirectories == false`).
+    let src_query = tool
+        .execute(
+            make_invocation(
+                21,
+                json!({ "op": "index", "mode": "query", "subpath": "src", "query": "public_api" }),
+                narrow_ro_src.clone(),
+            ),
+            make_ctx(21),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        src_query.details_json["result"]["symbols"][0]["name"],
+        json!("public_api")
+    );
+    let deep_query = tool
+        .execute(
+            make_invocation(
+                22,
+                json!({ "op": "index", "mode": "query", "subpath": "src", "query": "deep_nested_api" }),
+                narrow_ro_src,
+            ),
+            make_ctx(22),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deep_query.details_json["result"]["symbols"], json!([]));
+}
+
+#[test]
+fn code_graph_enforces_hard_preallocation_caps_and_partial_coverage_safety() {
+    // Config validation rejects zero and over-cap values fail-closed (`CS-37`).
+    assert!(matches!(
+        CodeGraphConfig::default().with_max_files(0).validate(),
+        Err(CodeGraphError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        CodeGraphConfig::default()
+            .with_max_files(HARD_MAX_FILES + 1)
+            .validate(),
+        Err(CodeGraphError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        CodeGraphConfig::default()
+            .with_max_file_bytes(HARD_MAX_FILE_BYTES + 1)
+            .validate(),
+        Err(CodeGraphError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        CodeGraphConfig::default()
+            .with_max_symbols_per_file(HARD_MAX_SYMBOLS_PER_FILE + 1)
+            .validate(),
+        Err(CodeGraphError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        CodeGraphConfig::default()
+            .with_max_edges_per_file(HARD_MAX_EDGES_PER_FILE + 1)
+            .validate(),
+        Err(CodeGraphError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        CodeGraphConfig::default()
+            .with_max_query_results(HARD_MAX_QUERY_RESULTS + 1)
+            .validate(),
+        Err(CodeGraphError::InvalidConfig(_))
+    ));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(
+        &ws,
+        "a.rs",
+        "use alpha::one;\nuse beta::two;\nuse gamma::three;\npub fn f1() {}\npub fn f2() {}\npub fn f3() {}\n",
+    );
+    write_workspace_file(&ws, "b.rs", "pub fn b_fn() {}\n");
+    write_workspace_file(&ws, "c.rs", &"x".repeat(512));
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+
+    // 1. Index with tight per-file symbol/edge/byte caps (`max_file_bytes = 200`, `max_symbols = 2`, `max_edges = 2`).
+    let cfg_per_file = CodeGraphConfig::default()
+        .with_max_file_bytes(200)
+        .with_max_symbols_per_file(2)
+        .with_max_edges_per_file(2);
+    let report = BeadsCodeGraphIndexer::new(store.clone(), cfg_per_file)
+        .unwrap()
+        .index()
+        .unwrap();
+    assert_eq!(report.files_scanned, 3);
+    assert_eq!(report.files_skipped_oversized, 1);
+    assert!(!report.partial_coverage);
+
+    let file_a = store.file("a.rs").unwrap().unwrap();
+    assert!(file_a.symbols_truncated);
+    assert!(file_a.edges_truncated);
+    assert_eq!(store.symbols_for_file("a.rs").unwrap().len(), 2);
+    assert_eq!(store.edges_for_file("a.rs").unwrap().len(), 2);
+
+    let file_c = store.file("c.rs").unwrap().unwrap();
+    assert!(file_c.oversized);
+    assert!(file_c.content_hash.is_none());
+
+    // 2. Query result cap truncates cleanly.
+    let capped_q = store
+        .query(
+            &CodeGraphQuery {
+                query: String::new(),
+                kind: CodeGraphQueryKind::Symbol,
+                limit: Some(1),
+                ..Default::default()
+            },
+            1,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(capped_q.symbols.len(), 1);
+    assert!(capped_q.truncated);
+
+    // 3. `max_files = 1` produces `partial_coverage = true` and does NOT delete already-indexed files.
+    let cfg_max_files = CodeGraphConfig::default().with_max_files(1);
+    let partial = BeadsCodeGraphIndexer::new(store.clone(), cfg_max_files)
+        .unwrap()
+        .index()
+        .unwrap();
+    assert_eq!(partial.files_scanned, 1);
+    assert!(partial.partial_coverage);
+    assert_eq!(partial.files_removed, 0);
+    assert_eq!(store.files().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn code_graph_sanitizes_terminal_escapes_and_bidi_controls_in_all_outputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+
+    // Source containing ANSI CSI, OSC, APC, and Trojan-Source bidi override controls.
+    let hostile_ts = concat!(
+        "import \"./evil\x1b[31mred\x1b[0m\x1b]52;c;eA==\x07\u{202E}path\";\n",
+        "export function safe_\u{202E}name() { /* \x1b_apc;break\x1b\\ */ }\n",
+    );
+    write_workspace_file(&ws, "src/hostile.ts", hostile_ts);
+
+    // Filename containing Unicode bidi control (indexed, sanitized on every output) and
+    // filename containing raw ANSI ESC (skipped with sanitized warning, never breaking indexing).
+    write_workspace_file(
+        &ws,
+        "src/bidi\u{2066}file.rs",
+        "pub fn bidi_named_symbol() {}\n",
+    );
+    #[cfg(unix)]
+    write_workspace_file(
+        &ws,
+        "src/bad\x1b[31mname\u{2066}.rs",
+        "pub fn clean_symbol() {}\n",
+    );
+
+    let tool = BeadsToolExecutor::new(&ws);
+    let idx_out = tool
+        .execute(
+            make_invocation(1, json!({ "op": "index" }), full_workspace_caps()),
+            make_ctx(1),
+        )
+        .await
+        .unwrap();
+
+    let query_out = tool
+        .execute(
+            make_invocation(
+                2,
+                json!({ "op": "index", "mode": "query", "query": "" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .unwrap();
+
+    let status_out = tool
+        .execute(
+            make_invocation(
+                3,
+                json!({ "op": "index", "mode": "status" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .unwrap();
+
+    for output in [&idx_out, &query_out, &status_out] {
+        let mut blobs = vec![output.details_json.to_string()];
+        for block in &output.content_blocks {
+            if let ContentBlock::Text { text } = block {
+                blobs.push(text.clone());
+            }
+        }
+        for payload in blobs {
+            assert!(
+                !payload.contains('\x1b'),
+                "output must not contain raw ESC: {payload:?}"
+            );
+            assert!(
+                !payload.contains('\x07'),
+                "output must not contain raw BEL: {payload:?}"
+            );
+            assert!(
+                !payload.contains('\u{202E}') && !payload.contains('\u{2066}'),
+                "output must not contain bidi override/isolate controls: {payload:?}"
+            );
+        }
+    }
+
+    // Verify sanitized import edge retained printable text without escape payloads,
+    // and bidi-named file path was stripped cleanly in stored query outputs.
+    let store = BeadsCodeGraphStore::open_readonly(&ws).unwrap().unwrap();
+    let edges = store.edges_for_file("src/hostile.ts").unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].target, "./evilredpath");
+
+    let bidi_query = store
+        .query(
+            &CodeGraphQuery {
+                query: "bidi_named_symbol".to_owned(),
+                kind: CodeGraphQueryKind::Symbol,
+                ..Default::default()
+            },
+            10,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(bidi_query.symbols.len(), 1);
+    assert_eq!(bidi_query.symbols[0].file_path, "src/bidifile.rs");
+}
+
+#[tokio::test]
+async fn code_graph_enforces_extension_and_traversal_constraints_and_recovers_stale_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/lib.rs", "pub fn rust_only_fn() {}\n");
+    write_workspace_file(&ws, "src/app.ts", "export function ts_only_fn() {}\n");
+
+    let tool = BeadsToolExecutor::new(&ws);
+    let root_handle = ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).unwrap();
+
+    // 1. `allow_list_dir: false`, `allow_subdirectories: false` (depth > 1), `max_read_bytes: Some(0)`,
+    //    and `max_write_bytes: Some(0)` all fail closed with `CapabilityDenied`.
+    let denied_sets: Vec<Vec<CapabilitySpec>> = vec![
+        vec![
+            CapabilitySpec::FsRead {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: false,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                max_write_bytes: Some(1024 * 1024),
+            },
+        ],
+        vec![
+            CapabilitySpec::FsRead {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                max_write_bytes: Some(1024 * 1024),
+            },
+        ],
+        vec![
+            CapabilitySpec::FsRead {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(0),
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                max_write_bytes: Some(1024 * 1024),
+            },
+        ],
+        vec![
+            CapabilitySpec::FsRead {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                max_write_bytes: Some(0),
+            },
+        ],
+    ];
+    for (idx, caps) in denied_sets.into_iter().enumerate() {
+        let res = tool
+            .execute(
+                make_invocation(idx as u64 + 1, json!({ "op": "index" }), caps),
+                make_ctx(idx as u64 + 1),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(SdkError::CapabilityDenied(_))),
+            "denied set {idx} must fail closed, got {res:?}"
+        );
+    }
+
+    // 2. `allowed_extensions: [".rs"]` restricts indexing and queries strictly to Rust files.
+    let rs_only_caps = vec![
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: vec![".rs".to_owned()],
+            },
+        },
+        CapabilitySpec::FsWrite {
+            root_handle,
+            subpath: None,
+            max_write_bytes: Some(1024 * 1024),
+        },
+    ];
+    let rs_idx = tool
+        .execute(
+            make_invocation(10, json!({ "op": "index" }), rs_only_caps.clone()),
+            make_ctx(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rs_idx.details_json["report"]["files_scanned"], json!(1));
+    assert_eq!(
+        rs_idx.details_json["report"]["partial_coverage"],
+        json!(true)
+    );
+
+    // 3. Stale-run abandonment & active-run conflict guard.
+    let db_path = ws.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO index_runs (
+                id, started_at, finished_at, heartbeat_at,
+                files_scanned, files_changed, files_removed,
+                files_skipped_mtime, files_skipped_hash, partial_coverage, aborted
+             ) VALUES ('active-run', '2099-01-01T00:00:00.000Z', NULL, '2099-01-01T00:00:00.000Z',
+                       0, 0, 0, 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let now_ms = Arc::new(AtomicU64::new(4_070_908_810_000)); // 2099-01-01T00:00:10Z (< 30s)
+    let clock_ref = Arc::clone(&now_ms);
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+
+    assert!(matches!(
+        indexer.index(),
+        Err(CodeGraphError::RunInProgress { .. })
+    ));
+
+    // Advance past 30s stale cutoff -> stale run is abandoned and indexing succeeds cleanly.
+    now_ms.fetch_add(60_000, Ordering::SeqCst);
+    let recovered = indexer.index().unwrap();
+    assert_eq!(recovered.files_scanned, 2);
+    let stale_run = store.run("active-run").unwrap().unwrap();
+    assert!(stale_run.aborted);
+    assert!(stale_run.finished_at.is_some());
+
+    // 4. Symlinked `.beads/.gitignore` fails closed without modifying external victim.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = tmp.path().join("victim-gitignore.txt");
+        fs::write(&victim, "untouched\n").unwrap();
+        let ws_gi = tmp.path().join("ws-gi");
+        fs::create_dir_all(ws_gi.join(BEADS_DIR_NAME)).unwrap();
+        symlink(&victim, ws_gi.join(BEADS_DIR_NAME).join(".gitignore")).unwrap();
+        assert!(matches!(
+            BeadsCodeGraphStore::open(&ws_gi),
+            Err(CodeGraphError::SymlinkRejected(_))
+        ));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+    }
+}

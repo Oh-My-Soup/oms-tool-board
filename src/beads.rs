@@ -12,10 +12,12 @@
 //!   reachability, rejecting self-loops (`A -> A`) and cycles (`A -> B -> C -> A`)
 //!   fail-closed with [`BeadsError::DependencyCycleDetected`].
 //! - Isolated temporary Git branch synchronization (`refs/heads/oms-beads`), crash-safe atomic
-//!   JSONL export/import merge, confined ancestor `.beads/` discovery, and `.beads/config.yaml`
-//!   settings loading.
+//!   JSONL export/import merge, confined ancestor `.beads/` discovery, `.beads/config.yaml`
+//!   settings loading, and confined incremental workspace code-graph indexing
+//!   (`.beads/oms-graph.sqlite`).
 
 mod claim;
+pub mod code_graph;
 mod config;
 mod error;
 mod graph;
@@ -30,6 +32,16 @@ mod timestamp;
 mod tool;
 
 pub use claim::UpdateIssueInput;
+pub use code_graph::{
+    BeadsCodeGraphIndexer, BeadsCodeGraphStore, CODE_GRAPH_DATABASE_FILE,
+    CODE_GRAPH_SCHEMA_VERSION, CodeGraphChange, CodeGraphChangeKind, CodeGraphConfig,
+    CodeGraphEdge, CodeGraphEdgeKind, CodeGraphError, CodeGraphFile, CodeGraphIndexReport,
+    CodeGraphIndexRun, CodeGraphMode, CodeGraphQuery, CodeGraphQueryKind, CodeGraphQueryResult,
+    CodeGraphStatusReport, CodeGraphSymbol, CodeGraphSymbolKind, DEFAULT_MAX_EDGES_PER_FILE,
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_MAX_QUERY_RESULTS,
+    DEFAULT_MAX_SYMBOLS_PER_FILE, DEFAULT_MAX_WALK_DEPTH, HARD_MAX_EDGES_PER_FILE,
+    HARD_MAX_FILE_BYTES, HARD_MAX_FILES, HARD_MAX_QUERY_RESULTS, HARD_MAX_SYMBOLS_PER_FILE,
+};
 pub use config::{
     BEADS_CONFIG_FILES, BeadsConfig, DEFAULT_BEADS_SYNC_BRANCH, DEFAULT_BEADS_SYNC_REMOTE,
     MAX_ANCESTOR_SEARCH_DEPTH, MAX_BEADS_CONFIG_BYTES, MAX_BEADS_CONFIG_ENTRIES,
