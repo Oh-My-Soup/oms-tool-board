@@ -1,7 +1,7 @@
 //! Comprehensive integration tests for `oms-tool-board` (`oms/tool-board`):
 //! Governed multi-agent epistemic `BoardStore` + `BoardToolExecutor` AND native
 //! `BeadsRepository` + `BeadsToolExecutor` + OS-confined Protobuf stdio RPC server
-//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3).
 
 #![forbid(unsafe_code)]
 

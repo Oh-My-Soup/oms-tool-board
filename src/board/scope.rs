@@ -16,6 +16,10 @@ use crate::board::error::BoardError;
 /// be one claim. Their scopes are then written in the form of [`name_key`].
 const IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
+/// Every board. As the target of a write, it stands for a tool that does not say which files it
+/// changes.
+pub(super) const ANY_BOARD_SCOPE: &str = "board:*";
+
 /// Normalize a scope reference (`path:<p>`, `sym:<p#s>`, `term:<w>`, `board:<id>`, `res:<r>`).
 ///
 /// Bare workspace-relative paths (e.g. `"src/auth.rs"`) are normalized to `"path:src/auth.rs"`.
@@ -245,6 +249,58 @@ pub(super) fn scope_to_turf_scope(scope: &str, default_board_id: u64) -> Option<
     })
 }
 
+fn path_covers(parent_path: &str, child_path: &str) -> bool {
+    parent_path == child_path
+        || (child_path.starts_with(parent_path)
+            && child_path.as_bytes().get(parent_path.len()) == Some(&b'/'))
+}
+
+/// Directional scope containment (`grant_scope >= target_scope`) across boards.
+///
+/// Returns `true` only when `grant_scope` on `grant_board_id` completely covers `target_scope` on
+/// `target_board_id` (e.g. `board:*` covers any non-agent scope, `board:<id>` covers any scope on
+/// that board, `path:dir` covers `path:dir/file` and `sym:dir/file#fn`, `path:file` covers
+/// `sym:file#fn`, and exact equal scopes cover themselves). Narrow scopes never cover enclosing
+/// files, parent directories, sibling paths, or whole boards.
+pub(super) fn scope_covers_on_boards(
+    grant_scope: &str,
+    grant_board_id: u64,
+    target_scope: &str,
+    target_board_id: u64,
+) -> bool {
+    if grant_scope.starts_with("agent:") || target_scope.starts_with("agent:") {
+        return grant_scope == target_scope;
+    }
+    if grant_scope == "board:*" {
+        return true;
+    }
+    if target_scope == "board:*" {
+        return false;
+    }
+    let target_effective_board = parse_board_scope_id(target_scope).unwrap_or(target_board_id);
+    if let Some(grant_whole_board) = parse_board_scope_id(grant_scope) {
+        return grant_whole_board == target_effective_board;
+    }
+    if parse_board_scope_id(target_scope).is_some() {
+        return false;
+    }
+    if grant_board_id != target_board_id {
+        return false;
+    }
+    if let Some(grant_path) = grant_scope.strip_prefix("path:") {
+        if let Some(target_path) = target_scope.strip_prefix("path:") {
+            return path_covers(grant_path, target_path);
+        }
+        if let Some(target_sym) = target_scope.strip_prefix("sym:") {
+            return target_sym
+                .rsplit_once('#')
+                .is_some_and(|(target_file, _)| path_covers(grant_path, target_file));
+        }
+        return false;
+    }
+    grant_scope == target_scope
+}
+
 fn dir_prefix_overlap(held: &str, target: &str) -> bool {
     let held_file = held
         .strip_prefix("path:")
@@ -428,6 +484,97 @@ mod tests {
         // The case of a symbol matters everywhere.
         assert_ne!(normalize("sym:a.rs#Login"), normalize("sym:a.rs#login"));
         assert_eq!(normalize("src//./a.rs"), "path:src/a.rs");
+    }
+
+    #[test]
+    fn scope_containment_is_strictly_directional_across_symbols_paths_and_boards() {
+        // Exact match and parent -> child containment succeed.
+        assert!(scope_covers_on_boards(
+            "sym:src/vault.rs#helper",
+            1,
+            "sym:src/vault.rs#helper",
+            1
+        ));
+        assert!(scope_covers_on_boards(
+            "path:src/vault.rs",
+            1,
+            "sym:src/vault.rs#helper",
+            1
+        ));
+        assert!(scope_covers_on_boards(
+            "path:src",
+            1,
+            "path:src/vault.rs",
+            1
+        ));
+        assert!(scope_covers_on_boards(
+            "path:src",
+            1,
+            "sym:src/vault.rs#helper",
+            1
+        ));
+        assert!(scope_covers_on_boards("board:1", 1, "path:src/vault.rs", 1));
+        assert!(scope_covers_on_boards("board:1", 1, "board:1", 1));
+        assert!(scope_covers_on_boards("board:*", 1, "board:2", 2));
+        assert!(scope_covers_on_boards("board:*", 1, "path:src/vault.rs", 2));
+
+        // Narrow grants must NEVER amplify to enclosing files, parent dirs, siblings, or boards.
+        assert!(!scope_covers_on_boards(
+            "sym:src/vault.rs#helper",
+            1,
+            "path:src/vault.rs",
+            1
+        ));
+        assert!(!scope_covers_on_boards(
+            "sym:src/vault.rs#helper",
+            1,
+            "sym:src/vault.rs#other",
+            1
+        ));
+        assert!(!scope_covers_on_boards(
+            "sym:src/vault.rs#helper",
+            1,
+            "path:src",
+            1
+        ));
+        assert!(!scope_covers_on_boards(
+            "sym:src/vault.rs#helper",
+            1,
+            "board:1",
+            1
+        ));
+        assert!(!scope_covers_on_boards(
+            "path:src/safe.rs",
+            1,
+            "path:src",
+            1
+        ));
+        assert!(!scope_covers_on_boards(
+            "path:src/safe.rs",
+            1,
+            "path:src/vault.rs",
+            1
+        ));
+        assert!(!scope_covers_on_boards("path:src/safe.rs", 1, "board:1", 1));
+        assert!(!scope_covers_on_boards(
+            "path:src",
+            1,
+            "path:src2/vault.rs",
+            1
+        ));
+        assert!(!scope_covers_on_boards(
+            "path:src/vault.rs",
+            1,
+            "path:src/vault.rs",
+            2
+        ));
+        assert!(!scope_covers_on_boards(
+            "board:1",
+            1,
+            "path:src/vault.rs",
+            2
+        ));
+        assert!(!scope_covers_on_boards("board:1", 1, "board:*", 1));
     }
 
     #[cfg(windows)]

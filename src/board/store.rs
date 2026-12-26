@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeSet,
-    fs,
     path::{self, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -24,12 +23,20 @@ use crate::{
             normalize_public_key_hex, verify_agent_auth, verify_credentials,
         },
         memory::check_count,
+        moderation::{
+            ALL_AGENT_PERMS, AgentPerm, MAX_RATE_LIMIT_EVENTS_PER_AGENT, TripcodeRateLimitConfig,
+            enforce_agent_perm, enforce_and_record_tripcode_budget, format_agent_perms,
+            parse_agent_perms,
+        },
         schema::{
             META_BOARD_INSTANCE_ID, META_SESSION_FALLBACK_SECRET, migrate, read_meta_bytes_32,
         },
         scope::normalize_scope,
     },
-    database::open_sqlite_wal,
+    database::{
+        SqlitePathCheckError, open_sqlite_wal, prepare_sqlite_parent_dirs,
+        validate_sqlite_db_and_sidecars,
+    },
 };
 
 /// Most scopes of one question about the board.
@@ -61,8 +68,8 @@ fn system_now_ms() -> u64 {
 /// What a board stores about a workspace: enough to recognize it, but not where it is, because
 /// agents of other projects can use the same board.
 fn workspace_digest(root: &Path) -> Option<String> {
-    let root = fs::canonicalize(root)
-        .or_else(|_| path::absolute(root))
+    let root = oms_platform_user::canonicalize(root)
+        .or_else(|_| path::absolute(root).map(|abs| oms_platform_user::shell_path(&abs)))
         .ok()?;
     Some(sha256_hex(root.to_string_lossy().as_bytes()))
 }
@@ -89,6 +96,7 @@ pub struct BoardStoreConfig {
     pub db_path: PathBuf,
     pub workspace_root: Option<PathBuf>,
     pub moderator_public_keys: BTreeSet<String>,
+    pub rate_limit: TripcodeRateLimitConfig,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -102,6 +110,7 @@ impl std::fmt::Debug for BoardStoreConfig {
             .field("db_path", &self.db_path)
             .field("workspace_root", &self.workspace_root)
             .field("moderator_public_keys", &self.moderator_public_keys)
+            .field("rate_limit", &self.rate_limit)
             .finish()
     }
 }
@@ -113,6 +122,7 @@ impl BoardStoreConfig {
             db_path: db_path.into(),
             workspace_root: None,
             moderator_public_keys: BTreeSet::new(),
+            rate_limit: TripcodeRateLimitConfig::default(),
             clock_ms: Arc::new(system_now_ms),
         }
     }
@@ -125,6 +135,7 @@ impl BoardStoreConfig {
             db_path,
             workspace_root: Some(root),
             moderator_public_keys: BTreeSet::new(),
+            rate_limit: TripcodeRateLimitConfig::default(),
             clock_ms: Arc::new(system_now_ms),
         }
     }
@@ -148,6 +159,23 @@ impl BoardStoreConfig {
         self
     }
 
+    /// Configure the per-tripcode sliding-window rate limit (`CS-37`).
+    ///
+    /// `max_posts_per_window` is clamped to [`MAX_RATE_LIMIT_EVENTS_PER_AGENT`] (`512`) so the
+    /// bounded event retention table can never silently disable enforcement.
+    pub fn with_rate_limit(mut self, max_posts_per_window: u64, window_ms: u64) -> Self {
+        let max_cap = u64::try_from(MAX_RATE_LIMIT_EVENTS_PER_AGENT).unwrap_or(512);
+        self.rate_limit.max_posts_per_window = max_posts_per_window.min(max_cap);
+        self.rate_limit.window_ms = window_ms.max(1);
+        self
+    }
+
+    /// Configure an optional finite mutation budget granted to newly registered tripcodes.
+    pub fn with_default_tripcode_budget(mut self, budget: Option<u64>) -> Self {
+        self.rate_limit.default_budget = budget;
+        self
+    }
+
     /// Inject a deterministic wall-clock source in milliseconds (useful for deterministic lease tests).
     pub fn with_clock(mut self, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.clock_ms = clock_ms;
@@ -166,6 +194,7 @@ pub(super) struct AgentRow {
     pub(super) clade: String,
     pub(super) banned: bool,
     pub(super) inbox_ack_watermark: u64,
+    pub(super) perms: Vec<AgentPerm>,
 }
 
 /// Thread-safe SQLite WAL governed multi-agent epistemic [`BoardStore`].
@@ -198,11 +227,21 @@ impl std::fmt::Debug for BoardStore {
 impl BoardStore {
     /// Open or initialize a SQLite WAL [`BoardStore`] with [`BoardStoreConfig`].
     pub fn open(config: BoardStoreConfig) -> Result<Self, BoardError> {
-        if let Some(parent) = config.db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        let max_rate_cap = u64::try_from(MAX_RATE_LIMIT_EVENTS_PER_AGENT).unwrap_or(512);
+        if config.rate_limit.max_posts_per_window > max_rate_cap {
+            return Err(BoardError::InvalidArgument(format!(
+                "rate limit `max_posts_per_window` must be <= {max_rate_cap}, got {}",
+                config.rate_limit.max_posts_per_window
+            )));
         }
+        if config.rate_limit.window_ms == 0 {
+            return Err(BoardError::InvalidArgument(
+                "rate limit `window_ms` must be >= 1".into(),
+            ));
+        }
+        prepare_sqlite_parent_dirs(&config.db_path, config.workspace_root.as_deref())
+            .map_err(map_sqlite_path_error)?;
+        validate_sqlite_db_and_sidecars(&config.db_path, false).map_err(map_sqlite_path_error)?;
         let mut conn = open_sqlite_wal(&config.db_path)?;
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -320,6 +359,18 @@ impl BoardStore {
         public_key_hex: &str,
         seq: u64,
     ) -> Result<(), BoardError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.consume_signed_seq_in_tx(&tx, public_key_hex, seq)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn consume_signed_seq_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        public_key_hex: &str,
+        seq: u64,
+    ) -> Result<(), BoardError> {
         if seq == 0 {
             return Err(BoardError::InvalidSignature(
                 "signed sequence number must be >= 1".into(),
@@ -328,7 +379,6 @@ impl BoardStore {
         let seq_i64 = i64::try_from(seq).map_err(|_| {
             BoardError::InvalidSignature("signed sequence number exceeds supported range".into())
         })?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prev_opt: Option<i64> = tx
             .query_row(
                 "SELECT last_seq FROM signed_auth_sequences WHERE public_key_hex = ?1",
@@ -346,7 +396,7 @@ impl BoardStore {
                 )));
             }
         }
-        let now_ms = self.now_ms(&tx)?;
+        let now_ms = self.now_ms(tx)?;
         tx.execute(
             "INSERT INTO signed_auth_sequences (public_key_hex, last_seq, updated_at_ms)
              VALUES (?1, ?2, ?3)
@@ -359,7 +409,6 @@ impl BoardStore {
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
             ],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -463,7 +512,7 @@ impl BoardStore {
         Ok(out)
     }
 
-    pub(super) fn with_authenticated_read<T, F>(
+    pub(super) fn with_authenticated_agent<T, F>(
         &self,
         auth: AuthInput<'_>,
         binding: &SignedRequestBinding,
@@ -490,6 +539,27 @@ impl BoardStore {
         Ok(out)
     }
 
+    pub(super) fn with_authenticated_read<T, F>(
+        &self,
+        auth: AuthInput<'_>,
+        binding: &SignedRequestBinding,
+        operation: F,
+    ) -> Result<T, BoardError>
+    where
+        F: FnOnce(&Transaction<'_>, &AgentRow, u64, u64) -> Result<T, BoardError>,
+    {
+        self.with_authenticated_agent(auth, binding, |tx, agent, wm, now_ms| {
+            if agent.banned {
+                return Err(BoardError::PermissionDenied(format!(
+                    "agent `{}` is banned",
+                    agent.handle
+                )));
+            }
+            enforce_agent_perm(agent, AgentPerm::Read)?;
+            operation(tx, agent, wm, now_ms)
+        })
+    }
+
     /// Read from one state of the board, even when another process writes at the same time.
     pub(super) fn with_snapshot<T>(
         &self,
@@ -503,6 +573,101 @@ impl BoardStore {
         read(&tx)
     }
 
+    /// Verify `auth` against `binding` and execute `read` inside one atomic snapshot (consuming
+    /// `signed_seq` in the same immediate transaction when `auth` is [`AgentAuth::Signed`], and
+    /// avoiding a write transaction otherwise).
+    pub(super) fn with_authenticated_snapshot<T, F>(
+        &self,
+        auth: &AgentAuth,
+        binding: &SignedRequestBinding,
+        read: F,
+    ) -> Result<T, BoardError>
+    where
+        F: FnOnce(&Transaction<'_>, &str, Option<u64>, bool, bool) -> Result<T, BoardError>,
+    {
+        let proof = verify_agent_auth(auth, &self.instance_id, binding)?;
+        let is_cfg_mod = self
+            .config
+            .moderator_public_keys
+            .contains(&proof.identity.public_key_hex.to_lowercase());
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        if let Some(seq) = proof.signed_seq {
+            let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            self.consume_signed_seq_in_tx(&tx, &proof.identity.public_key_hex, seq)?;
+            let (caller_id_opt, is_moderator, is_banned) =
+                Self::lookup_verified_agent_in_tx(&tx, &proof.identity, is_cfg_mod)?;
+            let out = read(
+                &tx,
+                &proof.identity.handle,
+                caller_id_opt,
+                is_moderator,
+                is_banned,
+            )?;
+            tx.commit()?;
+            Ok(out)
+        } else {
+            let tx = guard.transaction()?;
+            let (caller_id_opt, is_moderator, is_banned) =
+                Self::lookup_verified_agent_in_tx(&tx, &proof.identity, is_cfg_mod)?;
+            read(
+                &tx,
+                &proof.identity.handle,
+                caller_id_opt,
+                is_moderator,
+                is_banned,
+            )
+        }
+    }
+
+    fn lookup_verified_agent_in_tx(
+        tx: &Transaction<'_>,
+        verified: &VerifiedIdentity,
+        is_cfg_mod: bool,
+    ) -> Result<(Option<u64>, bool, bool), BoardError> {
+        let existing: Option<(u64, String, bool, bool)> = tx
+            .query_row(
+                "SELECT id, public_key_hex, is_moderator, banned FROM agents WHERE handle = ?1",
+                params![verified.handle],
+                |row| {
+                    Ok((
+                        read_u64(row, 0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, i64>(3)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((id, stored_pk, stored_mod, banned)) = existing {
+            if !stored_pk.eq_ignore_ascii_case(&verified.public_key_hex) {
+                return Err(BoardError::IdentitySpoofRejected {
+                    claimed_handle: verified.handle.clone(),
+                    actual_handle: format!("{} (public key mismatch)", verified.handle),
+                });
+            }
+            return Ok((Some(id), stored_mod || is_cfg_mod, banned));
+        }
+
+        let registered: Option<String> = tx
+            .query_row(
+                "SELECT handle FROM agents WHERE public_key_hex = ?1",
+                params![verified.public_key_hex],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(handle) = registered {
+            return Err(BoardError::IdentitySpoofRejected {
+                claimed_handle: verified.handle.clone(),
+                actual_handle: format!("{handle} (this key already has that handle)"),
+            });
+        }
+
+        Ok((None, is_cfg_mod, false))
+    }
+
     fn ensure_agent_in_tx(
         tx: &Transaction<'_>,
         verified: &VerifiedIdentity,
@@ -511,10 +676,11 @@ impl BoardStore {
     ) -> Result<AgentRow, BoardError> {
         let existing: Option<AgentRow> = tx
             .query_row(
-                "SELECT id, handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark
+                "SELECT id, handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, perms
                  FROM agents WHERE handle = ?1",
                 params![verified.handle],
                 |row| {
+                    let perms_csv: String = row.get(9)?;
                     Ok(AgentRow {
                         id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
                         handle: row.get(1)?,
@@ -525,6 +691,7 @@ impl BoardStore {
                         clade: row.get(6)?,
                         banned: row.get::<_, i64>(7)? != 0,
                         inbox_ack_watermark: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                        perms: parse_agent_perms(&perms_csv),
                     })
                 },
             )
@@ -572,9 +739,10 @@ impl BoardStore {
             });
         }
 
+        let default_perms_csv = format_agent_perms(ALL_AGENT_PERMS);
         tx.execute(
-            "INSERT INTO agents (handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7)",
+            "INSERT INTO agents (handle, name, tripcode, public_key_hex, is_moderator, clade, banned, inbox_ack_watermark, created_at_ms, perms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8)",
             params![
                 verified.handle,
                 verified.name,
@@ -583,6 +751,7 @@ impl BoardStore {
                 i64::from(grant_moderator),
                 verified.clade,
                 i64::try_from(now_ms).unwrap_or(i64::MAX),
+                default_perms_csv,
             ],
         )?;
         let id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
@@ -596,6 +765,7 @@ impl BoardStore {
             clade: verified.clade.clone(),
             banned: false,
             inbox_ack_watermark: 0,
+            perms: ALL_AGENT_PERMS.to_vec(),
         })
     }
 
@@ -656,7 +826,15 @@ impl BoardStore {
         self.with_mutation_tx(
             AuthInput::Public(auth),
             &binding,
-            |tx, _agent, wm, _prev_wm, _now_ms| {
+            |tx, agent, wm, _prev_wm, now_ms| {
+                enforce_agent_perm(agent, AgentPerm::Garden)?;
+                enforce_and_record_tripcode_budget(
+                    tx,
+                    agent,
+                    self.config().rate_limit,
+                    wm,
+                    now_ms,
+                )?;
                 tx.execute(
                     "INSERT INTO boards (key, parent_id, name, kind, created_at_watermark)
                  VALUES (?1, 1, ?2, 'sub', ?3)",
@@ -695,6 +873,14 @@ pub(super) fn read_clock_watermark_conn(conn: &Connection) -> Result<u64, BoardE
         row.get(0)
     })?;
     u64::try_from(wm).map_err(|_| BoardError::ClockOverflow)
+}
+
+fn map_sqlite_path_error(err: SqlitePathCheckError) -> BoardError {
+    match err {
+        SqlitePathCheckError::NotFound => BoardError::NotFound("board database not found".into()),
+        SqlitePathCheckError::Rejected(msg) => BoardError::InvalidArgument(msg),
+        SqlitePathCheckError::Io(io_err) => BoardError::Io(io_err),
+    }
 }
 
 fn read_board_mounts(conn: &Connection, board_id: u64) -> Result<Vec<String>, BoardError> {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     claim::{ClaimStanding, load_claim_from_conn, load_claim_post_types},
     error::BoardError,
+    hierarchy::board_visible_ids_conn,
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
     post::load_post_from_conn,
     post_type::{PostType, validate_epistemic_tier},
@@ -91,6 +92,9 @@ pub struct BoardSearchQuery {
     pub scope: Vec<String>,
     #[serde(default)]
     pub include_obsolete: bool,
+    /// Optional viewer board ID restricting results to `vis(from_board_id) = anc*(c) ∪ desc(c)`.
+    #[serde(default)]
+    pub from_board_id: Option<u64>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -183,11 +187,25 @@ impl BoardStore {
             return Ok(Vec::new());
         }
 
+        let visible_boards: Option<BTreeSet<u64>> = match request.from_board_id {
+            Some(viewer_bid) => Some(
+                board_visible_ids_conn(conn, viewer_bid)?
+                    .into_iter()
+                    .collect(),
+            ),
+            None => None,
+        };
+        let board_visible = |item_board_id: u64| -> bool {
+            visible_boards
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&item_board_id))
+        };
         let kind_allowed = |kind: SearchKind| -> bool {
             request.kinds.is_empty() || request.kinds.contains(&kind)
         };
         let scope_matches = |item_scopes: &[String], item_board_id: u64| {
-            is_in_wanted_scope(&norm_scopes, item_scopes, item_board_id)
+            board_visible(item_board_id)
+                && is_in_wanted_scope(&norm_scopes, item_scopes, item_board_id)
         };
 
         let mut hits: Vec<BoardSearchHit> = Vec::new();

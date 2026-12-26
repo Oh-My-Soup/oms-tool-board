@@ -12,9 +12,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::{
     error::BoardError,
+    hierarchy::{board_ancestors_conn, load_alias_class_scopes},
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
-    scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
-    store::{BoardStore, read_clock_watermark_conn},
+    moderation::{AgentPerm, enforce_agent_perm, find_active_grant_for_agent},
+    scope::{
+        ANY_BOARD_SCOPE, parse_board_scope_id, scope_covers_on_boards, scope_to_turf_scope,
+        scopes_overlap_on_boards,
+    },
+    store::{AgentRow, BoardStore, read_clock_watermark_conn},
 };
 
 /// Default `DIBS` lease TTL in milliseconds when not explicitly specified (5 minutes).
@@ -22,6 +27,9 @@ pub const DEFAULT_DIBS_TTL_MS: u64 = 300_000;
 
 /// Hard upper bound on `DIBS` or `CONCERN` TTL in milliseconds (24 hours).
 pub const MAX_TURF_TTL_MS: u64 = 86_400_000;
+
+/// How long the `HALT` of an agent that is not a moderator lasts when it sets no limit (1 hour).
+pub const DEFAULT_HALT_TTL_MS: u64 = 3_600_000;
 
 /// Active or stale `DIBS` turf lock entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +67,8 @@ pub struct HaltView {
     pub reason: Option<String>,
     pub active: bool,
     pub halted_watermark: u64,
+    /// When the stop ends by itself. Only a stop by a moderator can go on until somebody lifts it.
+    pub expires_at_ms: Option<u64>,
 }
 
 /// Governance `RFC` summary view.
@@ -172,25 +182,33 @@ impl BoardStore {
         let binding = SignedRequestBinding::may_write_on_board(board_id, raw_scope.as_ref())?;
         let target_scope = self.normalize_scope_str(raw_scope.as_ref())?;
         let effective_board_id = parse_board_scope_id(&target_scope).unwrap_or(board_id);
-        self.with_authenticated_read(auth, &binding, |tx, agent, wm, now_ms| {
+        self.with_authenticated_agent(auth, &binding, |tx, agent, wm, now_ms| {
             let mut block_reasons = Vec::new();
             let mut reasons = Vec::new();
 
             if agent.banned {
-                reasons.push(format!("Agent `{}` is banned.", agent.handle));
-                block_reasons.push(WriteBlockReason::AgentBanned {
-                    handle: agent.handle.clone(),
+                return Ok(MayWriteDecision {
+                    allowed: false,
+                    agent: agent.handle.clone(),
+                    target_scope,
+                    block_reasons: vec![WriteBlockReason::AgentBanned {
+                        handle: agent.handle.clone(),
+                    }],
+                    reasons: vec![format!("Agent `{}` is banned.", agent.handle)],
+                    watermark: wm,
                 });
             }
+            enforce_agent_perm(agent, AgentPerm::Read)?;
 
-            // 1. Evaluate Verus-verified `BoardGovernanceState::evaluate_may_write` (Theorems 1 & 2).
-            let active_halts = load_active_halt_rows(tx)?;
-            let matching_halts = matching_halts_for_target(
-                &active_halts,
+            // 1. Evaluate Verus-verified `BoardGovernanceState::evaluate_may_write` (Theorems 1 & 2),
+            //    honoring symbol `alias_root` equivalence classes and ancestor-board HALTs.
+            let (candidate_scopes, matching_halts) = matching_halts_with_ancestors_and_aliases(
+                tx,
                 &agent.handle,
                 &target_scope,
                 effective_board_id,
-            );
+                now_ms,
+            )?;
             let lock_rows = load_all_lock_rows(tx, now_ms, wm)?;
             let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
             let target_turf = scope_to_turf_scope(&target_scope, effective_board_id).unwrap_or(
@@ -227,17 +245,20 @@ impl BoardStore {
                 }
             }
 
-            // 2. Collect overlapping live foreign DIBS locks (honoring kernel BlockedByDibs + directory prefixes).
+            // 2. Collect overlapping live foreign DIBS locks (honoring kernel BlockedByDibs,
+            //    directory prefixes, and `alias_root` symbol classes).
             let mut reported_dibs = false;
             for lock in &lock_rows {
                 if !lock.view.stale
                     && lock.view.holder != agent.handle
-                    && scopes_overlap_on_boards(
-                        &lock.view.scope,
-                        lock.board_id,
-                        &target_scope,
-                        effective_board_id,
-                    )
+                    && candidate_scopes.iter().any(|candidate| {
+                        scopes_overlap_on_boards(
+                            &lock.view.scope,
+                            lock.board_id,
+                            candidate,
+                            effective_board_id,
+                        )
+                    })
                 {
                     reported_dibs = true;
                     reasons.push(format!(
@@ -273,27 +294,39 @@ impl BoardStore {
                 }
             }
 
-            // 3. Check active CONCERN holds overlapping `target_scope` on the same board.
-            let holds = load_active_hold_rows(tx, now_ms)?;
-            for hold in holds {
-                if hold.view.holder != agent.handle
-                    && scopes_overlap_on_boards(
-                        &hold.view.scope,
-                        hold.board_id,
-                        &target_scope,
-                        effective_board_id,
-                    )
-                {
-                    reasons.push(format!(
-                        "Scope `{target_scope}` has an active CONCERN hold by `{}`: {}",
-                        hold.view.holder, hold.view.reason
-                    ));
-                    block_reasons.push(WriteBlockReason::BlockedByConcern {
-                        holder: hold.view.holder,
-                        scope: hold.view.scope,
-                        reason: hold.view.reason,
-                        until_ms: hold.view.until_ms,
-                    });
+            // 3. Check active CONCERN holds overlapping `target_scope` (unless cleared by a
+            //    persisted RFC `write`/`delete` grant in `grants`).
+            let active_grant = find_active_grant_for_agent(
+                tx,
+                agent.id,
+                effective_board_id,
+                &target_scope,
+                now_ms,
+            )?;
+            if active_grant.is_none() {
+                let holds = load_active_hold_rows(tx, now_ms)?;
+                for hold in holds {
+                    if hold.view.holder != agent.handle
+                        && candidate_scopes.iter().any(|candidate| {
+                            scopes_overlap_on_boards(
+                                &hold.view.scope,
+                                hold.board_id,
+                                candidate,
+                                effective_board_id,
+                            )
+                        })
+                    {
+                        reasons.push(format!(
+                            "Scope `{target_scope}` has an active CONCERN hold by `{}`: {}",
+                            hold.view.holder, hold.view.reason
+                        ));
+                        block_reasons.push(WriteBlockReason::BlockedByConcern {
+                            holder: hold.view.holder,
+                            scope: hold.view.scope,
+                            reason: hold.view.reason,
+                            until_ms: hold.view.until_ms,
+                        });
+                    }
                 }
             }
 
@@ -310,18 +343,26 @@ impl BoardStore {
 
     /// `turf`: Inspect active/stale `DIBS` locks, `CONCERN` holds, active `HALT`s, and `RFC`s.
     pub fn turf(&self, filter_scopes: Option<&[String]>) -> Result<TurfView, BoardError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
+        self.turf_with_conn(&guard, filter_scopes)
+    }
+
+    pub(super) fn turf_with_conn(
+        &self,
+        conn: &Connection,
+        filter_scopes: Option<&[String]>,
+    ) -> Result<TurfView, BoardError> {
         let mut normalized_filters = Vec::new();
         if let Some(raw_list) = filter_scopes {
             for raw in raw_list {
                 normalized_filters.push(self.normalize_scope_str(raw)?);
             }
         }
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| BoardError::PreconditionFailed("board mutex poisoned".into()))?;
-        let now_ms = self.now_ms(&guard)?;
-        let wm = read_clock_watermark_conn(&guard)?;
+        let now_ms = self.now_ms(conn)?;
+        let wm = read_clock_watermark_conn(conn)?;
         let matches_filter = |scope: &str, item_board_id: u64| -> bool {
             normalized_filters.is_empty()
                 || normalized_filters.iter().any(|filter| {
@@ -329,22 +370,22 @@ impl BoardStore {
                 })
         };
 
-        let locks = load_all_lock_rows(&guard, now_ms, wm)?
+        let locks = load_all_lock_rows(conn, now_ms, wm)?
             .into_iter()
             .filter(|lock| matches_filter(&lock.view.scope, lock.board_id))
             .map(|lock| lock.view)
             .collect();
-        let holds = load_active_hold_rows(&guard, now_ms)?
+        let holds = load_active_hold_rows(conn, now_ms)?
             .into_iter()
             .filter(|hold| matches_filter(&hold.view.scope, hold.board_id))
             .map(|hold| hold.view)
             .collect();
-        let halts = load_active_halt_rows(&guard)?
+        let halts = load_active_halt_rows(conn, now_ms)?
             .into_iter()
             .filter(|halt| matches_filter(&halt.view.scope, halt.board_id))
             .map(|halt| halt.view)
             .collect();
-        let rfcs = load_rfc_rows(&guard)?
+        let rfcs = load_rfc_rows(conn)?
             .into_iter()
             .filter(|(rfc_board_id, rfc)| matches_filter(&rfc.scope, *rfc_board_id))
             .map(|(_, rfc)| rfc)
@@ -387,9 +428,9 @@ impl LockRow {
 }
 
 #[derive(Debug, Clone)]
-struct HoldRow {
-    board_id: u64,
-    view: ConcernHoldView,
+pub(super) struct HoldRow {
+    pub(super) board_id: u64,
+    pub(super) view: ConcernHoldView,
 }
 
 #[derive(Debug, Clone)]
@@ -398,27 +439,74 @@ pub(super) struct HaltRow {
     pub(super) view: HaltView,
 }
 
-pub(super) fn matching_halts_for_target(
-    active_halts: &[HaltRow],
+impl HaltRow {
+    fn stops_all_work_of(&self, agent_handle: &str, boards: &[u64]) -> bool {
+        let scope = self.view.scope.as_str();
+        scope == ANY_BOARD_SCOPE
+            || scope.strip_prefix("agent:") == Some(agent_handle)
+            || parse_board_scope_id(scope).is_some_and(|board_id| boards.contains(&board_id))
+    }
+}
+
+/// Collect `alias_root` candidate scopes and all active `HALT` rows covering `target_scope` on
+/// `board_id`, including aliased scopes, global/agent HALTs, and ancestor whole-board HALTs.
+///
+/// Fails closed with [`BoardError::NotFound`] if `board_id` does not exist.
+pub(super) fn matching_halts_with_ancestors_and_aliases(
+    conn: &Connection,
     agent_handle: &str,
     target_scope: &str,
-    target_board_id: u64,
-) -> Vec<HaltRow> {
-    let agent_scope = format!("agent:{agent_handle}");
-    active_halts
-        .iter()
-        .filter(|halt| {
-            halt.view.scope == "board:*"
-                || halt.view.scope == agent_scope
-                || scopes_overlap_on_boards(
-                    &halt.view.scope,
-                    halt.board_id,
-                    target_scope,
-                    target_board_id,
-                )
-        })
-        .cloned()
-        .collect()
+    board_id: u64,
+    now_ms: u64,
+) -> Result<(Vec<String>, Vec<HaltRow>), BoardError> {
+    let ancestor_boards = board_ancestors_conn(conn, board_id)?;
+    let candidate_scopes = load_alias_class_scopes(conn, target_scope)?;
+    let mut matching_halts = load_active_halt_rows(conn, now_ms)?;
+    matching_halts.retain(|halt| {
+        halt.stops_all_work_of(agent_handle, &ancestor_boards)
+            || candidate_scopes.iter().any(|candidate| {
+                scopes_overlap_on_boards(&halt.view.scope, halt.board_id, candidate, board_id)
+            })
+    });
+    Ok((candidate_scopes, matching_halts))
+}
+
+/// The active stops that hold for `agent_handle` on `board_id` whatever it works on, so without
+/// those of single files, directories and symbols.
+pub(super) fn halts_of_all_work(
+    conn: &Connection,
+    agent_handle: &str,
+    board_id: u64,
+    now_ms: u64,
+) -> Result<Vec<HaltRow>, BoardError> {
+    let ancestor_boards = board_ancestors_conn(conn, board_id)?;
+    let mut halts = load_active_halt_rows(conn, now_ms)?;
+    halts.retain(|halt| halt.stops_all_work_of(agent_handle, &ancestor_boards));
+    Ok(halts)
+}
+
+/// The active stops that an `UNHALT` of `scope` by this agent lifts. A moderator lifts all of them,
+/// any other agent only its own.
+pub(super) fn halts_that_unhalt_lifts(
+    conn: &Connection,
+    agent: &AgentRow,
+    scope: &str,
+    board_id: u64,
+    now_ms: u64,
+) -> Result<Vec<HaltRow>, BoardError> {
+    let whole_board = parse_board_scope_id(scope);
+    let mut halts = load_active_halt_rows(conn, now_ms)?;
+    halts.retain(|halt| {
+        let is_in_scope = match whole_board {
+            _ if scope == ANY_BOARD_SCOPE => true,
+            Some(lifted_board) => {
+                scope_covers_on_boards(scope, lifted_board, &halt.view.scope, halt.board_id)
+            }
+            None => halt.board_id == board_id && halt.view.scope == scope,
+        };
+        is_in_scope && (agent.is_moderator || halt.view.halted_by == agent.handle)
+    });
+    Ok(halts)
 }
 
 pub(super) fn build_kernel_governance_state(
@@ -472,7 +560,10 @@ pub(super) fn load_all_lock_rows(
     Ok(rows)
 }
 
-fn load_active_hold_rows(conn: &Connection, now_ms: u64) -> Result<Vec<HoldRow>, BoardError> {
+pub(super) fn load_active_hold_rows(
+    conn: &Connection,
+    now_ms: u64,
+) -> Result<Vec<HoldRow>, BoardError> {
     let mut stmt = conn.prepare(
         "SELECT id, board_id, scope, holder_handle, thread_id, post_id, reason, until_ms, watermark
          FROM concern_holds WHERE until_ms > ?1 ORDER BY id",
@@ -497,13 +588,28 @@ fn load_active_hold_rows(conn: &Connection, now_ms: u64) -> Result<Vec<HoldRow>,
     Ok(rows)
 }
 
-pub(super) fn load_active_halt_rows(conn: &Connection) -> Result<Vec<HaltRow>, BoardError> {
+pub(super) fn load_active_halt_rows(
+    conn: &Connection,
+    now_ms: u64,
+) -> Result<Vec<HaltRow>, BoardError> {
     let mut stmt = conn.prepare(
-        "SELECT id, board_id, scope, halted_by_handle, post_id, reason, active, halted_watermark
-         FROM halts WHERE active = 1 ORDER BY id",
+        "SELECT h.id, h.board_id, h.scope, h.halted_by_handle, h.post_id, h.reason, h.active,
+                h.halted_watermark, p.created_at_ms, p.ttl_ms, a.is_moderator
+         FROM halts h
+         JOIN posts p ON p.id = h.post_id
+         JOIN agents a ON a.id = p.author_id
+         WHERE h.active = 1 ORDER BY h.id",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([], |row| {
+            let created_at_ms = u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+            let limit_ms = row
+                .get::<_, Option<i64>>(9)?
+                .and_then(|value| u64::try_from(value).ok());
+            // Boards of earlier versions have stops without a limit from agents that could not lift
+            // them again.
+            let by_moderator = row.get::<_, i64>(10)? != 0;
+            let limit_ms = limit_ms.or((!by_moderator).then_some(DEFAULT_HALT_TTL_MS));
             Ok(HaltRow {
                 board_id: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
                 view: HaltView {
@@ -514,10 +620,12 @@ pub(super) fn load_active_halt_rows(conn: &Connection) -> Result<Vec<HaltRow>, B
                     reason: row.get(5)?,
                     active: row.get::<_, i64>(6)? != 0,
                     halted_watermark: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    expires_at_ms: limit_ms.map(|limit| created_at_ms.saturating_add(limit)),
                 },
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    rows.retain(|halt| halt.view.expires_at_ms.is_none_or(|end| now_ms < end));
     Ok(rows)
 }
 

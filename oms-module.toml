@@ -16,6 +16,11 @@ protocol_range = "^0.1.0"
 negotiated_features = ["streaming_progress"]
 
 [[interfaces.capabilities]]
+cap = "process_spawn"
+allowed_program_handles = ["git"]
+allow_network = true
+
+[[interfaces.capabilities]]
 cap = "fs_read"
 root_handle = "workspace-root"
 

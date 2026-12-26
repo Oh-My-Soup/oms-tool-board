@@ -261,6 +261,44 @@ fn an_old_board_keeps_the_votes_of_two_keys_with_one_tripcode() {
 }
 
 #[test]
+fn an_old_board_keeps_its_decisions_and_its_stop_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("board.sqlite");
+    write_v1_board(&path);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO rfcs VALUES
+                 (1, 1, 1, 1, 1, 'alice', 'path:src/a.rs', 'write', 60000, 0, 'nacked', 5, 5);
+             INSERT INTO rfc_acks VALUES (1, 2, 'bob', 'lgtm', 2, NULL, 6);
+             INSERT INTO rfc_acks VALUES (1, 3, 'carol', 'nack', 3, 'Too early', 7);
+             INSERT INTO halts VALUES (1, 'board:1', 1, 'alice', 1, 'Wait', 1, 8, NULL, NULL);",
+        )
+        .unwrap();
+
+    let created_at_ms = 1_797_988_480_073;
+    let open_at = |now_ms: u64| {
+        let config = BoardStoreConfig::new(&path).with_clock(Arc::new(move || now_ms));
+        BoardStore::open(config).unwrap().turf(None).unwrap()
+    };
+    let turf = open_at(created_at_ms);
+    assert_eq!(turf.rfcs[0].lgtm_by, ["bob"]);
+    assert_eq!(turf.rfcs[0].nack_by, ["carol"]);
+    assert_eq!(turf.halts.len(), 1);
+    assert_eq!(open_at(created_at_ms + HOUR_MS).halts.len(), 0);
+
+    let reason: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT reason FROM rfc_acks WHERE kind = 'nack'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason, "Too early");
+}
+
+#[test]
 fn an_old_board_gets_the_schema_of_a_new_one() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (old, new) = (dir.path().join("old.sqlite"), dir.path().join("new.sqlite"));

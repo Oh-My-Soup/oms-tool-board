@@ -23,6 +23,7 @@ use crate::{
         },
         render::{format_issue_detail, format_issue_line},
         repository::BeadsRepository,
+        sync::BeadsSyncOptions,
     },
     tool_call::{bounded_details, run_blocking, truncate_preview},
 };
@@ -32,6 +33,9 @@ pub const BEADS_TOOL_ID: &str = "beads";
 
 /// Default workspace root handle advertised in static [`ToolDescriptor`] capabilities.
 pub const BEADS_WORKSPACE_ROOT_HANDLE: &str = "workspace-root";
+
+/// Program handle advertised in static [`ToolDescriptor`] `ProcessSpawn` capability for `sync`.
+pub const BEADS_GIT_PROGRAM_HANDLE: &str = "git";
 
 /// Maximum batch IDs accepted in a single `close` operation.
 pub const BEADS_BATCH_ID_CAP: usize = 50;
@@ -91,6 +95,10 @@ struct BeadsToolArgs {
     actor: Option<String>,
     #[serde(default, alias = "depType")]
     dep_type: Option<String>,
+    #[serde(default)]
+    remote: Option<String>,
+    #[serde(default, alias = "syncBranch")]
+    sync_branch: Option<String>,
 }
 
 /// Slot 3 [`oms_sdk::Tool`] executor for the native Beads project issue & dependency-DAG tracker.
@@ -183,10 +191,14 @@ impl BeadsToolExecutor {
             "init" => {
                 let repo = self.init_repo(args.prefix.as_deref())?;
                 let prefix = repo.prefix()?;
-                let txt = format!(
+                let mut txt = format!(
                     "Initialized native Beads at {} with issue prefix `{prefix}`.",
                     repo.beads_dir().display()
                 );
+                for warning in repo.import_warnings() {
+                    txt.push('\n');
+                    txt.push_str(warning);
+                }
                 (
                     txt.clone(),
                     serde_json::json!({
@@ -194,6 +206,7 @@ impl BeadsToolExecutor {
                         "text": txt,
                         "prefix": prefix,
                         "root": repo.root().to_string_lossy(),
+                        "warnings": repo.import_warnings(),
                     }),
                 )
             }
@@ -491,6 +504,32 @@ impl BeadsToolExecutor {
                 )
             }
 
+            "sync" => {
+                let allow_network = check_sync_capabilities(&invocation.granted_capabilities)?;
+                let repo = self.open_or_cached_repo()?;
+                let report = repo.sync_with_network_policy(
+                    &BeadsSyncOptions {
+                        remote: args.remote,
+                        sync_ref: args.sync_branch,
+                        ..BeadsSyncOptions::default()
+                    },
+                    allow_network,
+                )?;
+                let mut txt = report.summary.clone();
+                for warning in &report.merge.warnings {
+                    txt.push('\n');
+                    txt.push_str(warning);
+                }
+                (
+                    txt.clone(),
+                    serde_json::json!({
+                        "op": "sync",
+                        "report": report,
+                        "text": txt,
+                    }),
+                )
+            }
+
             other => {
                 return Err(SdkError::InvalidArgument(format!(
                     "unsupported beads operation `{other}`"
@@ -499,6 +538,35 @@ impl BeadsToolExecutor {
         };
         Ok(result)
     }
+}
+
+fn check_sync_capabilities(granted: &[CapabilitySpec]) -> Result<bool, SdkError> {
+    if granted.is_empty() {
+        return Ok(true);
+    }
+    let mut git_spawn_granted = false;
+    let mut allow_network = false;
+    for capability in granted {
+        if let CapabilitySpec::ProcessSpawn {
+            allowed_program_handles,
+            allow_network: cap_network,
+        } = capability
+        {
+            if allowed_program_handles
+                .iter()
+                .any(|handle| handle.as_str() == BEADS_GIT_PROGRAM_HANDLE)
+            {
+                git_spawn_granted = true;
+                allow_network |= *cap_network;
+            }
+        }
+    }
+    if !git_spawn_granted {
+        return Err(SdkError::CapabilityDenied(
+            "beads `sync` requires granted `ProcessSpawn` capability for `git`".into(),
+        ));
+    }
+    Ok(allow_network)
 }
 
 fn collect_beads_ids(args: &BeadsToolArgs) -> Result<Vec<String>, SdkError> {
@@ -562,10 +630,16 @@ impl Tool for BeadsToolExecutor {
     fn descriptor(&self) -> ToolDescriptor {
         #[expect(
             clippy::expect_used,
-            reason = "the handle is a constant that passes validation, and `descriptor` cannot fail"
+            reason = "the handles are constants that pass validation, and `descriptor` cannot fail"
         )]
         let root_handle =
             ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).expect("static handle valid");
+        #[expect(
+            clippy::expect_used,
+            reason = "the handles are constants that pass validation, and `descriptor` cannot fail"
+        )]
+        let git_handle =
+            ResourceHandleId::new(BEADS_GIT_PROGRAM_HANDLE).expect("static git handle valid");
         ToolDescriptor {
             tool_id: BEADS_TOOL_ID.to_owned(),
             description: "Native SQLite WAL Beads project issue, strict dependency-DAG, atomic claim, and persistent project memory tracker."
@@ -579,7 +653,7 @@ impl Tool for BeadsToolExecutor {
                         "enum": [
                             "init", "create", "update", "close", "show", "list",
                             "ready", "blocked", "dep_add", "dep_tree",
-                            "remember", "memory", "prime", "stats"
+                            "remember", "memory", "prime", "stats", "sync"
                         ],
                         "description": "Native Beads operation."
                     },
@@ -629,7 +703,15 @@ impl Tool for BeadsToolExecutor {
                     "query": { "type": "string" },
                     "prefix": { "type": "string" },
                     "actor": { "type": "string" },
-                    "dep_type": { "type": "string" }
+                    "dep_type": { "type": "string" },
+                    "remote": {
+                        "type": "string",
+                        "description": "Optional Git remote name for `sync` (defaults to `.beads/config.yaml` or `origin`)."
+                    },
+                    "sync_branch": {
+                        "type": "string",
+                        "description": "Optional Git branch/ref for `sync` (defaults to `refs/heads/oms-beads`)."
+                    }
                 },
                 "required": ["op"]
             }),
@@ -639,6 +721,10 @@ impl Tool for BeadsToolExecutor {
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
             required_capabilities: vec![
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![git_handle],
+                    allow_network: true,
+                },
                 CapabilitySpec::FsRead {
                     root_handle: root_handle.clone(),
                     subpath: None,
@@ -656,6 +742,22 @@ impl Tool for BeadsToolExecutor {
                 },
             ],
         }
+    }
+
+    /// Only `sync` starts `git`. Everything else works on files of the workspace.
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let op = arguments
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| SdkError::InvalidArgument("beads requires `op`".into()))?;
+        let mut needed = self.descriptor().required_capabilities;
+        if op.trim() != "sync" {
+            needed.retain(|capability| !matches!(capability, CapabilitySpec::ProcessSpawn { .. }));
+        }
+        Ok(needed)
     }
 
     async fn execute(

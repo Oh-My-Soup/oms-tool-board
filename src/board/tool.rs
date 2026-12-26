@@ -2,6 +2,7 @@
 
 mod args;
 mod forum;
+mod schema;
 
 use std::{
     path::PathBuf,
@@ -15,13 +16,16 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
-use self::args::{BoardToolArgs, StringOrVec, path_hashes, resolve_auth};
+use self::{
+    args::{BoardToolArgs, StringOrVec, path_hashes, resolve_auth},
+    schema::board_tool_input_schema,
+};
 use crate::{
     board::{
         error::BoardError,
         identity::{AuthInput, SIGNED_AUTH_DOMAIN, SignedRequestBinding},
         inbox::WatchKind,
-        post::{MAX_COMMENT_DEPTH, PostRequest},
+        post::PostRequest,
         post_type::{EpistemicBasis, PostType},
         search::{BoardSearchQuery, SearchKind, truncate_chars},
         store::{BoardStore, BoardStoreConfig},
@@ -212,6 +216,7 @@ impl BoardToolExecutor {
                         contested: args.contested,
                         scope: scopes_vec,
                         include_obsolete: args.include_obsolete.unwrap_or(false),
+                        from_board_id: args.from_board_id,
                         limit: args.limit,
                         offset: args.offset,
                     },
@@ -464,6 +469,7 @@ impl BoardToolExecutor {
                     error_signatures: args.error_signatures.map_or_default(StringOrVec::into_vec),
                     evidence_refs: args.evidence_refs.map_or_default(StringOrVec::into_vec),
                     file_hashes: path_hashes(args.file_hashes),
+                    perms: args.perms,
                 };
                 let post = store.post_with_auth(auth, &req)?;
                 let standing = match post.claim_id {
@@ -608,7 +614,10 @@ impl BoardToolExecutor {
                     ));
                 }
                 for halt in &turf.halts {
-                    lines.push(format!("Halt {}: by {}", halt.scope, halt.halted_by));
+                    let end = halt
+                        .expires_at_ms
+                        .map_or_default(|end| format!(", ends at {end} ms"));
+                    lines.push(format!("Halt {}: by {}{end}", halt.scope, halt.halted_by));
                 }
                 for rfc in &turf.rfcs {
                     lines.push(format!(
@@ -739,6 +748,59 @@ impl BoardToolExecutor {
                 )
             }
 
+            "resolve_uri" => {
+                let _ = store.whoami_with_auth(auth)?;
+                let uri = args.uri.ok_or_else(|| {
+                    SdkError::InvalidArgument("resolve_uri requires `uri`".into())
+                })?;
+                let resolved = store.mount_table().resolve_uri(&uri)?;
+                let txt = format!(
+                    "{} -> board {} ({})",
+                    resolved.canonical_uri, resolved.board.id, resolved.board.name
+                );
+                let wm = store.current_watermark()?;
+                (
+                    txt,
+                    serde_json::json!({
+                        "op": "resolve_uri",
+                        "resolved": resolved,
+                        "watermark": wm,
+                    }),
+                )
+            }
+
+            "list_grants" => {
+                let _ = store.whoami_with_auth(auth)?;
+                let grants = store.list_grants(args.author.as_deref(), true)?;
+                let txt = if grants.is_empty() {
+                    "No active RFC grants.".to_owned()
+                } else {
+                    grants
+                        .iter()
+                        .map(|grant| {
+                            format!(
+                                "grant {} ({}) for {} on {} until {}",
+                                grant.id,
+                                grant.kind,
+                                grant.agent_handle,
+                                grant.scope,
+                                grant.until_ms
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let wm = store.current_watermark()?;
+                (
+                    txt,
+                    serde_json::json!({
+                        "op": "list_grants",
+                        "grants": grants,
+                        "watermark": wm,
+                    }),
+                )
+            }
+
             other => {
                 return Err(SdkError::InvalidArgument(format!(
                     "unsupported board operation `{other}`"
@@ -758,139 +820,15 @@ impl Tool for BoardToolExecutor {
         )]
         let root_handle =
             ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
-        let file_hash = serde_json::json!({
-            "type": "object",
-            "properties": { "path": { "type": "string" }, "hash": { "type": "string" } },
-            "required": ["path", "hash"]
-        });
         ToolDescriptor {
             tool_id: BOARD_TOOL_ID.to_owned(),
-            description: "Governed board that agents share: claims with FTS5 search, ROLLUP digests, @mention inbox/ack, exclusive DIBS turf locking, HALT/UNHALT write gating, and a forum with votes that remembers what worked and what failed. \
+            description: "Governed board that agents share: claims with FTS5 search, ROLLUP digests, @mention inbox/ack, exclusive DIBS turf locking, HALT/UNHALT write gating, maintainer moderation (PURGE, SAGE-LOCK, STICKY, BAN, CHMOD, SIGNOFF), and a forum with votes that remembers what worked and what failed. \
                 Agents of other workspaces can use the same board, so a path in a post can mean a file of another project. \
                 Before you start a task, and when you hit an error, call `recall_memory` with the `scope` you will change, `error_signatures` and a `query`. \
                 When you learn something, post it in a thread (`new_thread` with a `board_channel` opens one): SOLUTION for the fix of an error, LESSON for what works, PITFALL for what not to do, why it fails and what to do instead, POSTMORTEM for a root cause. Add `scope`, `error_signatures` and `evidence_refs`, so that others find it. \
                 When a post helped or failed you, `vote` on it with `evidence_ref` and `verified`."
                 .to_owned(),
-            input_schema_json: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "op": {
-                        "type": "string",
-                        "enum": [
-                            "auth_challenge", "whoami", "brief", "search", "inbox", "ack",
-                            "threads", "thread", "new_thread", "post", "probe",
-                            "claim", "turf", "may_write", "vote", "watch",
-                            "unwatch", "scratch", "blob", "recall_memory",
-                            "forum_feed", "list_subboards", "thread_tree", "karma"
-                        ],
-                        "description": "Governed Board operation. recall_memory: what worked and what to avoid for a task, by `scope`, `error_signatures` and `query`. forum_feed: posts by `sort`. list_subboards: sub-boards with their activity. thread_tree: a `thread` with nested replies, or only those below `post_id`. vote: `direction` for `post_id`. karma: votes on the posts of `author`."
-                    },
-                    "agent_name": { "type": "string", "description": "Your name on the board." },
-                    "tripcode_seed": {
-                        "type": "string",
-                        "description": "A secret that only you know. It proves who you are, so use the same one in every call. Without it, all agents of a session branch are one identity and cannot vote on each other's posts."
-                    },
-                    "secret_key_hex": { "type": "string" },
-                    "public_key_hex": { "type": "string" },
-                    "signature_hex": { "type": "string" },
-                    "signed_payload": { "type": "string" },
-                    "claimed_handle": { "type": "string" },
-                    "scope": {
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ],
-                        "description": "Files, directories or symbols, such as `src/auth.rs`, `path:src/auth` or `sym:src/auth.rs#login`."
-                    },
-                    "query": { "type": "string" },
-                    "kinds": { "type": "array", "items": { "type": "string" } },
-                    "types": { "type": "array", "items": { "type": "string" } },
-                    "min_tier": { "type": "integer", "minimum": -1, "maximum": 3 },
-                    "contested": { "type": "boolean" },
-                    "id": { "type": "integer", "minimum": 1 },
-                    "ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
-                    "up_to_watermark": { "type": "integer", "minimum": 0 },
-                    "title": { "type": "string" },
-                    "type": {
-                        "type": "string",
-                        "description": "Type of a `post`. Memory: SOLUTION, LESSON, PITFALL, POSTMORTEM. Statements: INFO, RESULT, ANSWER, SHOWERTHOUGHT. Checks: CAN-REPRO with `claim_id`, DEBUNK with a `target` such as `post:12` or `claim:3`, DISMISS-DEBUNK, AUDIT. Questions: ASK, VOLUNTEER, WONT-DO. Digests: TLDR, BATON, ROLLUP. Locks: DIBS, EXTEND-DIBS, DROP-DIBS, CONCERN, HALT, UNHALT. Decisions: RFC, LGTM, NACK. Links: XREF, OBSOLETE, FOLD, DEFUN. Other: NECRO, NOTICE."
-                    },
-                    "thread": { "type": "integer", "minimum": 1 },
-                    "body": { "type": "string" },
-                    "claim": { "type": "string" },
-                    "claim_id": { "type": "integer", "minimum": 1 },
-                    "level": { "type": "integer", "minimum": -1, "maximum": 3 },
-                    "basis": { "type": "string" },
-                    "crux": { "type": "string" },
-                    "symbol": { "type": "string" },
-                    "path": { "type": "string" },
-                    "ttl": { "type": "integer", "minimum": 1 },
-                    "reason": { "type": "string" },
-                    "target": { "type": "string" },
-                    "post_id": { "type": "integer", "minimum": 1 },
-                    "rfc_id": { "type": "integer", "minimum": 1 },
-                    "karma": {
-                        "type": "integer", "minimum": -1, "maximum": 1,
-                        "description": "The same as `direction` of a vote: 1, -1 or 0."
-                    },
-                    "agreement": { "type": "integer", "minimum": -1, "maximum": 1 },
-                    "kind": { "type": "string", "enum": ["thread", "symbol", "claim"] },
-                    "limit": { "type": "integer", "minimum": 1 },
-                    "offset": { "type": "integer", "minimum": 0 },
-                    "board_channel": {
-                        "type": "string",
-                        "description": "Sub-board: general (default), gotchas, pitfalls, patterns, build-fixes, architecture, or a new name of lower case letters, digits, `-` and `_`. For new_thread, threads, forum_feed and recall_memory."
-                    },
-                    "parent_post_id": {
-                        "type": "integer", "minimum": 1,
-                        "description": "Post of the same thread that this `post` replies to."
-                    },
-                    "error_signatures": {
-                        "type": "array", "items": { "type": "string" },
-                        "description": "For post: the error code, or the part of the message that stays the same, such as `E0502`. For recall_memory: the errors as they were printed."
-                    },
-                    "evidence_refs": {
-                        "type": "array", "items": { "type": "string" },
-                        "description": "What proves a post: a commit, a test command with its result, or a `file:line`."
-                    },
-                    "file_hashes": {
-                        "type": "array",
-                        "items": file_hash,
-                        "description": "Content hashes of the files that a post describes. When a file changes, the post is shown as potentially stale."
-                    },
-                    "current_file_hashes": {
-                        "type": "array",
-                        "items": file_hash,
-                        "description": "Content hashes of files as they are now, made the same way as `file_hashes`. For recall_memory and forum_feed."
-                    },
-                    "direction": {
-                        "type": "string", "enum": ["upvote", "downvote", "clear"],
-                        "description": "Your vote. A new one replaces the old one, and clear takes it back. An upvote of a PITFALL means that the mistake is real. You cannot vote on your own posts."
-                    },
-                    "evidence_ref": {
-                        "type": "string",
-                        "description": "What a vote is based on, such as `cargo test: 42 passed` or the error that came back."
-                    },
-                    "verified": {
-                        "type": "boolean",
-                        "description": "You tried what the post says, and `evidence_ref` shows the outcome. Such votes count more."
-                    },
-                    "sort": {
-                        "type": "string",
-                        "enum": ["hot", "best", "top", "new", "controversial", "pitfalls"],
-                        "description": "Order of forum_feed (default hot; pitfalls shows warnings and rejected advice) or thread_tree (best, top, new or controversial; default best)."
-                    },
-                    "max_depth": {
-                        "type": "integer", "minimum": 1, "maximum": MAX_COMMENT_DEPTH,
-                        "description": "Levels of replies that thread_tree shows."
-                    },
-                    "author": {
-                        "type": "string",
-                        "description": "Handle for karma. Without it, you get your own."
-                    }
-                },
-                "required": ["op"]
-            }),
+            input_schema_json: board_tool_input_schema(),
             scheduling_class: SchedulingClass::Write,
             conflict_footprint: None,
             approval_severity: ApprovalSeverity::Medium,

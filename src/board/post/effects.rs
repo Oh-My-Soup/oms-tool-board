@@ -6,16 +6,21 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use crate::board::{
     claim::recompute_claim_standing,
     error::BoardError,
+    hierarchy::merge_alias_classes_in_tx,
+    moderation::{
+        RfcCommitContext, apply_moderation_effects, commit_rfc_in_tx,
+        rfc_requires_moderator_signoff,
+    },
     post::{
         PostRequest,
         draft::{PostDraft, PostSite},
         load_post_from_conn, parse_typed_numeric_ref,
     },
     post_type::PostType,
-    scope::{parse_board_scope_id, scopes_overlap_on_boards},
-    store::AgentRow,
+    scope::parse_board_scope_id,
+    store::{AgentRow, read_u64, to_db},
     supersession::{Supersedable, supersede},
-    turf::{DEFAULT_DIBS_TTL_MS, load_active_halt_rows},
+    turf::{DEFAULT_DIBS_TTL_MS, halts_that_unhalt_lifts},
 };
 
 /// Apply the state changes that a stored post causes, inside the transaction that wrote it.
@@ -283,40 +288,59 @@ pub(super) fn apply_post_effects(
                     "INSERT OR REPLACE INTO rfc_acks (rfc_id, agent_id, agent_handle, kind, post_id, reason, watermark)
                              VALUES (?1, ?2, ?3, 'lgtm', ?4, NULL, ?5)",
                     params![
-                        i64::try_from(rid).unwrap_or(0),
-                        i64::try_from(agent.id).unwrap_or(0),
+                        to_db(rid),
+                        to_db(agent.id),
                         agent.handle,
-                        i64::try_from(post_id).unwrap_or(0),
-                        i64::try_from(wm).unwrap_or(0),
+                        to_db(post_id),
+                        to_db(wm),
                     ],
                 )?;
-                // Commit RFC and record Ruling when a moderator LGTMs or review window has elapsed without NACK.
-                let (rfc_scope, rfc_action, opened_ms, win_ms): (String, String, i64, i64) = tx
-                    .query_row(
-                        "SELECT scope, action, opened_at_ms, window_ms FROM rfcs WHERE id = ?1",
-                        params![i64::try_from(rid).unwrap_or(0)],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                    )?;
-                let elapsed = now_ms
-                    >= u64::try_from(opened_ms)
-                        .unwrap_or(0)
-                        .saturating_add(u64::try_from(win_ms).unwrap_or(0));
-                if agent.is_moderator || elapsed {
-                    tx.execute(
-                        "UPDATE rfcs SET phase = 'committed' WHERE id = ?1",
-                        params![i64::try_from(rid).unwrap_or(0)],
-                    )?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO rulings (rfc_id, board_id, scope, action, rationale_json, watermark)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
-                            i64::try_from(rid).unwrap_or(0),
-                            i64::try_from(board_id).unwrap_or(1),
-                            rfc_scope,
-                            rfc_action,
-                            serde_json::json!([post_id]).to_string(),
-                            i64::try_from(wm).unwrap_or(0),
-                        ],
+                // Privileged/irreversible RFC actions (`delete`, `release`, `transfer:*`, or
+                // `irreversible = true`) ALWAYS require explicit signed moderator `SIGNOFF`.
+                // Reversible `write` RFCs require moderator authority (`SIGNOFF` or moderator
+                // `LGTM`). Reversible `custom:*` RFCs may commit on moderator `LGTM` or after the
+                // review window elapses with a non-proposer `LGTM`.
+                let (proposer_id, action, irreversible, opened_ms, win_ms): (
+                    u64,
+                    String,
+                    bool,
+                    u64,
+                    u64,
+                ) = tx.query_row(
+                    "SELECT proposer_id, action, irreversible, opened_at_ms, window_ms FROM rfcs WHERE id = ?1",
+                    params![to_db(rid)],
+                    |row| {
+                        Ok((
+                            read_u64(row, 0)?,
+                            row.get(1)?,
+                            row.get::<_, i64>(2)? != 0,
+                            read_u64(row, 3)?,
+                            read_u64(row, 4)?,
+                        ))
+                    },
+                )?;
+                let elapsed = now_ms >= opened_ms.saturating_add(win_ms);
+                let should_commit = if rfc_requires_moderator_signoff(&action, irreversible) {
+                    false
+                } else if action == "write" {
+                    agent.is_moderator
+                } else {
+                    agent.is_moderator || (elapsed && agent.id != proposer_id)
+                };
+                if should_commit {
+                    commit_rfc_in_tx(
+                        tx,
+                        &RfcCommitContext {
+                            rfc_id: rid,
+                            fallback_board_id: board_id,
+                            committer: agent,
+                            via_signoff: false,
+                            beneficiary: None,
+                            ack_post_id: post_id,
+                            wm,
+                            prev_wm: site.prev_wm,
+                            now_ms,
+                        },
                     )?;
                 }
             }
@@ -393,49 +417,46 @@ pub(super) fn apply_post_effects(
             let unhalt_scope = target_scope_col
                 .clone()
                 .unwrap_or_else(|| format!("board:{board_id}"));
-            if unhalt_scope == "board:*" {
+            for halt in halts_that_unhalt_lifts(tx, agent, &unhalt_scope, board_id, now_ms)? {
                 tx.execute(
                     "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                             WHERE active = 1",
-                    params![agent.handle, i64::try_from(wm).unwrap_or(0)],
-                )?;
-            } else if let Some(target_bid) = parse_board_scope_id(&unhalt_scope) {
-                let active_halts = load_active_halt_rows(tx)?;
-                for halt_row in active_halts {
-                    if scopes_overlap_on_boards(
-                        &unhalt_scope,
-                        target_bid,
-                        &halt_row.view.scope,
-                        halt_row.board_id,
-                    ) {
-                        tx.execute(
-                            "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                                     WHERE id = ?3",
-                            params![
-                                agent.handle,
-                                i64::try_from(wm).unwrap_or(0),
-                                i64::try_from(halt_row.view.id).unwrap_or(0),
-                            ],
-                        )?;
-                    }
-                }
-            } else {
-                tx.execute(
-                    "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                             WHERE active = 1 AND scope = ?3",
-                    params![agent.handle, i64::try_from(wm).unwrap_or(0), unhalt_scope,],
+                     WHERE id = ?3",
+                    params![agent.handle, to_db(wm), to_db(halt.view.id)],
                 )?;
             }
         }
 
         PostType::Xref => {
-            let from_raw = req.from.as_deref().unwrap_or("");
-            let to_raw = req
-                .to
-                .as_ref()
-                .and_then(|targets| targets.first())
-                .map_or("", String::as_str);
+            let from_raw = draft
+                .extra_json
+                .get("from")
+                .and_then(serde_json::Value::as_str)
+                .or(req.from.as_deref())
+                .unwrap_or("");
+            let to_raw = draft
+                .extra_json
+                .get("to")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    req.to
+                        .as_ref()
+                        .and_then(|targets| targets.first())
+                        .map(String::as_str)
+                })
+                .unwrap_or("");
             let rel = req.rel.as_deref().unwrap_or("related");
+            if rel == "alias" {
+                let _ = merge_alias_classes_in_tx(
+                    tx,
+                    board_id,
+                    from_raw,
+                    to_raw,
+                    &agent.handle,
+                    wm,
+                    site.prev_wm,
+                    now_ms,
+                )?;
+            }
             tx.execute(
                 "INSERT INTO edges (kind, from_ref, to_ref, rel, reason, author_handle, watermark)
                          VALUES ('xref', ?1, ?2, ?3, ?4, ?5, ?6)",
@@ -475,6 +496,16 @@ pub(super) fn apply_post_effects(
                     recompute_claim_standing(tx, claim_id, wm)?;
                 }
             }
+        }
+
+        PostType::Purge
+        | PostType::SageLock
+        | PostType::Sticky
+        | PostType::Unsticky
+        | PostType::Ban
+        | PostType::Chmod
+        | PostType::Signoff => {
+            apply_moderation_effects(tx, agent, req, site, draft, post_id)?;
         }
 
         PostType::Tldr

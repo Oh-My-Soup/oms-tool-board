@@ -1,8 +1,9 @@
 //! Posts: requests, storage and loading.
 
-mod draft;
+pub(super) mod draft;
 mod effects;
 mod facts;
+mod turf_draft;
 
 use std::collections::BTreeSet;
 
@@ -18,10 +19,11 @@ use crate::board::{
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
     inbox::{extract_inline_mentions, resolve_agent_mention},
     memory::{PostMemory, load_post_memory},
+    moderation::{AgentPerm, enforce_and_record_tripcode_budget, enforce_post_permission},
     post_type::{EpistemicBasis, PostType},
     rollup::{AuditPayload, RollupPayload},
     scope::ensure_symbol_for_scope,
-    store::{BoardStore, to_db},
+    store::{BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
     voting::{PostScore, load_tally},
 };
@@ -112,6 +114,9 @@ pub struct PostRequest {
     /// its scope. When a file changes, the post is shown as potentially stale.
     #[serde(default)]
     pub file_hashes: Vec<(String, String)>,
+    /// Permission set granted by a maintainer `CHMOD` post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perms: Option<Vec<AgentPerm>>,
 }
 
 impl PostRequest {
@@ -155,6 +160,7 @@ impl PostRequest {
             error_signatures: Vec::new(),
             evidence_refs: Vec::new(),
             file_hashes: Vec::new(),
+            perms: None,
         }
     }
 }
@@ -238,12 +244,20 @@ impl BoardStore {
 
         let binding = SignedRequestBinding::post(req)?;
         self.with_mutation_tx(auth, &binding, |tx, agent, wm, prev_wm, now_ms| {
+            enforce_post_permission(agent, req.post_type)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
+
             let head_thread_id = resolve_head(tx, Supersedable::Thread, req.thread_id)?;
-            let board_id: u64 = tx.query_row(
-                "SELECT board_id FROM threads WHERE id = ?1",
-                params![i64::try_from(head_thread_id).unwrap_or(0)],
-                |row| Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or(1)),
+            let (board_id, thread_saged): (u64, bool) = tx.query_row(
+                "SELECT board_id, saged FROM threads WHERE id = ?1",
+                params![to_db(head_thread_id)],
+                |row| Ok((read_u64(row, 0)?, row.get::<_, i64>(1)? != 0)),
             )?;
+            if thread_saged && !agent.is_moderator {
+                return Err(BoardError::PermissionDenied(format!(
+                    "thread {head_thread_id} is SAGE-LOCKed; only moderators may post"
+                )));
+            }
 
             let site = PostSite {
                 board_id,
@@ -301,7 +315,7 @@ impl BoardStore {
             )?;
             let post_id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
 
-            if req.post_type != PostType::Notice {
+            if !thread_saged && !matches!(req.post_type, PostType::Notice | PostType::SageLock) {
                 tx.execute(
                     "UPDATE threads SET last_post_watermark = ?1, last_post_ms = ?2 WHERE id = ?3",
                     params![
@@ -404,7 +418,7 @@ pub(super) fn load_post_from_conn(
                     tier, basis, crux, claim_id, query_id, rfc_id, target_kind, target_id,
                     target_scope, reason, dismissed, obsoleted_by_id, watermark, created_at_ms,
                     parent_post_id
-             FROM posts WHERE id = ?1",
+             FROM posts WHERE id = ?1 AND purged = 0",
         )?
         .query_row(params![i64::try_from(post_id).unwrap_or(0)], |row| {
             Ok((

@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::board::error::BoardError;
 
-const BOARD_SCHEMA_VERSION: i64 = 3;
+const BOARD_SCHEMA_VERSION: i64 = 4;
 
 /// `meta` key storing this board database's unique public 32-byte random instance identifier.
 pub(super) const META_BOARD_INSTANCE_ID: &str = "board_instance_id_v1";
@@ -454,6 +454,42 @@ CREATE TABLE IF NOT EXISTS signed_auth_sequences (
 CREATE INDEX IF NOT EXISTS idx_streams_agent_kind ON streams(agent_id, kind, watermark DESC);
 ";
 
+/// Version 4: persisted RFC `grants` table, per-tripcode rate/budget tables, and moderation
+/// metadata support.
+const MODERATION_AND_GRANTS_DDL: &str = r"
+CREATE TABLE IF NOT EXISTS grants (
+    id INTEGER PRIMARY KEY,
+    agent_id INTEGER NOT NULL REFERENCES agents(id),
+    agent_handle TEXT NOT NULL,
+    board_id INTEGER NOT NULL REFERENCES boards(id),
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('write', 'delete')),
+    from_ms INTEGER NOT NULL,
+    until_ms INTEGER NOT NULL,
+    rfc_id INTEGER NOT NULL REFERENCES rfcs(id),
+    granted_by_handle TEXT NOT NULL,
+    watermark INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grants_lookup ON grants(agent_id, scope, until_ms);
+CREATE INDEX IF NOT EXISTS idx_grants_rfc ON grants(rfc_id);
+
+CREATE TABLE IF NOT EXISTS tripcode_budgets (
+    agent_id INTEGER PRIMARY KEY REFERENCES agents(id),
+    max_posts_per_window INTEGER NOT NULL CHECK (max_posts_per_window >= 0),
+    window_ms INTEGER NOT NULL CHECK (window_ms >= 1),
+    remaining_budget INTEGER,
+    updated_watermark INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tripcode_rate_events (
+    id INTEGER PRIMARY KEY,
+    agent_id INTEGER NOT NULL REFERENCES agents(id),
+    event_ms INTEGER NOT NULL,
+    watermark INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tripcode_rate_agent_ms ON tripcode_rate_events(agent_id, event_ms);
+";
+
 /// Bring the database to the current version. Each step can run again on a database that already
 /// has it.
 pub(super) fn migrate(
@@ -474,7 +510,56 @@ pub(super) fn migrate(
     }
     add_forum(tx)?;
     add_signed_auth_state(tx)?;
+    add_moderation_and_grants(tx)?;
     tx.execute_batch(&format!("PRAGMA user_version = {BOARD_SCHEMA_VERSION};"))?;
+    Ok(())
+}
+
+fn add_moderation_and_grants(tx: &Transaction<'_>) -> Result<(), BoardError> {
+    if !has_column(tx, "agents", "perms")? {
+        tx.execute_batch(
+            "ALTER TABLE agents ADD COLUMN perms TEXT NOT NULL DEFAULT 'read,post,vote,turf,garden,rollup,audit'",
+        )?;
+    }
+    if !has_column(tx, "posts", "purge_reason")? {
+        tx.execute_batch("ALTER TABLE posts ADD COLUMN purge_reason TEXT")?;
+    }
+    if !has_column(tx, "posts", "purged_by")? {
+        tx.execute_batch("ALTER TABLE posts ADD COLUMN purged_by TEXT")?;
+    }
+    if !has_column(tx, "posts", "purged_at_watermark")? {
+        tx.execute_batch("ALTER TABLE posts ADD COLUMN purged_at_watermark INTEGER")?;
+    }
+    let rfc_acks_sql: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'rfc_acks'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if rfc_acks_sql
+        .as_deref()
+        .is_some_and(|ddl| !ddl.contains("'signoff'"))
+    {
+        tx.execute_batch(
+            "CREATE TABLE rfc_acks_v4 (
+                rfc_id INTEGER NOT NULL REFERENCES rfcs(id),
+                agent_id INTEGER NOT NULL REFERENCES agents(id),
+                agent_handle TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('lgtm', 'nack', 'signoff')),
+                post_id INTEGER NOT NULL REFERENCES posts(id),
+                reason TEXT,
+                watermark INTEGER NOT NULL,
+                PRIMARY KEY (rfc_id, agent_id, kind)
+             );
+             INSERT INTO rfc_acks_v4 (rfc_id, agent_id, agent_handle, kind, post_id, reason, watermark)
+             SELECT rfc_id, agent_id, agent_handle, kind, post_id, reason, watermark FROM rfc_acks;
+             DROP TABLE rfc_acks;
+             ALTER TABLE rfc_acks_v4 RENAME TO rfc_acks;",
+        )?;
+    }
+    tx.execute_batch(MODERATION_AND_GRANTS_DDL)?;
     Ok(())
 }
 
@@ -539,10 +624,11 @@ fn create_board(tx: &Transaction<'_>, workspace_root: Option<&Path>) -> Result<(
         [],
     )?;
     if let Some(root) = workspace_root {
+        let canonical_root = crate::board::hierarchy::canonical_mount_string(root)?;
         tx.execute(
             "INSERT OR IGNORE INTO mounts (path, board_id, created_at_watermark)
              VALUES (?1, 1, 0)",
-            params![root.to_string_lossy().as_ref()],
+            params![canonical_root],
         )?;
     }
     Ok(())

@@ -7,6 +7,7 @@ use crate::board::{
     claim::DistinctClaimEdge,
     error::BoardError,
     identity::AgentAuth,
+    moderation::AgentPerm,
     rollup::{AuditPayload, RollupPayload},
     store::BoardStore,
     thread::ThreadState,
@@ -201,6 +202,12 @@ pub(super) struct BoardToolArgs {
     pub(super) max_depth: Option<u32>,
     #[serde(default)]
     pub(super) author: Option<String>,
+    #[serde(default)]
+    pub(super) perms: Option<Vec<AgentPerm>>,
+    #[serde(default)]
+    pub(super) uri: Option<String>,
+    #[serde(default, alias = "fromBoardId")]
+    pub(super) from_board_id: Option<u64>,
 }
 
 impl std::fmt::Debug for BoardToolArgs {

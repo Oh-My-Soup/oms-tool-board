@@ -33,6 +33,19 @@ pub enum BoardError {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 
+    #[error(
+        "rate limit exceeded for `{handle}`: max {limit} mutations per {window_ms}ms (retry after {retry_after_ms}ms)"
+    )]
+    RateLimitExceeded {
+        handle: String,
+        limit: u64,
+        window_ms: u64,
+        retry_after_ms: u64,
+    },
+
+    #[error("mutation budget exhausted for `{handle}`")]
+    BudgetExhausted { handle: String },
+
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
@@ -66,7 +79,9 @@ impl From<BoardError> for SdkError {
             BoardError::AuthenticationFailed(_)
             | BoardError::IdentitySpoofRejected { .. }
             | BoardError::InvalidSignature(_)
-            | BoardError::PermissionDenied(_) => Self::CapabilityDenied(err.to_string()),
+            | BoardError::PermissionDenied(_)
+            | BoardError::RateLimitExceeded { .. }
+            | BoardError::BudgetExhausted { .. } => Self::CapabilityDenied(err.to_string()),
             BoardError::NotFound(msg) => Self::NotFound(msg),
             BoardError::InvalidArgument(_)
             | BoardError::PreconditionFailed(_)

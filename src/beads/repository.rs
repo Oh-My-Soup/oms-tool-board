@@ -12,8 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     beads::{
+        config::{BeadsConfig, discover_beads_root, load_beads_config},
         error::BeadsError,
         graph::load_beads_graph_state,
+        interchange::{
+            BEADS_INTERCHANGE_JOURNAL_FILE, ensure_native_beads_gitignore,
+            import_initial_interchange_if_needed, recover_interchange_publication,
+        },
         issue::BeadsIssueStatus,
         render::collapse_whitespace,
         schema::{
@@ -21,7 +26,7 @@ use crate::{
             ensure_issues_rev_column, has_issues_rev_column,
         },
     },
-    database::open_sqlite_wal,
+    database::{SqlitePathCheckError, open_sqlite_wal, validate_sqlite_db_and_sidecars},
     tool_call::truncate_preview,
 };
 
@@ -83,6 +88,7 @@ pub struct BeadsRepository {
     beads_dir: PathBuf,
     db_path: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    import_warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for BeadsRepository {
@@ -102,22 +108,24 @@ impl BeadsRepository {
     ) -> Result<Self, BeadsError> {
         let root = workspace_root.into();
         let beads_dir = root.join(BEADS_DIR_NAME);
-        fs::create_dir_all(&beads_dir)?;
-        let gitignore_path = beads_dir.join(".gitignore");
-        if !gitignore_path.exists() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the .gitignore is a convenience; initialization does not depend on it"
-            )]
-            let _ = fs::write(&gitignore_path, "oms-beads.sqlite*\n");
+        if fs::symlink_metadata(&beads_dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(BeadsError::Config(format!(
+                "`{}` must not be a symlink",
+                beads_dir.display()
+            )));
         }
+        fs::create_dir_all(&beads_dir)?;
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
+        validate_sqlite_db_path(&db_path, false, &root)?;
+        ensure_native_beads_gitignore(&beads_dir)?;
+        let config = load_beads_config(&beads_dir)?;
         let derived_prefix = match prefix {
             Some(requested) => sanitize_issue_prefix(requested),
-            None => "bd".to_owned(),
+            None => config.effective_prefix(),
         };
 
         let mut conn = open_sqlite_wal(&db_path)?;
+        let import_warnings;
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -126,9 +134,10 @@ impl BeadsRepository {
                     "Beads schema v{version} is newer than supported v{NATIVE_BEADS_SCHEMA_VERSION}"
                 )));
             }
+            recover_interchange_publication(&tx, &beads_dir)?;
             tx.execute_batch(BEADS_DDL)?;
             ensure_issues_rev_column(&tx)?;
-            if prefix.is_some() {
+            if prefix.is_some() || config.issue_prefix.is_some() {
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('issue_prefix', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -147,6 +156,7 @@ impl BeadsRepository {
             tx.execute_batch(&format!(
                 "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
             ))?;
+            import_warnings = import_initial_interchange_if_needed(&tx, &beads_dir)?;
             tx.commit()?;
         }
 
@@ -155,6 +165,7 @@ impl BeadsRepository {
             beads_dir,
             db_path,
             conn: Arc::new(Mutex::new(conn)),
+            import_warnings,
         })
     }
 
@@ -163,21 +174,41 @@ impl BeadsRepository {
     pub fn open(workspace_root: impl Into<PathBuf>) -> Result<Self, BeadsError> {
         let root = workspace_root.into();
         let beads_dir = root.join(BEADS_DIR_NAME);
-        let db_path = beads_dir.join(BEADS_DATABASE_FILE);
-        if !db_path.is_file() {
-            return Err(BeadsError::NotInitialized(root));
+        match fs::symlink_metadata(&beads_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(BeadsError::Config(format!(
+                    "`{}` must not be a symlink",
+                    beads_dir.display()
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => return Err(BeadsError::NotInitialized(root)),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BeadsError::NotInitialized(root));
+            }
+            Err(error) => return Err(BeadsError::Io(error)),
         }
+        let db_path = beads_dir.join(BEADS_DATABASE_FILE);
+        validate_sqlite_db_path(&db_path, true, &root)?;
         let mut conn = open_sqlite_wal(&db_path)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !(MIN_SUPPORTED_BEADS_SCHEMA_VERSION..=NATIVE_BEADS_SCHEMA_VERSION).contains(&version) {
             return Err(BeadsError::NotInitialized(root));
         }
-        if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&conn)? {
+        let needs_recovery =
+            fs::symlink_metadata(beads_dir.join(BEADS_INTERCHANGE_JOURNAL_FILE)).is_ok();
+        if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&conn)? || needs_recovery
+        {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_issues_rev_column(&tx)?;
-            tx.execute_batch(&format!(
-                "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
-            ))?;
+            if needs_recovery {
+                recover_interchange_publication(&tx, &beads_dir)?;
+            }
+            if version < NATIVE_BEADS_SCHEMA_VERSION || !has_issues_rev_column(&tx)? {
+                ensure_issues_rev_column(&tx)?;
+                tx.execute_batch(&format!(
+                    "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
+                ))?;
+            }
             tx.commit()?;
         }
         Ok(Self {
@@ -185,12 +216,36 @@ impl BeadsRepository {
             beads_dir,
             db_path,
             conn: Arc::new(Mutex::new(conn)),
+            import_warnings: Vec::new(),
         })
+    }
+
+    /// Discover the nearest ancestor `.beads/` workspace starting from `start_dir` (cleanly
+    /// confined within `confinement_root` when provided) and open its [`BeadsRepository`].
+    pub fn open_discovered(
+        start_dir: impl AsRef<Path>,
+        confinement_root: Option<&Path>,
+    ) -> Result<Self, BeadsError> {
+        let start = start_dir.as_ref();
+        let Some(root) = discover_beads_root(start, confinement_root)? else {
+            return Err(BeadsError::NotInitialized(start.to_path_buf()));
+        };
+        Self::open(root)
+    }
+
+    /// Load `.beads/config.yaml` (or `.beads/config.yml`) settings for this repository.
+    pub fn config(&self) -> Result<BeadsConfig, BeadsError> {
+        load_beads_config(&self.beads_dir)
     }
 
     /// Project workspace root directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The issues of an existing `issues.jsonl` that [`Self::initialize`] could not import, and why.
+    pub fn import_warnings(&self) -> &[String] {
+        &self.import_warnings
     }
 
     /// `.beads` metadata directory path.
@@ -358,4 +413,16 @@ impl BeadsRepository {
             cycles: loaded.cycles,
         })
     }
+}
+
+fn validate_sqlite_db_path(
+    db_path: &Path,
+    must_exist: bool,
+    root: &Path,
+) -> Result<(), BeadsError> {
+    validate_sqlite_db_and_sidecars(db_path, must_exist).map_err(|err| match err {
+        SqlitePathCheckError::NotFound => BeadsError::NotInitialized(root.to_path_buf()),
+        SqlitePathCheckError::Rejected(msg) => BeadsError::Config(msg),
+        SqlitePathCheckError::Io(io_err) => BeadsError::Io(io_err),
+    })
 }

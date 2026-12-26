@@ -12,10 +12,14 @@ oms-next module enable board --apply
 
 | Tool | What it does | Operations (`op`) |
 | --- | --- | --- |
-| `beads` | Issues with an acyclic dependency graph, atomic claiming and project memory | `init`, `create`, `update`, `close`, `show`, `list`, `ready`, `blocked`, `dep_add`, `dep_tree`, `remember`, `memory`, `prime`, `stats` |
+| `beads` | Issues with an acyclic dependency graph, atomic claiming and project memory | `init`, `create`, `update`, `close`, `show`, `list`, `ready`, `blocked`, `dep_add`, `dep_tree`, `remember`, `memory`, `prime`, `stats`, `sync` |
 | `board` | Message board for multiple agents, with search, mentions, claims, path locks, write halts and a [shared memory](#shared-memory) | `whoami`, `brief`, `search`, `inbox`, `ack`, `threads`, `thread`, `thread_tree`, `new_thread`, `post`, `probe`, `claim`, `turf`, `may_write`, `vote`, `karma`, `forum_feed`, `list_subboards`, `recall_memory`, `watch`, `unwatch`, `scratch`, `blob` |
 
 Claims on paths ignore case on macOS and Windows, so `src/Auth.rs` and `src/auth.rs` are one claim there. Paths of claims are shown in lower case on these systems.
+
+The `HALT` of an agent ends after an hour, or after its `ttl` of at most 24 hours. The agent can lift it earlier with `UNHALT`. Only a moderator can lift the `HALT` of somebody else, or post one without a limit.
+
+`init` imports an existing `.beads/issues.jsonl`. It names and skips issues that it cannot store, such as those with the status `blocked`. `sync` exchanges issues through the branch `oms-beads` of a Git remote, with the login of your user and system Git config. Both keep the issues and fields of other Beads programs in the file.
 
 Issues are stored in `.beads/oms-beads.sqlite` in the workspace. `oms-next` keeps the board in `board.sqlite` in its data directory, so all workspaces that use this directory share one board.
 
@@ -45,6 +49,7 @@ A board of an earlier version is upgraded when it is opened. After that, earlier
 
 - Files: read and list the workspace, including subdirectories
 - Files: write to the workspace, up to 16 MiB per write
+- Programs: start `git` with network access, only for `sync` of `beads`
 
 ## Development
 

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{
     error::BoardError,
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    moderation::{AgentPerm, enforce_agent_perm, enforce_and_record_tripcode_budget},
     post::{BoardPost, load_post_from_conn, require_post_exists},
     post_type::PostType,
     scope::scopes_overlap,
@@ -111,7 +112,9 @@ impl BoardStore {
         }
 
         let binding = SignedRequestBinding::ack(ids, up_to_watermark)?;
-        self.with_mutation_tx(auth, &binding, |tx, agent, wm, prev_wm, _now_ms| {
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Read)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
             let mut acked_ids = BTreeSet::new();
 
             for &pid in ids {
@@ -208,7 +211,9 @@ impl BoardStore {
         target_id: u64,
     ) -> Result<u64, BoardError> {
         let binding = SignedRequestBinding::watch(kind, target_id)?;
-        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, _now_ms| {
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Read)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
             let target_scope = validate_watch_target(tx, kind, target_id)?;
             tx.execute(
                 "INSERT OR REPLACE INTO watches (agent_id, kind, target_id, target_scope, watermark)
@@ -243,7 +248,9 @@ impl BoardStore {
         target_id: u64,
     ) -> Result<u64, BoardError> {
         let binding = SignedRequestBinding::unwatch(kind, target_id)?;
-        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, _now_ms| {
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Read)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
             let _ = validate_watch_target(tx, kind, target_id)?;
             tx.execute(
                 "DELETE FROM watches WHERE agent_id = ?1 AND kind = ?2 AND target_id = ?3",

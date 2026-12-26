@@ -89,7 +89,7 @@ impl PostMemory {
     }
 
     pub(super) fn insert(&self, tx: &Transaction<'_>, post_id: u64) -> Result<(), BoardError> {
-        let post_id = to_db(post_id);
+        let db_post_id = to_db(post_id);
         for ErrorSignature {
             signature,
             normalized,
@@ -98,34 +98,66 @@ impl PostMemory {
             tx.execute(
                 "INSERT OR IGNORE INTO post_error_signatures (post_id, normalized, signature)
                  VALUES (?1, ?2, ?3)",
-                params![post_id, normalized, signature],
+                params![db_post_id, normalized, signature],
             )?;
         }
         for evidence_ref in &self.evidence_refs {
             tx.execute(
                 "INSERT OR IGNORE INTO post_evidence_refs (post_id, evidence_ref) VALUES (?1, ?2)",
-                params![post_id, evidence_ref],
+                params![db_post_id, evidence_ref],
             )?;
         }
         for (path, content_hash) in &self.file_hashes {
             tx.execute(
                 "INSERT INTO post_file_hashes (post_id, path, content_hash) VALUES (?1, ?2, ?3)",
-                params![post_id, path, content_hash],
+                params![db_post_id, path, content_hash],
             )?;
         }
 
-        let signatures = join_lines(self.error_signatures.iter().map(|entry| &entry.signature));
-        let evidence_refs = join_lines(&self.evidence_refs);
-        let paths = join_lines(self.file_hashes.iter().map(|(path, _)| path));
+        let (stored_signatures, stored_evidence_refs, stored_file_hashes) =
+            load_post_memory(tx, post_id)?;
+        let signatures = join_lines(&stored_signatures);
+        let evidence_refs = join_lines(&stored_evidence_refs);
+        let paths = join_lines(stored_file_hashes.iter().map(|(path, _)| path));
         if !(signatures.is_empty() && evidence_refs.is_empty() && paths.is_empty()) {
             tx.execute(
                 "INSERT INTO post_memory_fts (rowid, error_signatures, evidence_refs, file_paths)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![post_id, signatures, evidence_refs, paths],
+                params![db_post_id, signatures, evidence_refs, paths],
             )?;
         }
         Ok(())
     }
+}
+
+/// Remove all memory metadata rows and the contentless `post_memory_fts` entry for a purged post.
+pub(super) fn purge_post_memory(tx: &Transaction<'_>, post_id: u64) -> Result<(), BoardError> {
+    let (stored_signatures, stored_evidence_refs, stored_file_hashes) =
+        load_post_memory(tx, post_id)?;
+    let signatures = join_lines(&stored_signatures);
+    let evidence_refs = join_lines(&stored_evidence_refs);
+    let paths = join_lines(stored_file_hashes.iter().map(|(path, _)| path));
+    let db_post_id = to_db(post_id);
+    if !(signatures.is_empty() && evidence_refs.is_empty() && paths.is_empty()) {
+        tx.execute(
+            "INSERT INTO post_memory_fts (post_memory_fts, rowid, error_signatures, evidence_refs, file_paths)
+             VALUES ('delete', ?1, ?2, ?3, ?4)",
+            params![db_post_id, signatures, evidence_refs, paths],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM post_error_signatures WHERE post_id = ?1",
+        params![db_post_id],
+    )?;
+    tx.execute(
+        "DELETE FROM post_evidence_refs WHERE post_id = ?1",
+        params![db_post_id],
+    )?;
+    tx.execute(
+        "DELETE FROM post_file_hashes WHERE post_id = ?1",
+        params![db_post_id],
+    )?;
+    Ok(())
 }
 
 fn join_lines<'a>(lines: impl IntoIterator<Item = &'a String>) -> String {

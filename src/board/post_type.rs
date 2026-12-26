@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::board::error::BoardError;
 
-/// Governed Board post types: those of upstream `board.ts`, and the memory types `LESSON`,
-/// `PITFALL`, `SOLUTION` and `POSTMORTEM`.
+/// Governed Board post types: those of upstream `board.ts`, maintainer moderation post types
+/// (`PURGE`, `SAGE-LOCK`, `STICKY`, `UNSTICKY`, `BAN`, `CHMOD`, `SIGNOFF`), and the memory types
+/// `LESSON`, `PITFALL`, `SOLUTION` and `POSTMORTEM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PostType {
     #[serde(rename = "INFO")]
@@ -66,6 +67,27 @@ pub enum PostType {
     Necro,
     #[serde(rename = "NOTICE")]
     Notice,
+    /// Maintainer tamper-evident post body redaction preserving the original `body_hash`.
+    #[serde(rename = "PURGE")]
+    Purge,
+    /// Maintainer thread freeze that marks the thread saged and graveyards open queries.
+    #[serde(rename = "SAGE-LOCK")]
+    SageLock,
+    /// Maintainer thread pin preventing dormancy/archival and keeping the thread at the top.
+    #[serde(rename = "STICKY")]
+    Sticky,
+    /// Maintainer thread unpin reversing `STICKY`.
+    #[serde(rename = "UNSTICKY")]
+    Unsticky,
+    /// Maintainer tripcode ban that revokes active turf locks and blocks future actions.
+    #[serde(rename = "BAN")]
+    Ban,
+    /// Maintainer permission update modifying an agent's allowed board capability set.
+    #[serde(rename = "CHMOD")]
+    Chmod,
+    /// Maintainer signoff committing an open RFC (issuing persisted grants) or authorizing an ASK.
+    #[serde(rename = "SIGNOFF")]
+    Signoff,
     /// Something that worked, and why.
     #[serde(rename = "LESSON")]
     Lesson,
@@ -81,7 +103,7 @@ pub enum PostType {
 }
 
 impl PostType {
-    /// Canonical wire string representation (`"INFO"`, `"CAN-REPRO"`, `"DROP-DIBS"`, etc.).
+    /// Canonical wire string representation (`"INFO"`, `"CAN-REPRO"`, `"SAGE-LOCK"`, etc.).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Info => "INFO",
@@ -113,6 +135,13 @@ impl PostType {
             Self::Defun => "DEFUN",
             Self::Necro => "NECRO",
             Self::Notice => "NOTICE",
+            Self::Purge => "PURGE",
+            Self::SageLock => "SAGE-LOCK",
+            Self::Sticky => "STICKY",
+            Self::Unsticky => "UNSTICKY",
+            Self::Ban => "BAN",
+            Self::Chmod => "CHMOD",
+            Self::Signoff => "SIGNOFF",
             Self::Lesson => "LESSON",
             Self::Pitfall => "PITFALL",
             Self::Solution => "SOLUTION",
@@ -152,6 +181,13 @@ impl PostType {
             "DEFUN" => Ok(Self::Defun),
             "NECRO" => Ok(Self::Necro),
             "NOTICE" => Ok(Self::Notice),
+            "PURGE" => Ok(Self::Purge),
+            "SAGE-LOCK" => Ok(Self::SageLock),
+            "STICKY" => Ok(Self::Sticky),
+            "UNSTICKY" => Ok(Self::Unsticky),
+            "BAN" => Ok(Self::Ban),
+            "CHMOD" => Ok(Self::Chmod),
+            "SIGNOFF" => Ok(Self::Signoff),
             "LESSON" => Ok(Self::Lesson),
             "PITFALL" => Ok(Self::Pitfall),
             "SOLUTION" => Ok(Self::Solution),
@@ -187,6 +223,20 @@ impl PostType {
         matches!(self, Self::Tldr | Self::Baton | Self::Rollup)
     }
 
+    /// Whether the post is a maintainer-only moderation action requiring Ed25519 moderator authority.
+    pub fn is_moderation(self) -> bool {
+        matches!(
+            self,
+            Self::Purge
+                | Self::SageLock
+                | Self::Sticky
+                | Self::Unsticky
+                | Self::Ban
+                | Self::Chmod
+                | Self::Signoff
+        )
+    }
+
     /// Whether a feed shows the post when nobody asked for certain types. The other types only keep
     /// the board running.
     pub(super) fn is_feed_content(self) -> bool {
@@ -220,7 +270,14 @@ impl PostType {
             | Self::Halt
             | Self::Unhalt => 0.5,
             Self::Xref | Self::Obsolete | Self::Fold | Self::Defun | Self::Necro => 0.3,
-            Self::Notice => 0.0,
+            Self::Notice
+            | Self::Purge
+            | Self::SageLock
+            | Self::Sticky
+            | Self::Unsticky
+            | Self::Ban
+            | Self::Chmod
+            | Self::Signoff => 0.0,
         }
     }
 }

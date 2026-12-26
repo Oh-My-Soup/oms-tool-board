@@ -9,6 +9,7 @@ use crate::board::{
     error::BoardError,
     forum::{DEFAULT_BOARD_CHANNEL, normalize_board_channel},
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
+    moderation::{AgentPerm, enforce_agent_perm, enforce_and_record_tripcode_budget},
     post::{BoardPost, load_post_from_conn},
     post_type::PostType,
     store::{BoardStore, read_u64, to_db},
@@ -153,6 +154,8 @@ impl BoardStore {
 
         let binding = SignedRequestBinding::for_thread(board_id, board_channel, title_trimmed)?;
         self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Post)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM boards WHERE id = ?1",
@@ -394,7 +397,11 @@ pub(super) fn load_thread_from_conn(
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut heat = 0.0_f64;
-    let half_life_ms = 3_600_000.0_f64;
+    let half_life_ms = if saged {
+        900_000.0_f64
+    } else {
+        3_600_000.0_f64
+    };
     for (pt_raw, p_ms) in post_rows {
         if let Ok(pt) = PostType::parse(&pt_raw) {
             #[expect(

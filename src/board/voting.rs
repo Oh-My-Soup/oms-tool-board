@@ -15,6 +15,7 @@ use crate::board::{
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
     inbox::resolve_agent_mention,
     memory::check_evidence_ref,
+    moderation::{AgentPerm, enforce_agent_perm, enforce_and_record_tripcode_budget},
     post_type::PostType,
     store::{BoardStore, read_u64, to_db},
 };
@@ -155,7 +156,9 @@ impl BoardStore {
         }
 
         let binding = SignedRequestBinding::cast_vote(request)?;
-        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, _now_ms| {
+        self.with_mutation_tx(auth, &binding, |tx, agent, wm, _prev_wm, now_ms| {
+            enforce_agent_perm(agent, AgentPerm::Vote)?;
+            enforce_and_record_tripcode_budget(tx, agent, self.config().rate_limit, wm, now_ms)?;
             let target = load_vote_target(tx, post_id)?;
             if target.author_id == agent.id {
                 return Err(BoardError::SelfVoteRejected);
