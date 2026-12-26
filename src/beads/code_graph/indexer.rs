@@ -497,7 +497,14 @@ impl BeadsCodeGraphIndexer {
             counters.partial_coverage = true;
         }
 
-        let mut exclude_patterns = self.config.exclude_patterns.clone();
+        let mut exclude_patterns: Vec<String> = self
+            .config
+            .exclude_patterns
+            .iter()
+            .map(|pattern| pattern.trim())
+            .filter(|pattern| !pattern.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
         for mandatory in [BEADS_DIR_NAME, ".beads/**", ".git", ".git/**"] {
             if !exclude_patterns
                 .iter()
@@ -584,6 +591,7 @@ impl BeadsCodeGraphIndexer {
                 }
                 EntryKind::File => {
                     if !matches_include_patterns(&entry.rel_path, &self.config.include_patterns) {
+                        counters.partial_coverage = true;
                         continue;
                     }
                     if !path_matches_allowed_extensions(&entry.rel_path, &self.allowed_extensions) {
@@ -667,15 +675,19 @@ fn path_in_scope(rel_path: &str, subpath: Option<&str>) -> bool {
 }
 
 fn matches_include_patterns(rel_path: &str, include_patterns: &[String]) -> bool {
-    if include_patterns.is_empty() {
-        return true;
-    }
+    let mut has_active_pattern = false;
     let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    include_patterns.iter().any(|raw| {
+    for raw in include_patterns {
         let pattern = raw.trim();
         if pattern.is_empty() {
-            return false;
+            continue;
         }
-        glob_match(pattern, rel_path) || (!pattern.contains('/') && glob_match(pattern, basename))
-    })
+        has_active_pattern = true;
+        if glob_match(pattern, rel_path)
+            || (!pattern.contains('/') && glob_match(pattern, basename))
+        {
+            return true;
+        }
+    }
+    !has_active_pattern
 }

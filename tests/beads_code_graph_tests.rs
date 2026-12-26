@@ -1229,6 +1229,22 @@ fn filtered_and_unreadable_directory_runs_preserve_existing_index_entries() {
     assert_eq!(exclude_run.files_removed, 0);
     assert!(store.file("web/app.ts").unwrap().is_some());
 
+    // 2a. Blank-only `include_patterns` (`[""]`, `["   "]`) and blank-only `exclude_patterns`
+    //     behave as unfiltered and NEVER wipe the existing index.
+    for blank_cfg in [
+        CodeGraphConfig::default().with_include_patterns(vec![String::new()]),
+        CodeGraphConfig::default().with_include_patterns(vec!["   ".to_owned()]),
+        CodeGraphConfig::default().with_exclude_patterns(vec!["   ".to_owned()]),
+    ] {
+        let blank_run = BeadsCodeGraphIndexer::new(store.clone(), blank_cfg)
+            .unwrap()
+            .index()
+            .unwrap();
+        assert_eq!(blank_run.files_scanned, 3);
+        assert_eq!(blank_run.files_removed, 0);
+        assert_eq!(store.files().unwrap().len(), 3);
+    }
+
     // 3. Unreadable subdirectory during walk marks `partial_coverage = true` and does NOT prune
     //    previously indexed files inside that directory.
     #[cfg(unix)]
