@@ -346,22 +346,36 @@ impl BeadsCodeGraphStore {
         if matches!(
             request.kind,
             CodeGraphQueryKind::All | CodeGraphQueryKind::Import
-        ) && remaining > 0
-        {
-            let (found, was_truncated) = query_edges(&guard, &like_pattern, &filter, remaining)?;
-            remaining = remaining.saturating_sub(found.len());
-            truncated |= was_truncated;
-            edges = found;
+        ) {
+            if remaining > 0 {
+                let (found, was_truncated) =
+                    query_edges(&guard, &like_pattern, &filter, remaining)?;
+                remaining = remaining.saturating_sub(found.len());
+                truncated |= was_truncated;
+                edges = found;
+            } else if !truncated {
+                let (probe, _) = query_edges(&guard, &like_pattern, &filter, 1)?;
+                if !probe.is_empty() {
+                    truncated = true;
+                }
+            }
         }
 
         if matches!(
             request.kind,
             CodeGraphQueryKind::All | CodeGraphQueryKind::File
-        ) && remaining > 0
-        {
-            let (found, was_truncated) = query_files(&guard, &like_pattern, &filter, remaining)?;
-            truncated |= was_truncated;
-            files = found;
+        ) {
+            if remaining > 0 {
+                let (found, was_truncated) =
+                    query_files(&guard, &like_pattern, &filter, remaining)?;
+                truncated |= was_truncated;
+                files = found;
+            } else if !truncated {
+                let (probe, _) = query_files(&guard, &like_pattern, &filter, 1)?;
+                if !probe.is_empty() {
+                    truncated = true;
+                }
+            }
         }
 
         Ok(CodeGraphQueryResult {

@@ -92,6 +92,7 @@ impl BeadsCodeGraphIndexer {
         let subpath = self.config.normalized_subpath()?;
         let run_id = generate_run_id()?;
         let started_ms = (self.clock)();
+        let started_unix_secs = started_ms / 1_000;
         let started_at = format_unix_ms_iso(started_ms);
         let prev_indexed_unix_secs = self
             .store
@@ -108,6 +109,7 @@ impl BeadsCodeGraphIndexer {
                 .as_ref()
                 .map(oms_contracts::RelativeResourcePath::as_str),
             prev_indexed_unix_secs,
+            started_unix_secs,
             &mut counters,
         );
 
@@ -164,6 +166,7 @@ impl BeadsCodeGraphIndexer {
         run_id: &str,
         subpath: Option<&str>,
         prev_indexed_unix_secs: u64,
+        started_unix_secs: u64,
         counters: &mut IndexCounters,
     ) -> Result<String, CodeGraphError> {
         let confined =
@@ -452,7 +455,6 @@ impl BeadsCodeGraphIndexer {
 
         let finished_ms = (self.clock)();
         let finished_at = format_unix_ms_iso(finished_ms);
-        let finished_unix_secs = finished_ms / 1_000;
         let changed_total = checked_add_usize(
             counters.files_added,
             counters.files_changed,
@@ -469,7 +471,7 @@ impl BeadsCodeGraphIndexer {
                 files_skipped_hash: counters.files_skipped_hash,
                 partial_coverage: counters.partial_coverage,
             },
-            finished_unix_secs,
+            started_unix_secs,
         )?;
 
         Ok(finished_at)
@@ -481,6 +483,20 @@ impl BeadsCodeGraphIndexer {
         subpath: Option<&str>,
         counters: &mut IndexCounters,
     ) -> Result<DiscoveryResult, CodeGraphError> {
+        let has_caller_filters = self
+            .config
+            .include_patterns
+            .iter()
+            .any(|pattern| !pattern.trim().is_empty())
+            || self
+                .config
+                .exclude_patterns
+                .iter()
+                .any(|pattern| !pattern.trim().is_empty());
+        if has_caller_filters {
+            counters.partial_coverage = true;
+        }
+
         let mut exclude_patterns = self.config.exclude_patterns.clone();
         for mandatory in [BEADS_DIR_NAME, ".beads/**", ".git", ".git/**"] {
             if !exclude_patterns
@@ -521,14 +537,35 @@ impl BeadsCodeGraphIndexer {
             counters.partial_coverage = true;
         }
         for problem in &report.problems {
-            if problem.reason == WalkProblemReason::SymlinkBlocked {
-                counters.symlinks_skipped =
-                    checked_add_usize(counters.symlinks_skipped, 1, "symlinks_skipped")?;
-                counters.push_warning(&format!(
-                    "blocked symlink traversal at `{}`",
-                    sanitize_path_display(&problem.rel_path)
-                ));
+            match problem.reason {
+                WalkProblemReason::SymlinkBlocked => {
+                    counters.symlinks_skipped =
+                        checked_add_usize(counters.symlinks_skipped, 1, "symlinks_skipped")?;
+                    counters.push_warning(&format!(
+                        "blocked symlink traversal at `{}`",
+                        sanitize_path_display(&problem.rel_path)
+                    ));
+                }
+                WalkProblemReason::PermissionDenied | WalkProblemReason::UnreadableDirectory => {
+                    counters.partial_coverage = true;
+                    counters.push_warning(&format!(
+                        "skipped unreadable directory `{}`",
+                        sanitize_path_display(&problem.rel_path)
+                    ));
+                }
+                WalkProblemReason::GitignoreTruncated
+                | WalkProblemReason::GitignoreInvalidUtf8
+                | WalkProblemReason::GitignoreUnreadable
+                | WalkProblemReason::GitignoreRuleLimitExceeded
+                | WalkProblemReason::GitignoreInvalidRule => {}
             }
+        }
+        if report.omitted_problems > 0 {
+            counters.partial_coverage = true;
+            counters.push_warning(&format!(
+                "omitted {} additional non-fatal walk problem(s)",
+                report.omitted_problems
+            ));
         }
 
         let mut files: Vec<WalkEntry> = Vec::new();

@@ -708,12 +708,44 @@ async fn beads_index_op_enforces_r13_capabilities_fail_closed_across_modes_and_c
         .unwrap();
     assert_eq!(full_out.details_json["report"]["files_scanned"], json!(4));
 
+    // 6a. `allow_list_dir: false` MUST fail closed on EVERY read-only mode (`status`, `query`,
+    //     `symbols`, `imports`, `files`) so directory-listing denials cannot be bypassed.
+    let no_list_ro_caps = vec![CapabilitySpec::FsRead {
+        root_handle: root_handle.clone(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    for (idx, ro_mode) in ["status", "query", "symbols", "imports", "files"]
+        .iter()
+        .enumerate()
+    {
+        let res = tool
+            .execute(
+                make_invocation(
+                    30 + (idx as u64),
+                    json!({ "op": "index", "mode": ro_mode }),
+                    no_list_ro_caps.clone(),
+                ),
+                make_ctx(30 + (idx as u64)),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(SdkError::CapabilityDenied(_))),
+            "allow_list_dir: false must deny read-only mode `{ro_mode}`, got {res:?}"
+        );
+    }
+
     let narrow_ro_src = vec![CapabilitySpec::FsRead {
         root_handle,
         subpath: Some(RelativeResourcePath::parse("src").unwrap()),
         constraints: FsConstraints {
             max_read_bytes: Some(1024),
-            allow_list_dir: false,
+            allow_list_dir: true,
             allow_subdirectories: false,
             allowed_extensions: Vec::new(),
         },
@@ -1155,4 +1187,206 @@ async fn code_graph_enforces_extension_and_traversal_constraints_and_recovers_st
         ));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
     }
+}
+
+#[test]
+fn filtered_and_unreadable_directory_runs_preserve_existing_index_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/lib.rs", "pub fn rust_keep() {}\n");
+    write_workspace_file(&ws, "web/app.ts", "export function ts_keep() {}\n");
+    write_workspace_file(&ws, "restricted/secret.rs", "pub fn locked_keep() {}\n");
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let baseline = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+    assert_eq!(baseline.files_added, 3);
+    assert!(!baseline.partial_coverage);
+
+    // 1. Filtered `include_patterns` run sets `partial_coverage = true` and preserves non-matching files.
+    let include_run = BeadsCodeGraphIndexer::new(
+        store.clone(),
+        CodeGraphConfig::default().with_include_patterns(vec!["*.rs".to_owned()]),
+    )
+    .unwrap()
+    .index()
+    .unwrap();
+    assert!(include_run.partial_coverage);
+    assert_eq!(include_run.files_removed, 0);
+    assert!(store.file("web/app.ts").unwrap().is_some());
+
+    // 2. Filtered `exclude_patterns` run sets `partial_coverage = true` and preserves excluded files.
+    let exclude_run = BeadsCodeGraphIndexer::new(
+        store.clone(),
+        CodeGraphConfig::default().with_exclude_patterns(vec!["web/**".to_owned()]),
+    )
+    .unwrap()
+    .index()
+    .unwrap();
+    assert!(exclude_run.partial_coverage);
+    assert_eq!(exclude_run.files_removed, 0);
+    assert!(store.file("web/app.ts").unwrap().is_some());
+
+    // 3. Unreadable subdirectory during walk marks `partial_coverage = true` and does NOT prune
+    //    previously indexed files inside that directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let restricted_dir = ws.join("restricted");
+        fs::set_permissions(&restricted_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let actually_unreadable = fs::read_dir(&restricted_dir).is_err();
+        let unreadable_run = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+            .unwrap()
+            .index()
+            .unwrap();
+        fs::set_permissions(&restricted_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        if actually_unreadable {
+            assert!(
+                unreadable_run.partial_coverage,
+                "unreadable directory must force partial_coverage = true"
+            );
+            assert_eq!(unreadable_run.files_removed, 0);
+            assert!(
+                unreadable_run
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("restricted")),
+                "expected unreadable directory warning, got {:?}",
+                unreadable_run.warnings
+            );
+            assert!(store.file("restricted/secret.rs").unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn racy_clean_mtime_uses_run_start_timestamp_to_detect_same_second_edits() {
+    use std::time::UNIX_EPOCH;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let target = ws.join("src/racy.rs");
+    write_workspace_file(&ws, "src/racy.rs", "pub fn alpha_fn() {}\n");
+
+    let file_mtime_secs = fs::metadata(&target)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // First clock call (run start) is in the exact same second as `file_mtime_secs`;
+    // later calls (finish_run) advance by +2 seconds.
+    let call_count = Arc::new(AtomicU64::new(0));
+    let call_ref = Arc::clone(&call_count);
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_clock(Arc::new(move || {
+            let n = call_ref.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                file_mtime_secs.saturating_mul(1_000)
+            } else {
+                file_mtime_secs.saturating_add(2).saturating_mul(1_000)
+            }
+        }));
+
+    let run1 = indexer.index().unwrap();
+    assert_eq!(run1.files_added, 1);
+    assert_eq!(
+        store.meta("last_indexed_unix_secs").unwrap().as_deref(),
+        Some(file_mtime_secs.to_string().as_str()),
+        "last_indexed_unix_secs must persist run start time, not finish time"
+    );
+
+    // Same-size edit (`21` bytes -> `21` bytes) in the same second MUST be detected on run 2.
+    write_workspace_file(&ws, "src/racy.rs", "pub fn betaa_fn() {}\n");
+    let run2 = indexer.index().unwrap();
+    assert_eq!(run2.files_skipped_mtime, 0);
+    assert_eq!(run2.files_changed, 1);
+
+    let syms = store.symbols_for_file("src/racy.rs").unwrap();
+    assert_eq!(syms.len(), 1);
+    assert_eq!(syms[0].name, "betaa_fn");
+}
+
+#[test]
+fn code_graph_all_query_reports_truncation_when_earlier_section_fills_exact_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(
+        &ws,
+        "src/match_mod.rs",
+        "use match_dep::item;\npub fn match_a() {}\npub fn match_b() {}\n",
+    );
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+
+    // Limit 2 fills `symbols` exactly (`was_truncated = false` on symbols), while `edges` and
+    // `files` still contain matching rows -> `truncated` MUST be `true`.
+    let q2 = store
+        .query(
+            &CodeGraphQuery {
+                query: "match".to_owned(),
+                kind: CodeGraphQueryKind::All,
+                limit: Some(2),
+                ..Default::default()
+            },
+            10,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(q2.symbols.len(), 2);
+    assert_eq!(q2.edges.len(), 0);
+    assert_eq!(q2.files.len(), 0);
+    assert!(
+        q2.truncated,
+        "omitted edges/files must set truncated = true"
+    );
+
+    // Limit 3 fills `symbols` (2) + `edges` (1) exactly, while `files` still has 1 match ->
+    // `truncated` MUST be `true`.
+    let q3 = store
+        .query(
+            &CodeGraphQuery {
+                query: "match".to_owned(),
+                kind: CodeGraphQueryKind::All,
+                limit: Some(3),
+                ..Default::default()
+            },
+            10,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(q3.symbols.len(), 2);
+    assert_eq!(q3.edges.len(), 1);
+    assert_eq!(q3.files.len(), 0);
+    assert!(q3.truncated, "omitted files must set truncated = true");
+
+    // Limit 4 fits all 4 matches (2 symbols + 1 edge + 1 file) with nothing omitted -> `false`.
+    let q4 = store
+        .query(
+            &CodeGraphQuery {
+                query: "match".to_owned(),
+                kind: CodeGraphQueryKind::All,
+                limit: Some(4),
+                ..Default::default()
+            },
+            10,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(q4.symbols.len(), 2);
+    assert_eq!(q4.edges.len(), 1);
+    assert_eq!(q4.files.len(), 1);
+    assert!(!q4.truncated);
 }

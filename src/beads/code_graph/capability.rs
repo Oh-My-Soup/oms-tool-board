@@ -165,13 +165,11 @@ fn select_matching_fs_read(
         if !subpath_covers(subpath.as_ref(), req_path) {
             continue;
         }
-        if mode.requires_write() {
-            if !constraints.allow_list_dir {
-                continue;
-            }
-            if requested_max_depth > 1 && !constraints.allow_subdirectories {
-                continue;
-            }
+        if !constraints.allow_list_dir {
+            continue;
+        }
+        if mode.requires_write() && requested_max_depth > 1 && !constraints.allow_subdirectories {
+            continue;
         }
 
         let effective_max_bytes = match constraints.max_read_bytes {
