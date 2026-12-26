@@ -17,10 +17,10 @@ use crate::board::{
         load_post_from_conn, parse_typed_numeric_ref,
     },
     post_type::PostType,
-    scope::{parse_board_scope_id, scope_covers_on_boards},
+    scope::parse_board_scope_id,
     store::{AgentRow, read_u64, to_db},
     supersession::{Supersedable, supersede},
-    turf::{DEFAULT_DIBS_TTL_MS, load_active_halt_rows},
+    turf::{DEFAULT_DIBS_TTL_MS, halts_that_unhalt_lifts},
 };
 
 /// Apply the state changes that a stored post causes, inside the transaction that wrote it.
@@ -417,42 +417,11 @@ pub(super) fn apply_post_effects(
             let unhalt_scope = target_scope_col
                 .clone()
                 .unwrap_or_else(|| format!("board:{board_id}"));
-            if unhalt_scope == "board:*" {
+            for halt in halts_that_unhalt_lifts(tx, agent, &unhalt_scope, board_id, now_ms)? {
                 tx.execute(
                     "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                             WHERE active = 1",
-                    params![agent.handle, i64::try_from(wm).unwrap_or(0)],
-                )?;
-            } else if let Some(target_bid) = parse_board_scope_id(&unhalt_scope) {
-                let active_halts = load_active_halt_rows(tx)?;
-                for halt_row in active_halts {
-                    if scope_covers_on_boards(
-                        &unhalt_scope,
-                        target_bid,
-                        &halt_row.view.scope,
-                        halt_row.board_id,
-                    ) {
-                        tx.execute(
-                            "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                                     WHERE id = ?3",
-                            params![
-                                agent.handle,
-                                i64::try_from(wm).unwrap_or(0),
-                                i64::try_from(halt_row.view.id).unwrap_or(0),
-                            ],
-                        )?;
-                    }
-                }
-            } else {
-                tx.execute(
-                    "UPDATE halts SET active = 0, unhalted_by_handle = ?1, unhalted_watermark = ?2
-                             WHERE active = 1 AND board_id = ?3 AND scope = ?4",
-                    params![
-                        agent.handle,
-                        i64::try_from(wm).unwrap_or(0),
-                        to_db(board_id),
-                        unhalt_scope,
-                    ],
+                     WHERE id = ?3",
+                    params![agent.handle, to_db(wm), to_db(halt.view.id)],
                 )?;
             }
         }

@@ -2,6 +2,7 @@
 
 mod journal;
 mod merge;
+mod preserve;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,15 +12,19 @@ use std::{
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 pub use self::journal::BEADS_INTERCHANGE_JOURNAL_FILE;
-pub(super) use self::journal::{ensure_native_beads_gitignore, recover_interchange_publication};
 use self::{
     journal::publish_interchange_snapshot,
     merge::{
         advance_issue_seq_past_imported, reconcile_dependencies_in_tx, upsert_merged_issue,
         upsert_merged_memory,
     },
+};
+pub(super) use self::{
+    journal::{ensure_native_beads_gitignore, recover_interchange_publication},
+    preserve::keep_foreign_data,
 };
 use crate::beads::{
     error::BeadsError,
@@ -46,6 +51,8 @@ const FALLBACK_TIMESTAMP: &str = "1970-01-01T00:00:00.000Z";
 const MAX_ISSUE_ID_BYTES: usize = 255;
 const MAX_MEMORY_BYTES: usize = 64 * 1024;
 const MAX_MEMORY_KEY_BYTES: usize = 255;
+/// Skipped records that a report describes. It only counts the others.
+const MAX_IMPORT_WARNINGS: usize = 20;
 
 /// Deterministic JSONL snapshot of a [`BeadsRepository`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +68,12 @@ pub struct BeadsMergeReport {
     pub dependencies_changed: usize,
     pub dependency_conflicts: usize,
     pub memories_updated: usize,
+    /// Issues that OMS cannot store, such as one with a status that only another program has.
+    #[serde(default)]
+    pub issues_skipped: usize,
+    /// Which issues were skipped and why, up to a limit.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +114,9 @@ struct IssueRecord {
     closed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     close_reason: Option<String>,
+    /// Fields of other programs.
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 fn default_rev() -> u64 {
@@ -199,9 +215,9 @@ impl BeadsRepository {
         let snapshot = {
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let snap = build_snapshot_from_conn(&tx)?;
-            publish_interchange_snapshot(&tx, self.beads_dir(), &snap)?;
+            let published = publish_interchange_snapshot(&tx, self.beads_dir(), snap, "")?;
             tx.commit()?;
-            snap
+            published
         };
         let cleanup_tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         recover_interchange_publication(&cleanup_tx, self.beads_dir())?;
@@ -243,7 +259,11 @@ impl BeadsRepository {
         remote: &BeadsInterchangeSnapshot,
     ) -> Result<BeadsMergeReport, BeadsError> {
         assert_snapshot_bounds(remote)?;
-        let remote_issues = parse_issues_jsonl(&remote.issues_jsonl)?;
+        let ParsedIssues {
+            issues: remote_issues,
+            skipped,
+            warnings,
+        } = parse_issues_jsonl(&remote.issues_jsonl)?;
         let remote_memories = parse_memories_jsonl(&remote.memories_jsonl)?;
 
         let (base_issues_map, base_memories_map) = match base {
@@ -251,6 +271,7 @@ impl BeadsRepository {
                 assert_snapshot_bounds(base_snap)?;
                 let base_issues: BTreeMap<String, NormalizedIssue> =
                     parse_issues_jsonl(&base_snap.issues_jsonl)?
+                        .issues
                         .into_iter()
                         .map(|issue| (issue.id.clone(), issue))
                         .collect();
@@ -267,7 +288,11 @@ impl BeadsRepository {
         let mut guard = self.lock_conn()?;
         let report = {
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let mut report = BeadsMergeReport::default();
+            let mut report = BeadsMergeReport {
+                issues_skipped: skipped,
+                warnings,
+                ..BeadsMergeReport::default()
+            };
 
             for incoming in &remote_issues {
                 let base_entry = base_issues_map.get(&incoming.id);
@@ -298,7 +323,12 @@ impl BeadsRepository {
                 || report.memories_updated > 0;
             if changed {
                 let consolidated = build_snapshot_from_conn(&tx)?;
-                publish_interchange_snapshot(&tx, self.beads_dir(), &consolidated)?;
+                publish_interchange_snapshot(
+                    &tx,
+                    self.beads_dir(),
+                    consolidated,
+                    &remote.issues_jsonl,
+                )?;
             }
             tx.commit()?;
             report
@@ -312,10 +342,11 @@ impl BeadsRepository {
     }
 }
 
+/// Import the files of a project that has no database yet. Returns what was skipped and why.
 pub(super) fn import_initial_interchange_if_needed(
     tx: &Transaction<'_>,
     beads_dir: &Path,
-) -> Result<(), BeadsError> {
+) -> Result<Vec<String>, BeadsError> {
     let imported: Option<String> = tx
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",
@@ -324,14 +355,18 @@ pub(super) fn import_initial_interchange_if_needed(
         )
         .optional()?;
     if imported.is_some() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
+    let mut skipped_issues = Vec::new();
     let issues_jsonl = read_bounded_optional_file(beads_dir, BEADS_ISSUES_JSONL_FILE)?;
     let memories_jsonl = read_bounded_optional_file(beads_dir, BEADS_MEMORIES_JSONL_FILE)?;
 
     if !issues_jsonl.is_empty() || !memories_jsonl.is_empty() {
-        let issues = parse_issues_jsonl(&issues_jsonl)?;
+        let ParsedIssues {
+            issues, warnings, ..
+        } = parse_issues_jsonl(&issues_jsonl)?;
+        skipped_issues = warnings;
         let memories = parse_memories_jsonl(&memories_jsonl)?;
         for issue in &issues {
             upsert_merged_issue(tx, issue, None)?;
@@ -351,7 +386,7 @@ pub(super) fn import_initial_interchange_if_needed(
         "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, '1')",
         params![INTERCHANGE_IMPORTED_KEY],
     )?;
-    Ok(())
+    Ok(skipped_issues)
 }
 
 pub(super) fn assert_snapshot_bounds(
@@ -474,6 +509,7 @@ fn serialize_issues_from_conn(conn: &Connection) -> Result<String, BeadsError> {
                 started_at: row.get(15)?,
                 closed_at: row.get(16)?,
                 close_reason: non_empty(row.get(17)?),
+                extra: Map::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -543,35 +579,117 @@ fn validate_dep_type_import(raw: &str) -> Result<String, BeadsError> {
     Ok(trimmed.to_owned())
 }
 
-fn parse_issues_jsonl(content: &str) -> Result<Vec<NormalizedIssue>, BeadsError> {
+/// The issues of a file that OMS can store, and what it had to skip.
+struct ParsedIssues {
+    issues: Vec<NormalizedIssue>,
+    skipped: usize,
+    warnings: Vec<String>,
+}
+
+/// One line of an issue file.
+struct IssueLine {
+    id: String,
+    content: IssueContent,
+    /// Fields that OMS does not know.
+    extra: Map<String, Value>,
+}
+
+enum IssueContent {
+    Issue(Box<NormalizedIssue>),
+    /// The mark of a deleted issue.
+    Deleted,
+    /// Why OMS cannot store the issue.
+    Unsupported(String),
+}
+
+/// Read the issues of a file. One that OMS cannot store does not keep the others out, because other
+/// Beads programs have more states and types of issues.
+fn parse_issues_jsonl(content: &str) -> Result<ParsedIssues, BeadsError> {
+    let mut parsed = ParsedIssues {
+        issues: Vec::new(),
+        skipped: 0,
+        warnings: Vec::new(),
+    };
+    for (line_no, _, fields) in parse_object_lines(content)? {
+        let line = read_issue_line(fields, line_no);
+        let reason = match line.content {
+            IssueContent::Issue(issue) => {
+                parsed.issues.push(*issue);
+                continue;
+            }
+            IssueContent::Deleted => continue,
+            IssueContent::Unsupported(reason) => reason,
+        };
+        parsed.skipped = parsed.skipped.saturating_add(1);
+        if parsed.warnings.len() < MAX_IMPORT_WARNINGS {
+            parsed.warnings.push(format!(
+                "Skipped issue `{}` in line {line_no} of `{BEADS_ISSUES_JSONL_FILE}`: {reason}",
+                line.id
+            ));
+        }
+    }
+    let untold = parsed.skipped.saturating_sub(parsed.warnings.len());
+    if untold > 0 {
+        parsed
+            .warnings
+            .push(format!("Skipped {untold} more issue(s)."));
+    }
+    Ok(parsed)
+}
+
+/// The number, the text and the JSON object of each line that is not empty.
+fn parse_object_lines(content: &str) -> Result<Vec<(usize, &str, Value)>, BeadsError> {
     if content.len() > MAX_INTERCHANGE_BYTES {
         return Err(BeadsError::Interchange(format!(
             "`{BEADS_ISSUES_JSONL_FILE}` exceeds {MAX_INTERCHANGE_BYTES} bytes"
         )));
     }
-    let mut out = Vec::new();
+    let mut lines = Vec::new();
     for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let text = line.trim();
+        if text.is_empty() {
             continue;
         }
-        if out.len() >= MAX_INTERCHANGE_RECORDS {
+        if lines.len() >= MAX_INTERCHANGE_RECORDS {
             return Err(BeadsError::Interchange(format!(
                 "`{BEADS_ISSUES_JSONL_FILE}` exceeds {MAX_INTERCHANGE_RECORDS} records"
             )));
         }
         let line_no = idx.saturating_add(1);
-        let record: IssueRecord = serde_json::from_str(trimmed).map_err(|error| {
+        let fields: Map<String, Value> = serde_json::from_str(text).map_err(|error| {
             BeadsError::Interchange(format!(
                 "`{BEADS_ISSUES_JSONL_FILE}` line {line_no} is invalid JSON: {error}"
             ))
         })?;
-        if record.status.trim() == "tombstone" {
-            continue;
-        }
-        out.push(normalize_issue_record(record, line_no)?);
+        lines.push((line_no, text, Value::Object(fields)));
     }
-    Ok(out)
+    Ok(lines)
+}
+
+fn read_issue_line(fields: Value, line_no: usize) -> IssueLine {
+    let id = fields.get("id").and_then(Value::as_str);
+    let id = id.unwrap_or_default().trim().to_owned();
+    let mut record: IssueRecord = match serde_json::from_value(fields) {
+        Ok(record) => record,
+        Err(error) => {
+            return IssueLine {
+                id,
+                content: IssueContent::Unsupported(error.to_string()),
+                extra: Map::new(),
+            };
+        }
+    };
+
+    let extra = std::mem::take(&mut record.extra);
+    let content = if record.status.trim() == "tombstone" {
+        IssueContent::Deleted
+    } else {
+        match normalize_issue_record(record, line_no) {
+            Ok(issue) => IssueContent::Issue(Box::new(issue)),
+            Err(error) => IssueContent::Unsupported(error.to_string()),
+        }
+    };
+    IssueLine { id, content, extra }
 }
 
 fn normalize_issue_record(

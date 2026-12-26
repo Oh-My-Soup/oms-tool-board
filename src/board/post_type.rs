@@ -234,7 +234,6 @@ impl PostType {
                 | Self::Ban
                 | Self::Chmod
                 | Self::Signoff
-                | Self::Unhalt
         )
     }
 

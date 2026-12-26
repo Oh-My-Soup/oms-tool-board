@@ -86,8 +86,8 @@ pub use store::{BoardStore, BoardStoreConfig, Watermark, WhoAmI, checked_next_wa
 pub use thread::{BoardThread, ThreadState, ThreadView};
 pub use tool::{BOARD_TOOL_ID, BOARD_TOOL_TEXT_CAP, BoardToolExecutor, WORKSPACE_ROOT_HANDLE};
 pub use turf::{
-    ConcernHoldView, DEFAULT_DIBS_TTL_MS, DibsLockView, HaltView, MAX_TURF_TTL_MS,
-    MayWriteDecision, RfcView, TurfView, WriteBlockReason,
+    ConcernHoldView, DEFAULT_DIBS_TTL_MS, DEFAULT_HALT_TTL_MS, DibsLockView, HaltView,
+    MAX_TURF_TTL_MS, MayWriteDecision, RfcView, TurfView, WriteBlockReason,
 };
 pub use voting::{
     AuthorKarma, CastVote, PostScore, VoteDirection, VoteReceipt, VoteRequest, VoteTally,

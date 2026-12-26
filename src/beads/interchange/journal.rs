@@ -14,7 +14,7 @@ use crate::beads::{
     error::BeadsError,
     interchange::{
         BEADS_ISSUES_JSONL_FILE, BEADS_MEMORIES_JSONL_FILE, BeadsInterchangeSnapshot,
-        assert_snapshot_bounds,
+        assert_snapshot_bounds, keep_foreign_data, read_bounded_optional_file,
     },
 };
 
@@ -392,13 +392,19 @@ fn generate_generation_hex() -> Result<String, BeadsError> {
     Ok(hex::encode(bytes))
 }
 
+/// Write `snapshot` to the files of the project and return what they hold now. The issues that other
+/// programs added to the file, or to the `incoming` one, stay as [`keep_foreign_data`] describes.
 pub(super) fn publish_interchange_snapshot(
     tx: &Transaction<'_>,
     beads_dir: &Path,
-    snapshot: &BeadsInterchangeSnapshot,
-) -> Result<(), BeadsError> {
-    assert_snapshot_bounds(snapshot)?;
+    mut snapshot: BeadsInterchangeSnapshot,
+    incoming_issues: &str,
+) -> Result<BeadsInterchangeSnapshot, BeadsError> {
     recover_interchange_publication(tx, beads_dir)?;
+    let current_issues = read_bounded_optional_file(beads_dir, BEADS_ISSUES_JSONL_FILE)?;
+    snapshot.issues_jsonl =
+        keep_foreign_data(&snapshot.issues_jsonl, &[&current_issues, incoming_issues])?;
+    assert_snapshot_bounds(&snapshot)?;
 
     let confined = ConfinedRoot::open(beads_dir).map_err(|error| {
         BeadsError::Interchange(format!(
@@ -460,7 +466,7 @@ pub(super) fn publish_interchange_snapshot(
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![INTERCHANGE_GENERATION_KEY, generation],
     )?;
-    Ok(())
+    Ok(snapshot)
 }
 
 fn check_optional_regular_entry(

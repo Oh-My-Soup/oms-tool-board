@@ -143,6 +143,7 @@ pub(in crate::board) fn commit_rfc_in_tx(
         &ctx.committer.handle,
         &rfc_scope,
         effective_board_id,
+        ctx.now_ms,
     )?;
     if !matching_halts.is_empty() && !ctx.committer.is_moderator {
         return Err(BoardError::PermissionDenied(format!(

@@ -18,11 +18,14 @@ use crate::board::{
     },
     identity::{AgentAuth, SignedRequestBinding},
     moderation::{RfcGrant, find_active_grant_for_agent},
-    scope::{normalize_scope, parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
+    scope::{
+        ANY_BOARD_SCOPE, normalize_scope, parse_board_scope_id, scope_to_turf_scope,
+        scopes_overlap_on_boards,
+    },
     store::{BoardStore, read_clock_watermark_conn, read_u64},
     turf::{
-        WriteBlockReason, build_kernel_governance_state, load_active_hold_rows, load_all_lock_rows,
-        matching_halts_with_ancestors_and_aliases,
+        WriteBlockReason, build_kernel_governance_state, halts_of_all_work, load_active_hold_rows,
+        load_all_lock_rows, matching_halts_with_ancestors_and_aliases,
     },
 };
 
@@ -147,6 +150,9 @@ impl BoardWriteGuard {
     ///
     /// Resolves `path` against registered board mounts (`BoardMountTable`) when inside a mounted
     /// board, falling back to `store`'s workspace root on board `1`, all within one snapshot.
+    ///
+    /// `board:*` as `path` means that nobody knows which files change. Claims and holds are about
+    /// certain files, so only a ban or a `HALT` of the whole board blocks that.
     pub fn may_write(
         &self,
         path: impl AsRef<Path>,
@@ -240,7 +246,11 @@ impl BoardWriteGuard {
             || raw_str.starts_with("board:")
         {
             let normalized = self.store.normalize_scope_str(&raw_str)?;
-            let board_id = parse_board_scope_id(&normalized).unwrap_or(1);
+            let board_id = if normalized == ANY_BOARD_SCOPE {
+                self.workspace_board_in_conn(conn)?
+            } else {
+                parse_board_scope_id(&normalized).unwrap_or(1)
+            };
             return Ok((board_id, normalized));
         }
 
@@ -315,6 +325,14 @@ impl BoardWriteGuard {
         Ok((board_id, normalized))
     }
 
+    /// The board on which the workspace of the store is mounted, or the root board.
+    fn workspace_board_in_conn(&self, conn: &Connection) -> Result<u64, BoardError> {
+        let Some(root) = self.store.config().workspace_root.as_deref() else {
+            return Ok(1);
+        };
+        Ok(find_mount_in_conn(conn, root)?.map_or(1, |(_, board_id)| board_id))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal single-snapshot evaluator receiving resolved path and agent flags"
@@ -347,10 +365,18 @@ impl BoardWriteGuard {
 
         // 1. Always validate `board_id` existence and enforce emergency HALT hard stops across
         //    scope aliases and ancestor boards, even when `enforce_turf == false` (`CS-33`, `CS-34`).
-        let (candidate_scopes, matching_halts) =
-            matching_halts_with_ancestors_and_aliases(tx, &caller, &target_scope, board_id)?;
+        let names_files = target_scope != ANY_BOARD_SCOPE;
+        let (candidate_scopes, matching_halts) = if names_files {
+            matching_halts_with_ancestors_and_aliases(tx, &caller, &target_scope, board_id, now_ms)?
+        } else {
+            (
+                Vec::new(),
+                halts_of_all_work(tx, &caller, board_id, now_ms)?,
+            )
+        };
 
-        let lock_rows = if self.enforce_turf {
+        let enforce_turf = self.enforce_turf && names_files;
+        let lock_rows = if enforce_turf {
             load_all_lock_rows(tx, now_ms, wm)?
         } else {
             Vec::new()
@@ -387,7 +413,7 @@ impl BoardWriteGuard {
             }
         }
 
-        let active_grant = if self.enforce_turf {
+        let active_grant = if enforce_turf {
             // 2. Exclusive foreign DIBS turf locks across scope aliases and directory prefixes.
             let mut reported_dibs = false;
             for lock in &lock_rows {

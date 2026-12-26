@@ -16,6 +16,10 @@ use crate::board::error::BoardError;
 /// be one claim. Their scopes are then written in the form of [`name_key`].
 const IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
+/// Every board. As the target of a write, it stands for a tool that does not say which files it
+/// changes.
+pub(super) const ANY_BOARD_SCOPE: &str = "board:*";
+
 /// Normalize a scope reference (`path:<p>`, `sym:<p#s>`, `term:<w>`, `board:<id>`, `res:<r>`).
 ///
 /// Bare workspace-relative paths (e.g. `"src/auth.rs"`) are normalized to `"path:src/auth.rs"`.

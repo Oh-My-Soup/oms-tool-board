@@ -191,10 +191,14 @@ impl BeadsToolExecutor {
             "init" => {
                 let repo = self.init_repo(args.prefix.as_deref())?;
                 let prefix = repo.prefix()?;
-                let txt = format!(
+                let mut txt = format!(
                     "Initialized native Beads at {} with issue prefix `{prefix}`.",
                     repo.beads_dir().display()
                 );
+                for warning in repo.import_warnings() {
+                    txt.push('\n');
+                    txt.push_str(warning);
+                }
                 (
                     txt.clone(),
                     serde_json::json!({
@@ -202,6 +206,7 @@ impl BeadsToolExecutor {
                         "text": txt,
                         "prefix": prefix,
                         "root": repo.root().to_string_lossy(),
+                        "warnings": repo.import_warnings(),
                     }),
                 )
             }
@@ -510,12 +515,17 @@ impl BeadsToolExecutor {
                     },
                     allow_network,
                 )?;
+                let mut txt = report.summary.clone();
+                for warning in &report.merge.warnings {
+                    txt.push('\n');
+                    txt.push_str(warning);
+                }
                 (
-                    report.summary.clone(),
+                    txt.clone(),
                     serde_json::json!({
                         "op": "sync",
                         "report": report,
-                        "text": report.summary,
+                        "text": txt,
                     }),
                 )
             }
@@ -732,6 +742,22 @@ impl Tool for BeadsToolExecutor {
                 },
             ],
         }
+    }
+
+    /// Only `sync` starts `git`. Everything else works on files of the workspace.
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let op = arguments
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| SdkError::InvalidArgument("beads requires `op`".into()))?;
+        let mut needed = self.descriptor().required_capabilities;
+        if op.trim() != "sync" {
+            needed.retain(|capability| !matches!(capability, CapabilitySpec::ProcessSpawn { .. }));
+        }
+        Ok(needed)
     }
 
     async fn execute(

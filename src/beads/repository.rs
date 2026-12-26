@@ -88,6 +88,7 @@ pub struct BeadsRepository {
     beads_dir: PathBuf,
     db_path: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    import_warnings: Vec<String>,
 }
 
 impl std::fmt::Debug for BeadsRepository {
@@ -124,6 +125,7 @@ impl BeadsRepository {
         };
 
         let mut conn = open_sqlite_wal(&db_path)?;
+        let import_warnings;
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -154,7 +156,7 @@ impl BeadsRepository {
             tx.execute_batch(&format!(
                 "PRAGMA user_version = {NATIVE_BEADS_SCHEMA_VERSION};"
             ))?;
-            import_initial_interchange_if_needed(&tx, &beads_dir)?;
+            import_warnings = import_initial_interchange_if_needed(&tx, &beads_dir)?;
             tx.commit()?;
         }
 
@@ -163,6 +165,7 @@ impl BeadsRepository {
             beads_dir,
             db_path,
             conn: Arc::new(Mutex::new(conn)),
+            import_warnings,
         })
     }
 
@@ -213,6 +216,7 @@ impl BeadsRepository {
             beads_dir,
             db_path,
             conn: Arc::new(Mutex::new(conn)),
+            import_warnings: Vec::new(),
         })
     }
 
@@ -237,6 +241,11 @@ impl BeadsRepository {
     /// Project workspace root directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The issues of an existing `issues.jsonl` that [`Self::initialize`] could not import, and why.
+    pub fn import_warnings(&self) -> &[String] {
+        &self.import_warnings
     }
 
     /// `.beads` metadata directory path.

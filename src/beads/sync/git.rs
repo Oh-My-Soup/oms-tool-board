@@ -202,6 +202,53 @@ pub(super) fn read_git_config_values(root: &Path, key: &str) -> Result<Vec<Strin
     Ok(values)
 }
 
+/// The settings with which the user's `git` logs in to remotes: `credential.*` and
+/// `core.sshCommand`.
+///
+/// They name commands to run, so they come only from the files of the system and of the user, never
+/// from the config of the repository, which somebody else may have written.
+pub(super) fn read_login_config(root: &Path) -> Result<Vec<(String, String)>, BeadsError> {
+    let mut entries = read_login_entries(root, &["--system"])?;
+    entries.extend(read_login_entries(root, &["--global"])?);
+    Ok(entries)
+}
+
+fn read_login_entries(root: &Path, file: &[&str]) -> Result<Vec<(String, String)>, BeadsError> {
+    let mut args = vec!["config"];
+    args.extend(file);
+    args.extend([
+        "--includes",
+        "--null",
+        "--get-regexp",
+        r"^(credential\..*|core\.sshcommand)$",
+    ]);
+    let out = run_git(root, &args, &[], true)?;
+    // It also fails when there is no such file. Without a login, the fetch tells what is missing.
+    if out.exit_code != 0 {
+        return Ok(Vec::new());
+    }
+
+    let entries = out.stdout.split('\0').filter(|entry| !entry.is_empty());
+    Ok(entries
+        .map(|entry| {
+            // A key without `=` has no value and means true.
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+            (key.to_owned(), value.to_owned())
+        })
+        .collect())
+}
+
+/// `entries` as environment variables of one `git` command, so that no secret in them is written to
+/// the workspace.
+pub(super) fn config_env(entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut env = vec![("GIT_CONFIG_COUNT".to_owned(), entries.len().to_string())];
+    for (index, (key, value)) in entries.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{index}"), key));
+        env.push((format!("GIT_CONFIG_VALUE_{index}"), value));
+    }
+    env
+}
+
 /// Allowed explicit URL schemes for Beads Git synchronization (`CS-55`, `R19`).
 const ALLOWED_GIT_URL_SCHEMES: &[&str] = &["file", "https", "ssh", "git"];
 
@@ -715,6 +762,39 @@ mod tests {
         ] {
             assert_eq!(redact_url_credentials(unchanged), unchanged);
         }
+    }
+
+    #[test]
+    fn login_settings_reach_git_without_the_other_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("user.gitconfig");
+        std::fs::write(
+            &config,
+            "[credential]\n\thelper =\n\thelper = store --file /x\n\
+             [credential \"https://example.com\"]\n\tuseHttpPath\n\
+             [core]\n\tsshCommand = ssh -i /key\n\thooksPath = /hooks\n",
+        )
+        .unwrap();
+        let config = config.to_string_lossy();
+        let entries = read_login_entries(tmp.path(), &["--file", &config]).unwrap();
+        let expected = [
+            ("credential.helper", ""),
+            ("credential.helper", "store --file /x"),
+            ("credential.https://example.com.usehttppath", "true"),
+            ("core.sshcommand", "ssh -i /key"),
+        ];
+        assert_eq!(
+            entries,
+            expected.map(|(key, value)| (key.to_owned(), value.to_owned()))
+        );
+
+        let env = config_env(entries);
+        let env: Vec<_> = env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.clone()))
+            .collect();
+        let seen = run_git(tmp.path(), &["config", "core.sshCommand"], &env, false).unwrap();
+        assert_eq!(seen.stdout.trim(), "ssh -i /key");
     }
 
     #[test]

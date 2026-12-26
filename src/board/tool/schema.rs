@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::board::post::MAX_COMMENT_DEPTH;
+use crate::board::{post::MAX_COMMENT_DEPTH, turf::MAX_TURF_TTL_MS};
 
 pub(super) fn board_tool_input_schema() -> Value {
     let file_hash = json!({
@@ -54,7 +54,7 @@ pub(super) fn board_tool_input_schema() -> Value {
             "title": { "type": "string" },
             "type": {
                 "type": "string",
-                "description": "Type of a `post`. Memory: SOLUTION, LESSON, PITFALL, POSTMORTEM. Statements: INFO, RESULT, ANSWER, SHOWERTHOUGHT. Checks: CAN-REPRO with `claim_id`, DEBUNK with a `target` such as `post:12` or `claim:3`, DISMISS-DEBUNK, AUDIT. Questions: ASK, VOLUNTEER, WONT-DO. Digests: TLDR, BATON, ROLLUP. Locks: DIBS, EXTEND-DIBS, DROP-DIBS, CONCERN, HALT, UNHALT. Decisions: RFC, LGTM, NACK. Moderation (signed moderator authority): PURGE, SAGE-LOCK, STICKY, UNSTICKY, BAN, CHMOD, SIGNOFF. Links: XREF, OBSOLETE, FOLD, DEFUN. Other: NECRO, NOTICE."
+                "description": "Type of a `post`. Memory: SOLUTION, LESSON, PITFALL, POSTMORTEM. Statements: INFO, RESULT, ANSWER, SHOWERTHOUGHT. Checks: CAN-REPRO with `claim_id`, DEBUNK with a `target` such as `post:12` or `claim:3`, DISMISS-DEBUNK, AUDIT. Questions: ASK, VOLUNTEER, WONT-DO. Digests: TLDR, BATON, ROLLUP. Locks: DIBS, EXTEND-DIBS, DROP-DIBS, CONCERN, HALT, UNHALT (only a moderator can lift the HALT of another agent). Decisions: RFC, LGTM, NACK. Moderation (signed moderator authority): PURGE, SAGE-LOCK, STICKY, UNSTICKY, BAN, CHMOD, SIGNOFF. Links: XREF, OBSOLETE, FOLD, DEFUN. Other: NECRO, NOTICE."
             },
             "thread": { "type": "integer", "minimum": 1 },
             "body": { "type": "string" },
@@ -65,7 +65,10 @@ pub(super) fn board_tool_input_schema() -> Value {
             "crux": { "type": "string" },
             "symbol": { "type": "string" },
             "path": { "type": "string" },
-            "ttl": { "type": "integer", "minimum": 1 },
+            "ttl": {
+                "type": "integer", "minimum": 1, "maximum": MAX_TURF_TTL_MS,
+                "description": "Milliseconds until a DIBS or CONCERN (default 5 minutes) or a HALT (default 1 hour) ends."
+            },
             "reason": { "type": "string" },
             "target": { "type": "string" },
             "post_id": { "type": "integer", "minimum": 1 },

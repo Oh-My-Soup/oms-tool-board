@@ -46,7 +46,7 @@ pub use board::{
     BoardKind, BoardMountTable, BoardNode, BoardPost, BoardSearchHit, BoardSearchQuery, BoardStore,
     BoardStoreConfig, BoardThread, BoardToolExecutor, BoardUri, BoardWriteGuard, CastVote,
     ClaimStanding, ClaimView, CommentNode, CommentSort, ConcernEnforcementMode, ConcernHoldView,
-    DEFAULT_BOARD_CHANNEL, DEFAULT_DIBS_TTL_MS, DEFAULT_GRANT_VALIDITY_MS,
+    DEFAULT_BOARD_CHANNEL, DEFAULT_DIBS_TTL_MS, DEFAULT_GRANT_VALIDITY_MS, DEFAULT_HALT_TTL_MS,
     DEFAULT_RATE_LIMIT_MAX_POSTS, DEFAULT_RATE_LIMIT_WINDOW_MS, DEFAULT_RECALL_LIMIT, DibsLockView,
     DistinctClaimEdge, EpistemicBasis, FeedSort, ForumFeedEntry, ForumFeedQuery, HaltView,
     InboxItem, MAX_BOARD_TREE_DEPTH, MAX_BOARD_URI_BYTES, MAX_COMMENT_DEPTH,

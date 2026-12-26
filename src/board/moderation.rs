@@ -181,7 +181,8 @@ pub(super) fn enforce_post_permission(
     agent: &AgentRow,
     post_type: PostType,
 ) -> Result<(), BoardError> {
-    if post_type.is_moderation() {
+    let lifts_as_moderator = post_type == PostType::Unhalt && agent.is_moderator;
+    if post_type.is_moderation() || lifts_as_moderator {
         return verify_moderator_authority(agent, post_type.as_str());
     }
     let required = match post_type {
@@ -192,7 +193,8 @@ pub(super) fn enforce_post_permission(
         | PostType::Rfc
         | PostType::Lgtm
         | PostType::Nack
-        | PostType::Halt => AgentPerm::Turf,
+        | PostType::Halt
+        | PostType::Unhalt => AgentPerm::Turf,
         PostType::Xref
         | PostType::Obsolete
         | PostType::Fold

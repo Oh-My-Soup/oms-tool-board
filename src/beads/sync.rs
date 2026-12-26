@@ -17,16 +17,16 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use self::git::{
-    assert_remote_tree_is_beads_only, commit_exists, is_missing_remote_ref, is_network_remote_url,
-    is_retryable_push_failure, non_empty_detail, read_commit_snapshot, read_git_config_values,
-    resolve_remote_url, run_git, validate_git_oid,
+    assert_remote_tree_is_beads_only, commit_exists, config_env, is_missing_remote_ref,
+    is_network_remote_url, is_retryable_push_failure, non_empty_detail, read_commit_snapshot,
+    read_git_config_values, read_login_config, resolve_remote_url, run_git, validate_git_oid,
 };
 use crate::beads::{
     config::{load_beads_config, validate_git_branch_or_ref, validate_git_remote_name},
     error::BeadsError,
     interchange::{
         BEADS_ISSUES_JSONL_FILE, BEADS_MEMORIES_JSONL_FILE, BeadsInterchangeSnapshot,
-        BeadsMergeReport, assert_snapshot_bounds, ensure_native_beads_gitignore,
+        BeadsMergeReport, assert_snapshot_bounds, ensure_native_beads_gitignore, keep_foreign_data,
     },
     repository::BeadsRepository,
 };
@@ -319,14 +319,12 @@ impl BeadsRepository {
                 .collect::<Result<Vec<_>, _>>()?
         };
 
-        if !allow_network
-            && (is_network_remote_url(&configured_fetch_url)
-                || is_network_remote_url(&fetch_url)
-                || configured_push_urls
-                    .iter()
-                    .any(|url| is_network_remote_url(url))
-                || push_urls.iter().any(|url| is_network_remote_url(url)))
-        {
+        let uses_network = [&configured_fetch_url, &fetch_url]
+            .into_iter()
+            .chain(&configured_push_urls)
+            .chain(&push_urls)
+            .any(|url| is_network_remote_url(url));
+        if uses_network && !allow_network {
             return Err(BeadsError::CapabilityDenied(format!(
                 "beads sync remote `{remote}` requires network ProcessSpawn authority"
             )));
@@ -355,6 +353,12 @@ impl BeadsRepository {
                 copied_remote_cfg.push((suffix, values));
             }
         }
+
+        let login_env = if uses_network {
+            config_env(read_login_config(self.root())?)
+        } else {
+            Vec::new()
+        };
 
         let mut aggregate = BeadsMergeReport::default();
         let temp_remote_name = format!("oms-beads-remote-{}", random_hex_8()?);
@@ -393,6 +397,12 @@ impl BeadsRepository {
                 ("GIT_DIR", git_dir.to_string_lossy().into_owned()),
                 ("GIT_WORK_TREE", temp_root.to_string_lossy().into_owned()),
             ];
+            let mut remote_env = isolated_env.to_vec();
+            remote_env.extend(
+                login_env
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.clone())),
+            );
 
             let object_format_arg = format!("--object-format={object_format}");
             let template_arg = format!("--template={}", empty_template.display());
@@ -479,7 +489,7 @@ impl BeadsRepository {
                     &temp_remote_name,
                     &sync_ref,
                 ],
-                &isolated_env,
+                &remote_env,
                 true,
             )?;
             let has_remote_snapshot = fetched.exit_code == 0;
@@ -560,8 +570,12 @@ impl BeadsRepository {
             aggregate.memories_updated = aggregate
                 .memories_updated
                 .saturating_add(merged.memories_updated);
+            aggregate.issues_skipped = merged.issues_skipped;
+            aggregate.warnings = merged.warnings;
 
-            let consolidated = self.snapshot_interchange()?;
+            let mut consolidated = self.snapshot_interchange()?;
+            consolidated.issues_jsonl =
+                keep_foreign_data(&consolidated.issues_jsonl, &[&remote_snapshot.issues_jsonl])?;
             assert_snapshot_bounds(&consolidated)?;
 
             let stage_beads_dir = temp_root.join(".beads");
@@ -644,7 +658,7 @@ impl BeadsRepository {
                         &temp_remote_name,
                         &refspec,
                     ],
-                    &isolated_env,
+                    &remote_env,
                     true,
                 )?;
 
@@ -736,8 +750,13 @@ fn format_merge_summary(report: &BeadsMergeReport) -> String {
     } else {
         String::new()
     };
+    let skipped = if report.issues_skipped > 0 {
+        format!(", {} unsupported issue(s) skipped", report.issues_skipped)
+    } else {
+        String::new()
+    };
     format!(
-        "{} issue update(s), {} dependency change(s), {} memory update(s){conflicts}",
+        "{} issue update(s), {} dependency change(s), {} memory update(s){conflicts}{skipped}",
         report.issues_updated, report.dependencies_changed, report.memories_updated
     )
 }

@@ -33,13 +33,11 @@ pub(crate) fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Validate and create missing parent directories for `db_path` without following planted
-/// workspace/directory symlinks.
+/// Create the missing parent directories of `db_path`.
 ///
-/// When `workspace_root` is provided and `db_path` resides under it, every directory component
-/// strictly beneath `workspace_root` (e.g. `.oms`, `.oms/board`) is verified not to be a symlink
-/// while permitting `workspace_root` itself or OS ancestors above it (such as macOS `/var ->
-/// /private/var`) to be symlinks to real directories.
+/// A workspace can come from somebody else, so no directory between `workspace_root` and the
+/// database (e.g. `.oms`, `.oms/board`) may be a symlink. The root itself, and the directories of a
+/// database outside the workspace, belong to the user and may be symlinks.
 pub(crate) fn prepare_sqlite_parent_dirs(
     db_path: &Path,
     workspace_root: Option<&Path>,
@@ -74,85 +72,9 @@ pub(crate) fn prepare_sqlite_parent_dirs(
         }
     }
 
-    if parent
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-    {
-        return Err(SqlitePathCheckError::Rejected(format!(
-            "`{}` must not contain parent traversal segments",
-            db_path.display()
-        )));
-    }
-
-    let mut existing = parent;
-    let mut missing_tail = Vec::new();
-    loop {
-        match fs::symlink_metadata(existing) {
-            Ok(_) => break,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let Some(name) = existing.file_name() else {
-                    return Err(SqlitePathCheckError::Io(error));
-                };
-                let Some(up) = existing.parent() else {
-                    return Err(SqlitePathCheckError::Io(error));
-                };
-                if up == existing {
-                    return Err(SqlitePathCheckError::Io(error));
-                }
-                missing_tail.push(name.to_os_string());
-                if up.as_os_str().is_empty() {
-                    existing = Path::new(".");
-                    break;
-                }
-                existing = up;
-            }
-            Err(error) => return Err(SqlitePathCheckError::Io(error)),
-        }
-    }
-
-    verify_existing_dir_and_ancestors_not_symlinks(existing)?;
-
-    let mut current = existing.to_path_buf();
-    for segment in missing_tail.into_iter().rev() {
-        current.push(segment);
-        ensure_non_symlink_dir(&current)?;
-    }
-    Ok(())
-}
-
-/// Walk `existing` and every ancestor component up to the filesystem root, rejecting any
-/// non-directory or symlink (except root-level Unix OS directories such as macOS `/var` and
-/// `/tmp` pointing to real directories).
-fn verify_existing_dir_and_ancestors_not_symlinks(
-    existing: &Path,
-) -> Result<(), SqlitePathCheckError> {
-    for ancestor in existing.ancestors() {
-        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
-            continue;
-        }
-        let meta = fs::symlink_metadata(ancestor).map_err(SqlitePathCheckError::Io)?;
-        if meta.file_type().is_symlink() {
-            if !is_root_level_unix_dir(ancestor) {
-                return Err(SqlitePathCheckError::Rejected(format!(
-                    "`{}` must not be a symlink",
-                    ancestor.display()
-                )));
-            }
-            let target_meta = fs::metadata(ancestor).map_err(SqlitePathCheckError::Io)?;
-            if !target_meta.is_dir() {
-                return Err(SqlitePathCheckError::Rejected(format!(
-                    "`{}` must be a directory",
-                    ancestor.display()
-                )));
-            }
-        } else if !meta.is_dir() {
-            return Err(SqlitePathCheckError::Rejected(format!(
-                "`{}` must be a directory",
-                ancestor.display()
-            )));
-        }
-    }
-    Ok(())
+    // Everything above the database is a directory that the user chose, and a home or data directory
+    // behind a symlink is common.
+    fs::create_dir_all(parent).map_err(SqlitePathCheckError::Io)
 }
 
 /// Reject symlinks and non-regular files at `db_path` and its `-wal`, `-shm`, and `-journal`
@@ -264,10 +186,6 @@ fn ensure_non_symlink_dir(dir: &Path) -> Result<(), SqlitePathCheckError> {
         },
         Err(error) => Err(SqlitePathCheckError::Io(error)),
     }
-}
-
-fn is_root_level_unix_dir(path: &Path) -> bool {
-    cfg!(unix) && path.parent() == Some(Path::new("/"))
 }
 
 pub(crate) fn open_sqlite_wal(db_path: &Path) -> rusqlite::Result<Connection> {

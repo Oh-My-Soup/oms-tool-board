@@ -23,7 +23,10 @@ use crate::board::{
     scope::is_lockable_scope,
     store::{AgentRow, BoardStore, read_u64, to_db},
     supersession::{Supersedable, resolve_head},
-    turf::{DEFAULT_DIBS_TTL_MS, MAX_TURF_TTL_MS, matching_halts_with_ancestors_and_aliases},
+    turf::{
+        DEFAULT_DIBS_TTL_MS, DEFAULT_HALT_TTL_MS, MAX_TURF_TTL_MS, halts_that_unhalt_lifts,
+        matching_halts_with_ancestors_and_aliases,
+    },
 };
 
 /// Place in the board and on the clock where one post is written.
@@ -618,6 +621,7 @@ impl BoardStore {
                         &agent.handle,
                         &rfc_scope,
                         effective_rfc_board,
+                        now_ms,
                     )?;
                     if !matching_halts.is_empty() && !agent.is_moderator {
                         return Err(BoardError::PermissionDenied(format!(
@@ -640,6 +644,7 @@ impl BoardStore {
                 let mut gov = KernelBoardGovernanceState::new(KernelWatermark::new(prev_wm));
                 gov.set_halt(agent.is_moderator, true)
                     .map_err(|_| BoardError::ClockOverflow)?;
+                ttl_ms_col = halt_limit_ms(agent, req.ttl_ms)?;
                 if let Some(rid) = req.rfc_id {
                     let (phase, proposer_handle): (String, String) = tx
                         .query_row(
@@ -676,22 +681,6 @@ impl BoardStore {
             }
 
             PostType::Unhalt => {
-                let mut gov = KernelBoardGovernanceState::new(KernelWatermark::new(prev_wm));
-                gov.halted = true;
-                if let Err(kerr) = gov.set_halt(agent.is_moderator, false) {
-                    return Err(match kerr {
-                        BoardKernelError::ModeratorRequired => {
-                            BoardError::PermissionDenied(format!(
-                                "UNHALT requires moderator privilege (caller `{}` is not a moderator)",
-                                agent.handle
-                            ))
-                        }
-                        BoardKernelError::ClockOverflow => BoardError::ClockOverflow,
-                        other => BoardError::PreconditionFailed(format!(
-                            "UNHALT kernel validation failed: {other:?}"
-                        )),
-                    });
-                }
                 let unhalt_scope = if let Some(raw_sym) = req
                     .symbol
                     .as_deref()
@@ -702,6 +691,22 @@ impl BoardStore {
                 } else {
                     format!("board:{board_id}")
                 };
+
+                let lifted = halts_that_unhalt_lifts(tx, agent, &unhalt_scope, board_id, now_ms)?;
+                let may_lift = agent.is_moderator || !lifted.is_empty();
+                let mut gov = KernelBoardGovernanceState::new(KernelWatermark::new(prev_wm));
+                gov.halted = true;
+                gov.set_halt(may_lift, false).map_err(|kerr| match kerr {
+                    BoardKernelError::ModeratorRequired => BoardError::PermissionDenied(format!(
+                        "UNHALT requires moderator privilege or an active HALT of your own in `{unhalt_scope}` (caller `{}` has neither)",
+                        agent.handle
+                    )),
+                    BoardKernelError::ClockOverflow => BoardError::ClockOverflow,
+                    other => BoardError::PreconditionFailed(format!(
+                        "UNHALT kernel validation failed: {other:?}"
+                    )),
+                })?;
+
                 target_scope_col = Some(unhalt_scope.clone());
                 if !scopes.contains(&unhalt_scope) {
                     scopes.push(unhalt_scope);
@@ -864,6 +869,17 @@ impl BoardStore {
             implied_mentions,
         })
     }
+}
+
+/// How long a `HALT` of this agent lasts. Without a limit, a stop goes on until a moderator lifts it,
+/// and a board may have none, so only a moderator can leave it out.
+fn halt_limit_ms(agent: &AgentRow, requested: Option<u64>) -> Result<Option<u64>, BoardError> {
+    if requested.is_some_and(|ttl| ttl == 0 || ttl > MAX_TURF_TTL_MS) {
+        return Err(BoardError::InvalidArgument(format!(
+            "HALT ttl_ms must be in 1..={MAX_TURF_TTL_MS}"
+        )));
+    }
+    Ok(requested.or((!agent.is_moderator).then_some(DEFAULT_HALT_TTL_MS)))
 }
 
 /// Check that a post of this thread can get a reply.

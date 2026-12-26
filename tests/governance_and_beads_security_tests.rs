@@ -2054,7 +2054,7 @@ fn beads_interchange_merge_rejects_issue_revision_overflow() {
 
         let max_db_rev = u64::try_from(i64::MAX).unwrap();
 
-        // Incoming revision above `i64::MAX` fails closed immediately on import.
+        // Incoming revision above `i64::MAX` does not fit into the database, so it is skipped.
         let above_i64_max = format!(
             "{}\n",
             json!({
@@ -2068,10 +2068,9 @@ fn beads_interchange_merge_rejects_issue_revision_overflow() {
                 "updated_at": "2026-01-01T00:00:00.000Z"
             })
         );
-        assert!(matches!(
-            repo.merge_interchange(&above_i64_max, ""),
-            Err(BeadsError::Interchange(_))
-        ));
+        let report = repo.merge_interchange(&above_i64_max, "").unwrap();
+        assert_eq!((report.issues_updated, report.issues_skipped), (0, 1));
+        assert_eq!(repo.stats().unwrap().total, 0);
 
         // Seed an issue right at `i64::MAX` revision.
         let at_max = format!(
@@ -3451,32 +3450,18 @@ fn sqlite_open_rejects_beads_journal_symlink_and_board_store_symlink_confinement
         ));
         assert!(!ext_oms.join("board").exists());
 
-        // 1b. BoardStore::open_path (workspace_root = None) rejects symlinked ancestor `.oms`
-        //     even when the child `board` directory already exists inside the external target.
-        let ws_open_path_anc = tmp.path().join("ws-board-open-path-ancestor-link");
-        let ext_with_board = outside_dir.join("ext-with-board");
-        fs::create_dir_all(&ws_open_path_anc).unwrap();
-        fs::create_dir_all(ext_with_board.join("board")).unwrap();
-        symlink(&ext_with_board, ws_open_path_anc.join(".oms")).unwrap();
-        let escaped_db = ws_open_path_anc
-            .join(".oms")
-            .join("board")
-            .join("board.sqlite");
-        assert!(
-            matches!(
-                BoardStore::open_path(&escaped_db),
-                Err(BoardError::InvalidArgument(_))
-            ),
-            "BoardStore::open_path must reject symlinked ancestor directory with existing child dir"
-        );
-        assert!(
-            matches!(
-                BoardStore::open(BoardStoreConfig::new(&escaped_db)),
-                Err(BoardError::InvalidArgument(_))
-            ),
-            "BoardStore::open without workspace_root must reject symlinked ancestor directory"
-        );
-        assert!(!ext_with_board.join("board").join("board.sqlite").exists());
+        // 1b. A data directory outside the workspace belongs to the user, so it can be behind a
+        //     symlink.
+        let real_data_dir = outside_dir.join("real-data");
+        let linked_data_dir = tmp.path().join("linked-data");
+        fs::create_dir_all(&real_data_dir).unwrap();
+        symlink(&real_data_dir, &linked_data_dir).unwrap();
+        BoardStore::open(
+            BoardStoreConfig::new(linked_data_dir.join("new").join("board.sqlite"))
+                .with_workspace_root(&ws_oms),
+        )
+        .unwrap();
+        assert!(real_data_dir.join("new").join("board.sqlite").is_file());
 
         // 2. Symlinked `.oms/board` directory
         let ws_board_dir = tmp.path().join("ws-board-dir-link");

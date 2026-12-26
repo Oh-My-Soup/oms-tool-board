@@ -614,7 +614,10 @@ impl BoardToolExecutor {
                     ));
                 }
                 for halt in &turf.halts {
-                    lines.push(format!("Halt {}: by {}", halt.scope, halt.halted_by));
+                    let end = halt
+                        .expires_at_ms
+                        .map_or_default(|end| format!(", ends at {end} ms"));
+                    lines.push(format!("Halt {}: by {}{end}", halt.scope, halt.halted_by));
                 }
                 for rfc in &turf.rfcs {
                     lines.push(format!(

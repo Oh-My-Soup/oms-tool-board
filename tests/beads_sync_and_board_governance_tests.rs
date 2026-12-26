@@ -15,7 +15,7 @@ use std::{
     },
 };
 
-use oms_contracts::{BranchId, LogicalCallId, SessionId, ToolInvocation, TurnId};
+use oms_contracts::{BranchId, CapabilitySpec, LogicalCallId, SessionId, ToolInvocation, TurnId};
 use oms_sdk::{CancelSignal, DenyAllHostCapProxy, ProgressReporter, ToolExecutionContext};
 use oms_tool_board::{
     AgentAuth, AgentCredentials, AgentPerm, BEADS_INTERCHANGE_JOURNAL_FILE,
@@ -23,8 +23,8 @@ use oms_tool_board::{
     BOARD_TOOL_ID, BeadsError, BeadsRepository, BeadsSyncOptions, BeadsToolExecutor, BoardError,
     BoardKind, BoardMountTable, BoardSearchQuery, BoardStore, BoardStoreConfig, BoardToolExecutor,
     BoardWriteGuard, ConcernEnforcementMode, CreateIssueInput, DEFAULT_GRANT_VALIDITY_MS,
-    PostRequest, PostType, SearchKind, SignedRequestBinding, ThreadState, ToolExecutor,
-    UpdateIssueInput, WriteBlockReason, WriteGuardOutcome, discover_beads_root,
+    DEFAULT_HALT_TTL_MS, PostRequest, PostType, SearchKind, SignedRequestBinding, ThreadState,
+    ToolExecutor, UpdateIssueInput, WriteBlockReason, WriteGuardOutcome, discover_beads_root,
     format_board_thread_uri, load_beads_config,
 };
 use serde_json::json;
@@ -1229,4 +1229,165 @@ fn board_write_guard_enforces_dibs_concern_and_halt_before_file_mutations() {
             .unwrap();
         assert_eq!(authed.outcome, WriteGuardOutcome::Allow);
     }
+}
+
+#[test]
+fn a_claim_on_one_file_blocks_only_that_file_and_only_for_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let alice = AgentCredentials::from_seed("alice", "claim-alice").unwrap();
+    let bob = AgentCredentials::from_seed("bob", "claim-bob").unwrap();
+    let alice_auth: AgentAuth = alice.clone().into();
+    let store = BoardStore::open(BoardStoreConfig::for_workspace(tmp.path())).unwrap();
+    let thread = store.new_thread(&alice_auth, "Claims").unwrap().id;
+    let guard =
+        BoardWriteGuard::new(store.clone()).with_concern_mode(ConcernEnforcementMode::RequireGrant);
+    let may = |target: &str, agent: &AgentCredentials| {
+        guard.may_write(target, agent.handle()).unwrap().allowed
+    };
+    let post = |post_type: PostType| {
+        let mut request = PostRequest::new(thread, post_type, "src/a.rs");
+        request.symbol = Some("path:src/a.rs".to_owned());
+        request.reason = Some("in work".to_owned());
+        store.post(&alice_auth, request).unwrap();
+    };
+
+    post(PostType::Dibs);
+    assert!(may("src/a.rs", &alice));
+    assert!(!may("src/a.rs", &bob));
+    assert!(may("src/b.rs", &bob));
+    // A tool that names no file, such as a shell or a search.
+    assert!(may("board:*", &bob));
+
+    post(PostType::DropDibs);
+    assert!(may("src/a.rs", &bob));
+
+    post(PostType::Concern);
+    post(PostType::Halt);
+    assert!(!may("src/a.rs", &alice));
+    assert!(may("board:*", &bob));
+}
+
+#[test]
+fn a_halt_of_an_agent_ends_by_itself_or_when_that_agent_lifts_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now_ms = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let clock = Arc::clone(&now_ms);
+    let moderator = AgentCredentials::from_seed("mod", "halt-mod").unwrap();
+    let alice = AgentCredentials::from_seed("alice", "halt-alice").unwrap();
+    let bob = AgentCredentials::from_seed("bob", "halt-bob").unwrap();
+    let config = BoardStoreConfig::for_workspace(tmp.path())
+        .with_moderator(&moderator)
+        .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+    let store = BoardStore::open(config).unwrap();
+    let thread = store.new_thread(&alice.clone().into(), "Stops").unwrap().id;
+    let guard = BoardWriteGuard::new(store.clone());
+    let is_stopped = || !guard.may_write("board:*", bob.handle()).unwrap().allowed;
+    let post = |agent: &AgentCredentials, post_type: PostType, ttl_ms: Option<u64>| {
+        let mut request = PostRequest::new(thread, post_type, "Everything");
+        request.ttl_ms = ttl_ms;
+        store.post(&agent.clone().into(), request)
+    };
+
+    post(&alice, PostType::Halt, None).unwrap();
+    assert!(is_stopped());
+    assert!(matches!(
+        post(&bob, PostType::Unhalt, None),
+        Err(BoardError::PermissionDenied(_))
+    ));
+    post(&alice, PostType::Unhalt, None).unwrap();
+    assert!(!is_stopped());
+
+    post(&alice, PostType::Halt, None).unwrap();
+    now_ms.fetch_add(DEFAULT_HALT_TTL_MS, Ordering::SeqCst);
+    assert!(!is_stopped());
+    assert!(matches!(
+        post(&alice, PostType::Halt, Some(u64::MAX)),
+        Err(BoardError::InvalidArgument(_))
+    ));
+
+    // An agent cannot lift the stop of a moderator together with its own.
+    post(&moderator, PostType::Halt, None).unwrap();
+    post(&alice, PostType::Halt, None).unwrap();
+    post(&alice, PostType::Unhalt, None).unwrap();
+    now_ms.fetch_add(10 * DEFAULT_HALT_TTL_MS, Ordering::SeqCst);
+    assert!(is_stopped());
+    post(&moderator, PostType::Unhalt, None).unwrap();
+    assert!(!is_stopped());
+}
+
+#[test]
+fn only_a_beads_sync_asks_to_start_git() {
+    let tool = BeadsToolExecutor::new("unused");
+    let starts_git = |op: &str| {
+        let needed = tool.invocation_capabilities(&json!({ "op": op })).unwrap();
+        needed
+            .iter()
+            .any(|capability| matches!(capability, CapabilitySpec::ProcessSpawn { .. }))
+    };
+    assert!(starts_git("sync"));
+    assert!(!starts_git("list"));
+    assert!(tool.invocation_capabilities(&json!({})).is_err());
+}
+
+#[tokio::test]
+async fn beads_of_another_program_are_neither_a_reason_to_fail_nor_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, clone_a, clone_b) = init_local_git_pair(tmp.path());
+    let foreign = [
+        json!({ "id": "bd-2", "title": "Waits", "status": "blocked" }),
+        json!({ "id": "bd-3", "title": "Merge", "status": "open", "issue_type": "gate" }),
+        json!({ "id": "bd-4", "title": "x".repeat(10_000), "status": "open" }),
+        json!({ "id": "bd-5", "title": "Gone", "status": "tombstone" }),
+    ];
+    let known = json!({
+        "id": "bd-1", "title": "Known", "status": "open", "labels": ["ui"],
+        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+    });
+    let mut file = format!("{known}\n");
+    for issue in &foreign {
+        file.push_str(&issue.to_string());
+        file.push('\n');
+    }
+    let has_everything = |text: &str| {
+        foreign
+            .iter()
+            .all(|issue| text.contains(&issue.to_string()))
+            && text.contains("\"labels\":[\"ui\"]")
+    };
+
+    // The project shares the file through the branch that OMS also syncs with.
+    git(&clone_a, &["checkout", "--orphan", "oms-beads"]);
+    git(&clone_a, &["rm", "-r", "--force", "."]);
+    fs::create_dir_all(clone_a.join(".beads")).unwrap();
+    fs::write(clone_a.join(".beads/issues.jsonl"), &file).unwrap();
+    git(&clone_a, &["add", ".beads/issues.jsonl"]);
+    git(&clone_a, &["commit", "-m", "issues of another program"]);
+    git(&clone_a, &["push", "origin", "oms-beads"]);
+
+    let init = BeadsToolExecutor::new(&clone_a)
+        .execute(
+            tool_invocation(1, BEADS_TOOL_ID, json!({ "op": "init" })),
+            tool_ctx(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.details_json["warnings"].as_array().unwrap().len(), 3);
+    let repo_a = BeadsRepository::open(&clone_a).unwrap();
+    assert_eq!(repo_a.stats().unwrap().total, 1);
+    repo_a.export_jsonl().unwrap();
+    let exported = fs::read_to_string(clone_a.join(".beads/issues.jsonl")).unwrap();
+    assert!(has_everything(&exported), "{exported}");
+
+    let repo_b = BeadsRepository::initialize(&clone_b, Some("bd")).unwrap();
+    repo_b
+        .create(CreateIssueInput::new("Written by OMS", "bob"))
+        .unwrap();
+    let report = repo_b.sync(&BeadsSyncOptions::default()).unwrap();
+    assert!(report.pushed);
+    assert_eq!(report.merge.issues_skipped, 3);
+    let pushed = git(&bare, &["show", "oms-beads:.beads/issues.jsonl"]);
+    let local = fs::read_to_string(clone_b.join(".beads/issues.jsonl")).unwrap();
+    assert!(has_everything(&pushed), "{pushed}");
+    assert!(has_everything(&local), "{local}");
+    assert!(!repo_b.sync(&BeadsSyncOptions::default()).unwrap().pushed);
 }

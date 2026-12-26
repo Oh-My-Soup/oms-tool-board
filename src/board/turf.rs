@@ -15,8 +15,11 @@ use crate::board::{
     hierarchy::{board_ancestors_conn, load_alias_class_scopes},
     identity::{AgentAuth, AuthInput, SignedRequestBinding},
     moderation::{AgentPerm, enforce_agent_perm, find_active_grant_for_agent},
-    scope::{parse_board_scope_id, scope_to_turf_scope, scopes_overlap_on_boards},
-    store::{BoardStore, read_clock_watermark_conn},
+    scope::{
+        ANY_BOARD_SCOPE, parse_board_scope_id, scope_covers_on_boards, scope_to_turf_scope,
+        scopes_overlap_on_boards,
+    },
+    store::{AgentRow, BoardStore, read_clock_watermark_conn},
 };
 
 /// Default `DIBS` lease TTL in milliseconds when not explicitly specified (5 minutes).
@@ -24,6 +27,9 @@ pub const DEFAULT_DIBS_TTL_MS: u64 = 300_000;
 
 /// Hard upper bound on `DIBS` or `CONCERN` TTL in milliseconds (24 hours).
 pub const MAX_TURF_TTL_MS: u64 = 86_400_000;
+
+/// How long the `HALT` of an agent that is not a moderator lasts when it sets no limit (1 hour).
+pub const DEFAULT_HALT_TTL_MS: u64 = 3_600_000;
 
 /// Active or stale `DIBS` turf lock entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +67,8 @@ pub struct HaltView {
     pub reason: Option<String>,
     pub active: bool,
     pub halted_watermark: u64,
+    /// When the stop ends by itself. Only a stop by a moderator can go on until somebody lifts it.
+    pub expires_at_ms: Option<u64>,
 }
 
 /// Governance `RFC` summary view.
@@ -199,6 +207,7 @@ impl BoardStore {
                 &agent.handle,
                 &target_scope,
                 effective_board_id,
+                now_ms,
             )?;
             let lock_rows = load_all_lock_rows(tx, now_ms, wm)?;
             let gov = build_kernel_governance_state(wm, !matching_halts.is_empty(), &lock_rows);
@@ -371,7 +380,7 @@ impl BoardStore {
             .filter(|hold| matches_filter(&hold.view.scope, hold.board_id))
             .map(|hold| hold.view)
             .collect();
-        let halts = load_active_halt_rows(conn)?
+        let halts = load_active_halt_rows(conn, now_ms)?
             .into_iter()
             .filter(|halt| matches_filter(&halt.view.scope, halt.board_id))
             .map(|halt| halt.view)
@@ -430,6 +439,15 @@ pub(super) struct HaltRow {
     pub(super) view: HaltView,
 }
 
+impl HaltRow {
+    fn stops_all_work_of(&self, agent_handle: &str, boards: &[u64]) -> bool {
+        let scope = self.view.scope.as_str();
+        scope == ANY_BOARD_SCOPE
+            || scope.strip_prefix("agent:") == Some(agent_handle)
+            || parse_board_scope_id(scope).is_some_and(|board_id| boards.contains(&board_id))
+    }
+}
+
 /// Collect `alias_root` candidate scopes and all active `HALT` rows covering `target_scope` on
 /// `board_id`, including aliased scopes, global/agent HALTs, and ancestor whole-board HALTs.
 ///
@@ -439,26 +457,56 @@ pub(super) fn matching_halts_with_ancestors_and_aliases(
     agent_handle: &str,
     target_scope: &str,
     board_id: u64,
+    now_ms: u64,
 ) -> Result<(Vec<String>, Vec<HaltRow>), BoardError> {
     let ancestor_boards = board_ancestors_conn(conn, board_id)?;
     let candidate_scopes = load_alias_class_scopes(conn, target_scope)?;
-    let active_halts = load_active_halt_rows(conn)?;
-    let agent_scope = format!("agent:{agent_handle}");
-
-    let mut matching_halts = Vec::new();
-    for halt in active_halts {
-        let matches = halt.view.scope == "board:*"
-            || halt.view.scope == agent_scope
-            || parse_board_scope_id(&halt.view.scope)
-                .is_some_and(|halt_board_id| ancestor_boards.contains(&halt_board_id))
+    let mut matching_halts = load_active_halt_rows(conn, now_ms)?;
+    matching_halts.retain(|halt| {
+        halt.stops_all_work_of(agent_handle, &ancestor_boards)
             || candidate_scopes.iter().any(|candidate| {
                 scopes_overlap_on_boards(&halt.view.scope, halt.board_id, candidate, board_id)
-            });
-        if matches {
-            matching_halts.push(halt);
-        }
-    }
+            })
+    });
     Ok((candidate_scopes, matching_halts))
+}
+
+/// The active stops that hold for `agent_handle` on `board_id` whatever it works on, so without
+/// those of single files, directories and symbols.
+pub(super) fn halts_of_all_work(
+    conn: &Connection,
+    agent_handle: &str,
+    board_id: u64,
+    now_ms: u64,
+) -> Result<Vec<HaltRow>, BoardError> {
+    let ancestor_boards = board_ancestors_conn(conn, board_id)?;
+    let mut halts = load_active_halt_rows(conn, now_ms)?;
+    halts.retain(|halt| halt.stops_all_work_of(agent_handle, &ancestor_boards));
+    Ok(halts)
+}
+
+/// The active stops that an `UNHALT` of `scope` by this agent lifts. A moderator lifts all of them,
+/// any other agent only its own.
+pub(super) fn halts_that_unhalt_lifts(
+    conn: &Connection,
+    agent: &AgentRow,
+    scope: &str,
+    board_id: u64,
+    now_ms: u64,
+) -> Result<Vec<HaltRow>, BoardError> {
+    let whole_board = parse_board_scope_id(scope);
+    let mut halts = load_active_halt_rows(conn, now_ms)?;
+    halts.retain(|halt| {
+        let is_in_scope = match whole_board {
+            _ if scope == ANY_BOARD_SCOPE => true,
+            Some(lifted_board) => {
+                scope_covers_on_boards(scope, lifted_board, &halt.view.scope, halt.board_id)
+            }
+            None => halt.board_id == board_id && halt.view.scope == scope,
+        };
+        is_in_scope && (agent.is_moderator || halt.view.halted_by == agent.handle)
+    });
+    Ok(halts)
 }
 
 pub(super) fn build_kernel_governance_state(
@@ -540,13 +588,28 @@ pub(super) fn load_active_hold_rows(
     Ok(rows)
 }
 
-pub(super) fn load_active_halt_rows(conn: &Connection) -> Result<Vec<HaltRow>, BoardError> {
+pub(super) fn load_active_halt_rows(
+    conn: &Connection,
+    now_ms: u64,
+) -> Result<Vec<HaltRow>, BoardError> {
     let mut stmt = conn.prepare(
-        "SELECT id, board_id, scope, halted_by_handle, post_id, reason, active, halted_watermark
-         FROM halts WHERE active = 1 ORDER BY id",
+        "SELECT h.id, h.board_id, h.scope, h.halted_by_handle, h.post_id, h.reason, h.active,
+                h.halted_watermark, p.created_at_ms, p.ttl_ms, a.is_moderator
+         FROM halts h
+         JOIN posts p ON p.id = h.post_id
+         JOIN agents a ON a.id = p.author_id
+         WHERE h.active = 1 ORDER BY h.id",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([], |row| {
+            let created_at_ms = u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0);
+            let limit_ms = row
+                .get::<_, Option<i64>>(9)?
+                .and_then(|value| u64::try_from(value).ok());
+            // Boards of earlier versions have stops without a limit from agents that could not lift
+            // them again.
+            let by_moderator = row.get::<_, i64>(10)? != 0;
+            let limit_ms = limit_ms.or((!by_moderator).then_some(DEFAULT_HALT_TTL_MS));
             Ok(HaltRow {
                 board_id: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
                 view: HaltView {
@@ -557,10 +620,12 @@ pub(super) fn load_active_halt_rows(conn: &Connection) -> Result<Vec<HaltRow>, B
                     reason: row.get(5)?,
                     active: row.get::<_, i64>(6)? != 0,
                     halted_watermark: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                    expires_at_ms: limit_ms.map(|limit| created_at_ms.saturating_add(limit)),
                 },
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    rows.retain(|halt| halt.view.expires_at_ms.is_none_or(|end| now_ms < end));
     Ok(rows)
 }
 

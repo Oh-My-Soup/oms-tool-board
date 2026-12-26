@@ -50,8 +50,13 @@ pub(super) fn draft_dibs_or_extend(
         )));
     }
 
-    let (candidate_scopes, matching_halts) =
-        matching_halts_with_ancestors_and_aliases(tx, &agent.handle, &lock_scope, site.board_id)?;
+    let (candidate_scopes, matching_halts) = matching_halts_with_ancestors_and_aliases(
+        tx,
+        &agent.handle,
+        &lock_scope,
+        site.board_id,
+        site.now_ms,
+    )?;
     let lock_rows = load_all_lock_rows(tx, site.now_ms, site.prev_wm)?;
     let lock_turf = scope_to_turf_scope(&lock_scope, site.board_id).ok_or_else(|| {
         BoardError::PreconditionFailed(format!(
@@ -178,8 +183,13 @@ pub(super) fn draft_drop_dibs(
         ))
     })?;
 
-    let (_candidate_scopes, matching_halts) =
-        matching_halts_with_ancestors_and_aliases(tx, &agent.handle, &lock_scope, site.board_id)?;
+    let (_candidate_scopes, matching_halts) = matching_halts_with_ancestors_and_aliases(
+        tx,
+        &agent.handle,
+        &lock_scope,
+        site.board_id,
+        site.now_ms,
+    )?;
     let lock_rows = load_all_lock_rows(tx, site.now_ms, site.prev_wm)?;
     let mut gov =
         build_kernel_governance_state(site.prev_wm, !matching_halts.is_empty(), &lock_rows);
