@@ -2,11 +2,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) fn now_iso_timestamp() -> String {
-    let millis = SystemTime::now()
+pub(in crate::beads) fn now_unix_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0));
-    format_unix_ms_iso(millis)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0))
+}
+
+pub(in crate::beads) fn now_iso_timestamp() -> String {
+    format_unix_ms_iso(now_unix_ms())
 }
 
 /// Pure-Rust RFC-3339 UTC millisecond formatter (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
@@ -15,7 +18,7 @@ pub(super) fn now_iso_timestamp() -> String {
     clippy::cast_sign_loss,
     reason = "u64 / 1000 fits i64; day-of-era is in 0..146097 and year-of-era in 0..400"
 )]
-fn format_unix_ms_iso(unix_ms: u64) -> String {
+pub(in crate::beads) fn format_unix_ms_iso(unix_ms: u64) -> String {
     let secs = (unix_ms / 1000) as i64;
     let millis = unix_ms % 1000;
     let days = secs.div_euclid(86_400);
@@ -43,7 +46,7 @@ fn format_unix_ms_iso(unix_ms: u64) -> String {
 ///
 /// Supports `YYYY-MM-DDTHH:MM:SS`, optional fractional seconds (`.s` .. `.nnnnnnnnn`), and `Z` or
 /// `±HH:MM` timezone offsets. Returns `None` for malformed dates/times.
-pub(super) fn parse_iso_timestamp_ms(raw: &str) -> Option<i128> {
+pub(in crate::beads) fn parse_iso_timestamp_ms(raw: &str) -> Option<i128> {
     let trimmed = raw.trim();
     let (date_part, time_and_tz) = trimmed
         .split_once('T')

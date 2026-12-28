@@ -34,7 +34,7 @@ use crate::{
         scope::normalize_scope,
     },
     database::{
-        SqlitePathCheckError, open_sqlite_wal, prepare_sqlite_parent_dirs,
+        SqlitePathCheckError, open_sqlite_wal_in_workspace, prepare_sqlite_parent_dirs,
         validate_sqlite_db_and_sidecars,
     },
 };
@@ -242,7 +242,8 @@ impl BoardStore {
         prepare_sqlite_parent_dirs(&config.db_path, config.workspace_root.as_deref())
             .map_err(map_sqlite_path_error)?;
         validate_sqlite_db_and_sidecars(&config.db_path, false).map_err(map_sqlite_path_error)?;
-        let mut conn = open_sqlite_wal(&config.db_path)?;
+        let mut conn =
+            open_sqlite_wal_in_workspace(&config.db_path, config.workspace_root.as_deref())?;
 
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         migrate(&tx, config.workspace_root.as_deref())?;

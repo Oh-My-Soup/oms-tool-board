@@ -26,7 +26,9 @@ use crate::{
             ensure_issues_rev_column, has_issues_rev_column,
         },
     },
-    database::{SqlitePathCheckError, open_sqlite_wal, validate_sqlite_db_and_sidecars},
+    database::{
+        SqlitePathCheckError, open_sqlite_wal_in_workspace, validate_sqlite_db_and_sidecars,
+    },
     tool_call::truncate_preview,
 };
 
@@ -124,7 +126,7 @@ impl BeadsRepository {
             None => config.effective_prefix(),
         };
 
-        let mut conn = open_sqlite_wal(&db_path)?;
+        let mut conn = open_sqlite_wal_in_workspace(&db_path, Some(&root))?;
         let import_warnings;
         {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -190,7 +192,7 @@ impl BeadsRepository {
         }
         let db_path = beads_dir.join(BEADS_DATABASE_FILE);
         validate_sqlite_db_path(&db_path, true, &root)?;
-        let mut conn = open_sqlite_wal(&db_path)?;
+        let mut conn = open_sqlite_wal_in_workspace(&db_path, Some(&root))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !(MIN_SUPPORTED_BEADS_SCHEMA_VERSION..=NATIVE_BEADS_SCHEMA_VERSION).contains(&version) {
             return Err(BeadsError::NotInitialized(root));

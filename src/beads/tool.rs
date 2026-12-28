@@ -10,12 +10,13 @@ use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use crate::{
     beads::{
         claim::UpdateIssueInput,
+        code_graph::{CodeGraphToolArgs, execute_code_graph_op, required_capabilities_for_index},
         error::BeadsError,
         issue::{
             BEADS_DETAIL_FIELD_CAP, BEADS_LIST_RESULT_CAP, BEADS_SHOW_ID_CAP, BeadsIssue,
@@ -99,6 +100,28 @@ struct BeadsToolArgs {
     remote: Option<String>,
     #[serde(default, alias = "syncBranch")]
     sync_branch: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    subpath: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    include: Option<Vec<String>>,
+    #[serde(default)]
+    exclude: Option<Vec<String>>,
+    #[serde(default, alias = "maxFiles")]
+    max_files: Option<usize>,
+    #[serde(default, alias = "maxFileBytes")]
+    max_file_bytes: Option<usize>,
+    #[serde(default, alias = "maxSymbolsPerFile")]
+    max_symbols_per_file: Option<usize>,
+    #[serde(default, alias = "maxEdgesPerFile")]
+    max_edges_per_file: Option<usize>,
+    #[serde(default, alias = "maxDepth")]
+    max_depth: Option<usize>,
 }
 
 /// Slot 3 [`oms_sdk::Tool`] executor for the native Beads project issue & dependency-DAG tracker.
@@ -176,7 +199,31 @@ impl BeadsToolExecutor {
         op: &str,
         args: BeadsToolArgs,
         invocation: &ToolInvocation,
+        cancel: &CancelSignal,
     ) -> Result<(String, serde_json::Value), SdkError> {
+        if op == "index" {
+            return execute_code_graph_op(
+                &self.workspace_dir,
+                CodeGraphToolArgs {
+                    mode: args.mode,
+                    query: args.query,
+                    kind: args.kind,
+                    subpath: args.subpath,
+                    language: args.language,
+                    include: args.include,
+                    exclude: args.exclude,
+                    max_files: args.max_files,
+                    max_file_bytes: args.max_file_bytes,
+                    max_symbols_per_file: args.max_symbols_per_file,
+                    max_edges_per_file: args.max_edges_per_file,
+                    max_depth: args.max_depth,
+                    limit: args.limit,
+                },
+                &invocation.granted_capabilities,
+                cancel,
+            );
+        }
+
         let actor = Self::actor_for_call(&args, invocation);
         let offset = args.offset.unwrap_or(0);
         let list_cap = match args.limit {
@@ -653,7 +700,7 @@ impl Tool for BeadsToolExecutor {
                         "enum": [
                             "init", "create", "update", "close", "show", "list",
                             "ready", "blocked", "dep_add", "dep_tree",
-                            "remember", "memory", "prime", "stats", "sync"
+                            "remember", "memory", "prime", "stats", "index", "sync"
                         ],
                         "description": "Native Beads operation."
                     },
@@ -711,7 +758,32 @@ impl Tool for BeadsToolExecutor {
                     "sync_branch": {
                         "type": "string",
                         "description": "Optional Git branch/ref for `sync` (defaults to `refs/heads/oms-beads`)."
-                    }
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["incremental", "full", "reindex", "status", "query", "symbols", "imports", "files"],
+                        "description": "Sub-mode for `index` (incremental/full reindex, read-only status, or query lookup)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["all", "symbol", "import", "file"],
+                        "description": "Entity filter for `index` query lookups."
+                    },
+                    "subpath": {
+                        "type": "string",
+                        "description": "Optional workspace-relative subpath scope for `index`."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional lowercase language filter for `index` query lookups."
+                    },
+                    "include": { "type": "array", "items": { "type": "string" } },
+                    "exclude": { "type": "array", "items": { "type": "string" } },
+                    "max_files": { "type": "integer", "minimum": 1 },
+                    "max_file_bytes": { "type": "integer", "minimum": 1 },
+                    "max_symbols_per_file": { "type": "integer", "minimum": 1 },
+                    "max_edges_per_file": { "type": "integer", "minimum": 1 },
+                    "max_depth": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["op"]
             }),
@@ -744,7 +816,7 @@ impl Tool for BeadsToolExecutor {
         }
     }
 
-    /// Only `sync` starts `git`. Everything else works on files of the workspace.
+    /// Only `sync` starts `git`. Read-only `index` modes ask only for `FsRead`.
     fn invocation_capabilities(
         &self,
         arguments: &serde_json::Value,
@@ -753,8 +825,12 @@ impl Tool for BeadsToolExecutor {
             .get("op")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| SdkError::InvalidArgument("beads requires `op`".into()))?;
+        let trimmed = op.trim();
+        if trimmed == "index" {
+            return required_capabilities_for_index(arguments);
+        }
         let mut needed = self.descriptor().required_capabilities;
-        if op.trim() != "sync" {
+        if trimmed != "sync" {
             needed.retain(|capability| !matches!(capability, CapabilitySpec::ProcessSpawn { .. }));
         }
         Ok(needed)
@@ -782,8 +858,10 @@ impl Tool for BeadsToolExecutor {
             .await?;
 
         let tool = self.clone();
-        let (text, details_json) =
-            run_blocking(ctx.cancel, move || tool.run(&op, args, &invocation)).await?;
+        let (text, details_json) = run_blocking(ctx.cancel, move |cancel| {
+            tool.run(&op, args, &invocation, &cancel)
+        })
+        .await?;
 
         let bounded_text = truncate_preview(&text, BEADS_TOOL_TEXT_CAP);
         Ok(ToolOutput {

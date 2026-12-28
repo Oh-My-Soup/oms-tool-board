@@ -877,7 +877,7 @@ impl Tool for BoardToolExecutor {
 
         let tool = self.clone();
         let (text, details_json) =
-            run_blocking(ctx.cancel, move || tool.run(&op, args, &invocation)).await?;
+            run_blocking(ctx.cancel, move |_cancel| tool.run(&op, args, &invocation)).await?;
 
         let bounded_text = truncate_chars(&text, BOARD_TOOL_TEXT_CAP);
         Ok(ToolOutput {
