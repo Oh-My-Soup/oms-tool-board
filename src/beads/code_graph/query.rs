@@ -3,138 +3,164 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::RelativeResourcePath;
-use oms_sdk::sanitize_terminal_text;
-use rusqlite::{Connection, OptionalExtension, params};
+use oms_platform_fs_safe::EntryKind;
+use oms_sdk::{CancelSignal, sanitize_terminal_text};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 
 use crate::beads::code_graph::{
     BeadsCodeGraphStore, CodeGraphChange, CodeGraphChangeKind, CodeGraphEdge, CodeGraphEdgeKind,
     CodeGraphError, CodeGraphFile, CodeGraphIndexRun, CodeGraphQuery, CodeGraphQueryKind,
     CodeGraphQueryResult, CodeGraphStatusReport, CodeGraphSymbol, CodeGraphSymbolKind,
-    HARD_MAX_QUERY_RESULTS, MAX_QUERY_LEN,
-    capability::path_matches_allowed_extensions,
+    HARD_MAX_FILE_BYTES, HARD_MAX_FILES, HARD_MAX_QUERY_RESULTS, MAX_QUERY_LEN,
     extract::{sanitize_path_display, sanitize_single_line},
+    provenance::{ProvenanceVerifier, is_internal_or_unsafe_path},
+    query_exec::{
+        MAX_QUERY_INSPECTED_ROWS, QueryExecCtx, QueryFilter, append_scope_sql_clauses,
+        matches_filters, query_edges, query_files, query_symbols,
+    },
+    schema::{
+        META_ACTIVE_GENERATION_ID, META_LAST_INDEX_RUN, META_LAST_INDEXED_AT, META_PARTIAL_COVERAGE,
+    },
     store::{checked_add_usize, checked_i64_from_usize},
 };
+
+/// Poll cooperative cancellation every `QUERY_CANCEL_STRIDE` rows during SQL iteration.
+pub(super) const QUERY_CANCEL_STRIDE: usize = 32;
+
+/// Authorization scope enforced during read-only queries and live provenance revalidation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QueryScope<'a> {
+    pub(crate) allowed_extensions: &'a [String],
+    pub(crate) allow_subdirectories: bool,
+    pub(crate) max_file_bytes: usize,
+}
 
 impl BeadsCodeGraphStore {
     /// Fetch a single indexed file by workspace-relative path.
     pub fn file(&self, rel_path: &str) -> Result<Option<CodeGraphFile>, CodeGraphError> {
         let normalized = normalize_query_path(rel_path)?;
-        let guard = self.lock_conn()?;
-        let row = guard
-            .query_row(
-                "SELECT id, path, content_hash, size_bytes, mtime_secs, language, indexed_at,
-                        run_id, oversized, symbols_truncated, edges_truncated
-                 FROM files WHERE path = ?1",
-                params![normalized],
-                map_file_row,
-            )
-            .optional()?;
-        Ok(row)
+        self.with_read_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, path, content_hash, size_bytes, mtime_secs, language, indexed_at,
+                            run_id, oversized, symbols_truncated, edges_truncated
+                     FROM files WHERE path = ?1",
+                    params![normalized],
+                    map_file_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// List all indexed files ordered deterministically by path.
     pub fn files(&self) -> Result<Vec<CodeGraphFile>, CodeGraphError> {
-        let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT id, path, content_hash, size_bytes, mtime_secs, language, indexed_at,
-                    run_id, oversized, symbols_truncated, edges_truncated
-             FROM files ORDER BY path ASC",
-        )?;
-        let rows = stmt
-            .query_map([], map_file_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, path, content_hash, size_bytes, mtime_secs, language, indexed_at,
+                        run_id, oversized, symbols_truncated, edges_truncated
+                 FROM files ORDER BY path ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_file_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// List extracted symbols for a specific workspace-relative file path.
     pub fn symbols_for_file(&self, rel_path: &str) -> Result<Vec<CodeGraphSymbol>, CodeGraphError> {
         let normalized = normalize_query_path(rel_path)?;
-        let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT f.path, s.name, s.kind, s.line, s.visibility, s.signature
-             FROM symbols s
-             INNER JOIN files f ON f.id = s.file_id
-             WHERE f.path = ?1
-             ORDER BY s.line ASC, s.name ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![normalized], map_symbol_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT f.path, s.name, s.kind, s.line, s.visibility, s.signature
+                 FROM symbols s
+                 INNER JOIN files f ON f.id = s.file_id
+                 WHERE f.path = ?1
+                 ORDER BY s.line ASC, s.name ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![normalized], map_symbol_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// List extracted import/module edges for a specific workspace-relative file path.
     pub fn edges_for_file(&self, rel_path: &str) -> Result<Vec<CodeGraphEdge>, CodeGraphError> {
         let normalized = normalize_query_path(rel_path)?;
-        let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT f.path, e.target, e.resolved_path, e.kind, e.line
-             FROM edges e
-             INNER JOIN files f ON f.id = e.source_file_id
-             WHERE f.path = ?1
-             ORDER BY e.line ASC, e.target ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![normalized], map_edge_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT f.path, e.target, e.resolved_path, e.kind, e.line
+                 FROM edges e
+                 INNER JOIN files f ON f.id = e.source_file_id
+                 WHERE f.path = ?1
+                 ORDER BY e.line ASC, e.target ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![normalized], map_edge_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Inspect a single recorded index run by ID.
     pub fn run(&self, run_id: &str) -> Result<Option<CodeGraphIndexRun>, CodeGraphError> {
-        let guard = self.lock_conn()?;
-        let row = guard
-            .query_row(
-                "SELECT id, started_at, finished_at, heartbeat_at, files_scanned, files_changed,
-                        files_removed, files_skipped_mtime, files_skipped_hash, partial_coverage,
-                        aborted
-                 FROM index_runs WHERE id = ?1",
-                params![run_id],
-                map_run_row,
-            )
-            .optional()?;
-        Ok(row)
+        self.with_read_conn(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, started_at, finished_at, heartbeat_at, files_scanned, files_changed,
+                            files_removed, files_skipped_mtime, files_skipped_hash, partial_coverage,
+                            aborted
+                     FROM index_runs WHERE id = ?1",
+                    params![run_id],
+                    map_run_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// List recorded index runs ordered chronologically.
     pub fn runs(&self) -> Result<Vec<CodeGraphIndexRun>, CodeGraphError> {
-        let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT id, started_at, finished_at, heartbeat_at, files_scanned, files_changed,
-                    files_removed, files_skipped_mtime, files_skipped_hash, partial_coverage,
-                    aborted
-             FROM index_runs ORDER BY started_at ASC, id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], map_run_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, started_at, finished_at, heartbeat_at, files_scanned, files_changed,
+                        files_removed, files_skipped_mtime, files_skipped_hash, partial_coverage,
+                        aborted
+                 FROM index_runs ORDER BY started_at ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_run_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// List change records emitted during `run_id`.
     pub fn changes(&self, run_id: &str) -> Result<Vec<CodeGraphChange>, CodeGraphError> {
-        let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT run_id, kind, ref_path, detail_json
-             FROM graph_changes
-             WHERE run_id = ?1
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![run_id], |row| {
-                let kind_raw: String = row.get(1)?;
-                let ref_raw: String = row.get(2)?;
-                let detail_raw: String = row.get(3)?;
-                Ok(CodeGraphChange {
-                    run_id: sanitize_terminal_text(&row.get::<_, String>(0)?),
-                    kind: CodeGraphChangeKind::parse(&kind_raw),
-                    ref_path: sanitize_path_display(&ref_raw),
-                    detail_json: sanitize_terminal_text(&detail_raw),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT run_id, kind, ref_path, detail_json
+                 FROM graph_changes
+                 WHERE run_id = ?1
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![run_id], |row| {
+                    let kind_raw: String = row.get(1)?;
+                    let ref_raw: String = row.get(2)?;
+                    let detail_raw: String = row.get(3)?;
+                    Ok(CodeGraphChange {
+                        run_id: sanitize_terminal_text(&row.get::<_, String>(0)?),
+                        kind: CodeGraphChangeKind::parse(&kind_raw),
+                        ref_path: sanitize_path_display(&ref_raw),
+                        detail_json: sanitize_terminal_text(&detail_raw),
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Compute read-only code-graph status counts, optionally filtered by subpath and granted
@@ -144,65 +170,15 @@ impl BeadsCodeGraphStore {
         subpath: Option<&str>,
         allowed_extensions: &[String],
     ) -> Result<CodeGraphStatusReport, CodeGraphError> {
-        let path_prefix = normalize_optional_prefix(subpath)?;
-        let guard = self.lock_conn()?;
-
-        let mut stmt = guard.prepare(
-            "SELECT f.path, f.language, f.oversized,
-                    (SELECT COUNT(*) FROM symbols s WHERE s.file_id = f.id) AS sym_count,
-                    (SELECT COUNT(*) FROM edges e WHERE e.source_file_id = f.id) AS edge_count
-             FROM files f
-             WHERE (?1 IS NULL OR f.path = ?1 OR f.path LIKE ?2 ESCAPE '\\')
-             ORDER BY f.path ASC",
-        )?;
-        let prefix_like = path_prefix
-            .as_deref()
-            .map(|prefix| format!("{}/%", escape_sqlite_like(prefix)));
-        let mut rows = stmt.query(params![path_prefix, prefix_like])?;
-
-        let mut total_files = 0_usize;
-        let mut total_symbols = 0_usize;
-        let mut total_edges = 0_usize;
-        let mut oversized_files = 0_usize;
-        let mut languages: BTreeMap<String, usize> = BTreeMap::new();
-
-        while let Some(row) = rows.next()? {
-            let raw_path: String = row.get(0)?;
-            let lang: String = row.get(1)?;
-            let oversized = row.get::<_, i64>(2)? != 0;
-            let sym_count = usize::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
-            let edge_count = usize::try_from(row.get::<_, i64>(4)?).unwrap_or(0);
-            if !path_within_filter(&raw_path, path_prefix.as_deref(), true, allowed_extensions) {
-                continue;
-            }
-            total_files = checked_add_usize(total_files, 1, "status.total_files")?;
-            total_symbols = checked_add_usize(total_symbols, sym_count, "status.total_symbols")?;
-            total_edges = checked_add_usize(total_edges, edge_count, "status.total_edges")?;
-            if oversized {
-                oversized_files = checked_add_usize(oversized_files, 1, "status.oversized_files")?;
-            }
-            let safe_lang = sanitize_single_line(&lang, 32);
-            let entry = languages.entry(safe_lang).or_insert(0);
-            *entry = checked_add_usize(*entry, 1, "status.language_count")?;
-        }
-
-        let last_indexed_at =
-            query_meta_raw(&guard, "last_indexed_at")?.map(|value| sanitize_terminal_text(&value));
-        let last_run_id =
-            query_meta_raw(&guard, "last_index_run")?.map(|value| sanitize_terminal_text(&value));
-        let partial_coverage = query_meta_raw(&guard, "partial_coverage")?.as_deref() == Some("1");
-
-        Ok(CodeGraphStatusReport {
-            indexed: true,
-            total_files,
-            total_symbols,
-            total_edges,
-            oversized_files,
-            partial_coverage,
-            last_indexed_at,
-            last_run_id,
-            languages,
-        })
+        self.status_with_scope_and_cancel(
+            subpath,
+            QueryScope {
+                allowed_extensions,
+                allow_subdirectories: true,
+                max_file_bytes: HARD_MAX_FILE_BYTES,
+            },
+            &CancelSignal::never(),
+        )
     }
 
     /// Execute a bounded read-only symbol, import/edge, and file lookup against the index.
@@ -212,85 +188,172 @@ impl BeadsCodeGraphStore {
         max_results: usize,
         allowed_extensions: &[String],
     ) -> Result<CodeGraphQueryResult, CodeGraphError> {
-        self.query_with_scope(request, max_results, allowed_extensions, true)
+        self.query_with_scope_and_cancel(
+            request,
+            max_results,
+            QueryScope {
+                allowed_extensions,
+                allow_subdirectories: true,
+                max_file_bytes: HARD_MAX_FILE_BYTES,
+            },
+            &CancelSignal::never(),
+        )
     }
 
-    pub(crate) fn status_with_scope(
+    pub(crate) fn status_with_scope_and_cancel(
         &self,
         subpath: Option<&str>,
-        allowed_extensions: &[String],
-        allow_subdirectories: bool,
+        scope: QueryScope<'_>,
+        cancel: &CancelSignal,
     ) -> Result<CodeGraphStatusReport, CodeGraphError> {
-        if allow_subdirectories {
-            return self.status(subpath, allowed_extensions);
-        }
+        check_cancelled(cancel)?;
         let path_prefix = normalize_optional_prefix(subpath)?;
-        let guard = self.lock_conn()?;
-        let mut stmt = guard.prepare(
-            "SELECT f.path, f.language, f.oversized,
-                    (SELECT COUNT(*) FROM symbols s WHERE s.file_id = f.id) AS sym_count,
-                    (SELECT COUNT(*) FROM edges e WHERE e.source_file_id = f.id) AS edge_count
-             FROM files f
-             WHERE (?1 IS NULL OR f.path = ?1 OR f.path LIKE ?2 ESCAPE '\\')
-             ORDER BY f.path ASC",
-        )?;
-        let prefix_like = path_prefix
-            .as_deref()
-            .map(|prefix| format!("{}/%", escape_sqlite_like(prefix)));
-        let mut rows = stmt.query(params![path_prefix, prefix_like])?;
+        let confined = self.confined_root();
 
-        let mut total_files = 0_usize;
-        let mut total_symbols = 0_usize;
-        let mut total_edges = 0_usize;
-        let mut oversized_files = 0_usize;
-        let mut languages: BTreeMap<String, usize> = BTreeMap::new();
-
-        while let Some(row) = rows.next()? {
-            let raw_path: String = row.get(0)?;
-            let lang: String = row.get(1)?;
-            let oversized = row.get::<_, i64>(2)? != 0;
-            let sym_count = usize::try_from(row.get::<_, i64>(3)?).unwrap_or(0);
-            let edge_count = usize::try_from(row.get::<_, i64>(4)?).unwrap_or(0);
-            if !path_within_filter(&raw_path, path_prefix.as_deref(), false, allowed_extensions) {
-                continue;
+        self.with_read_conn(|conn| {
+            let active_gen = query_meta_raw(conn, META_ACTIVE_GENERATION_ID)?;
+            if active_gen
+                .as_deref()
+                .is_none_or(|val| val.trim().is_empty())
+            {
+                return Ok(CodeGraphStatusReport {
+                    indexed: false,
+                    total_files: 0,
+                    total_symbols: 0,
+                    total_edges: 0,
+                    oversized_files: 0,
+                    partial_coverage: false,
+                    last_indexed_at: None,
+                    last_run_id: None,
+                    languages: BTreeMap::new(),
+                });
             }
-            total_files = checked_add_usize(total_files, 1, "status.total_files")?;
-            total_symbols = checked_add_usize(total_symbols, sym_count, "status.total_symbols")?;
-            total_edges = checked_add_usize(total_edges, edge_count, "status.total_edges")?;
-            if oversized {
-                oversized_files = checked_add_usize(oversized_files, 1, "status.oversized_files")?;
+
+            let last_indexed_at = query_meta_raw(conn, META_LAST_INDEXED_AT)?
+                .map(|value| sanitize_terminal_text(&value));
+            let last_run_id = query_meta_raw(conn, META_LAST_INDEX_RUN)?
+                .map(|value| sanitize_terminal_text(&value));
+            let partial_coverage =
+                query_meta_raw(conn, META_PARTIAL_COVERAGE)?.as_deref() == Some("1");
+
+            let normalized_exts = normalize_allowed_extensions(scope.allowed_extensions);
+            if !scope.allowed_extensions.is_empty() && normalized_exts.is_empty() {
+                return Ok(CodeGraphStatusReport {
+                    indexed: true,
+                    total_files: 0,
+                    total_symbols: 0,
+                    total_edges: 0,
+                    oversized_files: 0,
+                    partial_coverage,
+                    last_indexed_at,
+                    last_run_id,
+                    languages: BTreeMap::new(),
+                });
             }
-            let safe_lang = sanitize_single_line(&lang, 32);
-            let entry = languages.entry(safe_lang).or_insert(0);
-            *entry = checked_add_usize(*entry, 1, "status.language_count")?;
-        }
 
-        let last_indexed_at =
-            query_meta_raw(&guard, "last_indexed_at")?.map(|value| sanitize_terminal_text(&value));
-        let last_run_id =
-            query_meta_raw(&guard, "last_index_run")?.map(|value| sanitize_terminal_text(&value));
-        let partial_coverage = query_meta_raw(&guard, "partial_coverage")?.as_deref() == Some("1");
+            let filter = QueryFilter {
+                path_prefix: path_prefix.as_deref(),
+                prefix_like: path_prefix
+                    .as_deref()
+                    .map(|prefix| format!("{}/%", escape_sqlite_like(prefix))),
+                language_filter: None,
+                allowed_extensions: scope.allowed_extensions,
+                normalized_extensions: &normalized_exts,
+                allow_subdirectories: scope.allow_subdirectories,
+            };
 
-        Ok(CodeGraphStatusReport {
-            indexed: true,
-            total_files,
-            total_symbols,
-            total_edges,
-            oversized_files,
-            partial_coverage,
-            last_indexed_at,
-            last_run_id,
-            languages,
+            let mut sql = String::from(
+                "SELECT f.path, f.language, f.size_bytes, f.oversized,
+                        (SELECT COUNT(*) FROM symbols s WHERE s.file_id = f.id) AS sym_count,
+                        (SELECT COUNT(*) FROM edges e WHERE e.source_file_id = f.id) AS edge_count
+                 FROM files f
+                 WHERE 1 = 1",
+            );
+            let mut params_vec: Vec<SqlValue> = Vec::new();
+            append_scope_sql_clauses(&mut sql, &mut params_vec, &filter);
+            let status_limit =
+                checked_i64_from_usize(HARD_MAX_FILES.saturating_add(1), "status.limit")?;
+            sql.push_str(" ORDER BY f.path ASC LIMIT ?");
+            params_vec.push(SqlValue::Integer(status_limit));
+
+            let mut prepared = conn.prepare(&sql)?;
+            let mut rows = prepared.query(params_from_iter(params_vec.iter()))?;
+
+            let max_file_bytes_u64 = u64::try_from(scope.max_file_bytes).unwrap_or(u64::MAX);
+            let mut total_files = 0_usize;
+            let mut total_symbols = 0_usize;
+            let mut total_edges = 0_usize;
+            let mut oversized_files = 0_usize;
+            let mut languages: BTreeMap<String, usize> = BTreeMap::new();
+            let mut seen_rows = 0_usize;
+
+            while let Some(row) = rows.next()? {
+                if seen_rows.is_multiple_of(QUERY_CANCEL_STRIDE) {
+                    check_cancelled(cancel)?;
+                }
+                seen_rows = seen_rows.saturating_add(1);
+
+                let raw_path: String = row.get(0)?;
+                let lang: String = row.get(1)?;
+                let cached_size = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+                let oversized = row.get::<_, i64>(3)? != 0;
+                let sym_count = usize::try_from(row.get::<_, i64>(4)?).unwrap_or(0);
+                let edge_count = usize::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+
+                if is_internal_or_unsafe_path(&raw_path)
+                    || !matches_filters(&raw_path, &lang, &filter)
+                {
+                    continue;
+                }
+                let Ok(entry_info) = confined.stat_entry(&raw_path) else {
+                    continue;
+                };
+                if entry_info.kind != EntryKind::File {
+                    continue;
+                }
+                let live_size = entry_info.size_bytes.unwrap_or(0);
+                if live_size != cached_size {
+                    continue;
+                }
+                if !oversized && live_size > max_file_bytes_u64 {
+                    continue;
+                }
+
+                total_files = checked_add_usize(total_files, 1, "status.total_files")?;
+                total_symbols =
+                    checked_add_usize(total_symbols, sym_count, "status.total_symbols")?;
+                total_edges = checked_add_usize(total_edges, edge_count, "status.total_edges")?;
+                if oversized {
+                    oversized_files =
+                        checked_add_usize(oversized_files, 1, "status.oversized_files")?;
+                }
+                let safe_lang = sanitize_single_line(&lang, 32);
+                let entry = languages.entry(safe_lang).or_insert(0);
+                *entry = checked_add_usize(*entry, 1, "status.language_count")?;
+            }
+
+            Ok(CodeGraphStatusReport {
+                indexed: true,
+                total_files,
+                total_symbols,
+                total_edges,
+                oversized_files,
+                partial_coverage,
+                last_indexed_at,
+                last_run_id,
+                languages,
+            })
         })
     }
 
-    pub(crate) fn query_with_scope(
+    pub(crate) fn query_with_scope_and_cancel(
         &self,
         request: &CodeGraphQuery,
         max_results: usize,
-        allowed_extensions: &[String],
-        allow_subdirectories: bool,
+        scope: QueryScope<'_>,
+        cancel: &CancelSignal,
     ) -> Result<CodeGraphQueryResult, CodeGraphError> {
+        check_cancelled(cancel)?;
         let trimmed_query = request.query.trim();
         if trimmed_query.len() > MAX_QUERY_LEN {
             return Err(CodeGraphError::InvalidConfig(format!(
@@ -310,260 +373,124 @@ impl BeadsCodeGraphStore {
             .filter(|lang| !lang.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let guard = self.lock_conn()?;
-        let like_pattern = format!(
-            "%{}%",
-            escape_sqlite_like(&trimmed_query.to_ascii_lowercase())
-        );
-        let filter = QueryFilter {
-            path_prefix: path_prefix.as_deref(),
-            prefix_like: path_prefix
+        let confined = self.confined_root();
+        self.with_read_conn(|conn| {
+            let active_gen = query_meta_raw(conn, META_ACTIVE_GENERATION_ID)?;
+            if active_gen
                 .as_deref()
-                .map(|prefix| format!("{}/%", escape_sqlite_like(prefix))),
-            language_filter: language_filter.as_deref(),
-            allowed_extensions,
-            allow_subdirectories,
-        };
+                .is_none_or(|val| val.trim().is_empty())
+            {
+                return Ok(CodeGraphQueryResult {
+                    indexed: false,
+                    query: sanitize_single_line(trimmed_query, MAX_QUERY_LEN),
+                    kind: request.kind,
+                    files: Vec::new(),
+                    symbols: Vec::new(),
+                    edges: Vec::new(),
+                    truncated: false,
+                });
+            }
 
-        let mut remaining = limit;
-        let mut truncated = false;
-        let mut symbols = Vec::new();
-        let mut edges = Vec::new();
-        let mut files = Vec::new();
+            let normalized_exts = normalize_allowed_extensions(scope.allowed_extensions);
+            if !scope.allowed_extensions.is_empty() && normalized_exts.is_empty() {
+                return Ok(CodeGraphQueryResult {
+                    indexed: true,
+                    query: sanitize_single_line(trimmed_query, MAX_QUERY_LEN),
+                    kind: request.kind,
+                    files: Vec::new(),
+                    symbols: Vec::new(),
+                    edges: Vec::new(),
+                    truncated: false,
+                });
+            }
 
-        if matches!(
-            request.kind,
-            CodeGraphQueryKind::All | CodeGraphQueryKind::Symbol
-        ) && remaining > 0
-        {
-            let (found, was_truncated) =
-                query_symbols(&guard, &like_pattern, trimmed_query, &filter, remaining)?;
-            remaining = remaining.saturating_sub(found.len());
-            truncated |= was_truncated;
-            symbols = found;
-        }
+            let like_pattern = format!(
+                "%{}%",
+                escape_sqlite_like(&trimmed_query.to_ascii_lowercase())
+            );
+            let filter = QueryFilter {
+                path_prefix: path_prefix.as_deref(),
+                prefix_like: path_prefix
+                    .as_deref()
+                    .map(|prefix| format!("{}/%", escape_sqlite_like(prefix))),
+                language_filter: language_filter.as_deref(),
+                allowed_extensions: scope.allowed_extensions,
+                normalized_extensions: &normalized_exts,
+                allow_subdirectories: scope.allow_subdirectories,
+            };
 
-        if matches!(
-            request.kind,
-            CodeGraphQueryKind::All | CodeGraphQueryKind::Import
-        ) {
-            if remaining > 0 {
-                let (found, was_truncated) =
-                    query_edges(&guard, &like_pattern, &filter, remaining)?;
+            let mut exec = QueryExecCtx {
+                conn,
+                like_pattern: &like_pattern,
+                filter: &filter,
+                inspected_budget: MAX_QUERY_INSPECTED_ROWS,
+                verifier: ProvenanceVerifier::new(confined, scope.max_file_bytes),
+                cancel,
+            };
+            let mut remaining = limit;
+            let mut truncated = false;
+            let mut symbols = Vec::new();
+            let mut edges = Vec::new();
+            let mut files = Vec::new();
+
+            if matches!(
+                request.kind,
+                CodeGraphQueryKind::All | CodeGraphQueryKind::Symbol
+            ) && remaining > 0
+            {
+                let (found, was_truncated) = query_symbols(&mut exec, trimmed_query, remaining)?;
                 remaining = remaining.saturating_sub(found.len());
                 truncated |= was_truncated;
-                edges = found;
-            } else if !truncated {
-                let (probe, _) = query_edges(&guard, &like_pattern, &filter, 1)?;
-                if !probe.is_empty() {
-                    truncated = true;
+                symbols = found;
+            }
+
+            if matches!(
+                request.kind,
+                CodeGraphQueryKind::All | CodeGraphQueryKind::Import
+            ) {
+                if remaining > 0 {
+                    let (found, was_truncated) = query_edges(&mut exec, remaining)?;
+                    remaining = remaining.saturating_sub(found.len());
+                    truncated |= was_truncated;
+                    edges = found;
+                } else if !truncated {
+                    let (probe, probe_truncated) = query_edges(&mut exec, 1)?;
+                    if !probe.is_empty() || probe_truncated {
+                        truncated = true;
+                    }
                 }
             }
-        }
 
-        if matches!(
-            request.kind,
-            CodeGraphQueryKind::All | CodeGraphQueryKind::File
-        ) {
-            if remaining > 0 {
-                let (found, was_truncated) =
-                    query_files(&guard, &like_pattern, &filter, remaining)?;
-                truncated |= was_truncated;
-                files = found;
-            } else if !truncated {
-                let (probe, _) = query_files(&guard, &like_pattern, &filter, 1)?;
-                if !probe.is_empty() {
-                    truncated = true;
+            if matches!(
+                request.kind,
+                CodeGraphQueryKind::All | CodeGraphQueryKind::File
+            ) {
+                if remaining > 0 {
+                    let (found, was_truncated) = query_files(&mut exec, remaining)?;
+                    truncated |= was_truncated;
+                    files = found;
+                } else if !truncated {
+                    let (probe, probe_truncated) = query_files(&mut exec, 1)?;
+                    if !probe.is_empty() || probe_truncated {
+                        truncated = true;
+                    }
                 }
             }
-        }
 
-        Ok(CodeGraphQueryResult {
-            indexed: true,
-            query: sanitize_single_line(trimmed_query, MAX_QUERY_LEN),
-            kind: request.kind,
-            files,
-            symbols,
-            edges,
-            truncated,
+            Ok(CodeGraphQueryResult {
+                indexed: true,
+                query: sanitize_single_line(trimmed_query, MAX_QUERY_LEN),
+                kind: request.kind,
+                files,
+                symbols,
+                edges,
+                truncated,
+            })
         })
     }
 }
 
-struct QueryFilter<'a> {
-    path_prefix: Option<&'a str>,
-    prefix_like: Option<String>,
-    language_filter: Option<&'a str>,
-    allowed_extensions: &'a [String],
-    allow_subdirectories: bool,
-}
-
-impl QueryFilter<'_> {
-    const fn has_post_filter(&self) -> bool {
-        !self.allowed_extensions.is_empty() || !self.allow_subdirectories
-    }
-}
-
-fn query_symbols(
-    conn: &Connection,
-    like_pattern: &str,
-    raw_query: &str,
-    filter: &QueryFilter<'_>,
-    limit: usize,
-) -> Result<(Vec<CodeGraphSymbol>, bool), CodeGraphError> {
-    let sql_limit = if filter.has_post_filter() {
-        -1_i64
-    } else {
-        checked_i64_from_usize(limit.saturating_add(1), "query.symbols.limit")?
-    };
-    let mut stmt = conn.prepare(
-        "SELECT f.path, f.language, s.name, s.kind, s.line, s.visibility, s.signature
-         FROM symbols s
-         INNER JOIN files f ON f.id = s.file_id
-         WHERE (?1 = '%%' OR lower(s.name) LIKE ?1 ESCAPE '\\' OR lower(s.signature) LIKE ?1 ESCAPE '\\')
-           AND (?3 IS NULL OR f.path = ?3 OR f.path LIKE ?4 ESCAPE '\\')
-           AND (?5 IS NULL OR lower(f.language) = lower(?5))
-         ORDER BY CASE WHEN lower(s.name) = lower(?2) THEN 0 ELSE 1 END ASC,
-                  s.name ASC, f.path ASC, s.line ASC
-         LIMIT ?6",
-    )?;
-    let mut rows = stmt.query(params![
-        like_pattern,
-        raw_query,
-        filter.path_prefix,
-        filter.prefix_like,
-        filter.language_filter,
-        sql_limit,
-    ])?;
-    let mut out = Vec::with_capacity(limit.min(64));
-    let mut truncated = false;
-    while let Some(row) = rows.next()? {
-        let raw_path: String = row.get(0)?;
-        let lang: String = row.get(1)?;
-        if !matches_filters(&raw_path, &lang, filter) {
-            continue;
-        }
-        if out.len() >= limit {
-            truncated = true;
-            break;
-        }
-        let kind_raw: String = row.get(3)?;
-        out.push(CodeGraphSymbol {
-            file_path: sanitize_path_display(&raw_path),
-            name: sanitize_single_line(&row.get::<_, String>(2)?, 256),
-            kind: CodeGraphSymbolKind::parse(&kind_raw),
-            line: usize::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-            visibility: sanitize_single_line(&row.get::<_, String>(5)?, 32),
-            signature: sanitize_single_line(&row.get::<_, String>(6)?, 256),
-        });
-    }
-    Ok((out, truncated))
-}
-
-fn query_edges(
-    conn: &Connection,
-    like_pattern: &str,
-    filter: &QueryFilter<'_>,
-    limit: usize,
-) -> Result<(Vec<CodeGraphEdge>, bool), CodeGraphError> {
-    let sql_limit = if filter.has_post_filter() {
-        -1_i64
-    } else {
-        checked_i64_from_usize(limit.saturating_add(1), "query.edges.limit")?
-    };
-    let mut stmt = conn.prepare(
-        "SELECT f.path, f.language, e.target, e.resolved_path, e.kind, e.line
-         FROM edges e
-         INNER JOIN files f ON f.id = e.source_file_id
-         WHERE (?1 = '%%'
-                OR lower(e.target) LIKE ?1 ESCAPE '\\'
-                OR lower(COALESCE(e.resolved_path, '')) LIKE ?1 ESCAPE '\\'
-                OR lower(f.path) LIKE ?1 ESCAPE '\\')
-           AND (?2 IS NULL OR f.path = ?2 OR f.path LIKE ?3 ESCAPE '\\')
-           AND (?4 IS NULL OR lower(f.language) = lower(?4))
-         ORDER BY f.path ASC, e.line ASC, e.target ASC
-         LIMIT ?5",
-    )?;
-    let mut rows = stmt.query(params![
-        like_pattern,
-        filter.path_prefix,
-        filter.prefix_like,
-        filter.language_filter,
-        sql_limit,
-    ])?;
-    let mut out = Vec::with_capacity(limit.min(64));
-    let mut truncated = false;
-    while let Some(row) = rows.next()? {
-        let raw_path: String = row.get(0)?;
-        let lang: String = row.get(1)?;
-        if !matches_filters(&raw_path, &lang, filter) {
-            continue;
-        }
-        if out.len() >= limit {
-            truncated = true;
-            break;
-        }
-        let resolved: Option<String> = row.get(3)?;
-        let kind_raw: String = row.get(4)?;
-        out.push(CodeGraphEdge {
-            source_path: sanitize_path_display(&raw_path),
-            target: sanitize_single_line(&row.get::<_, String>(2)?, 512),
-            resolved_path: resolved.map(|value| sanitize_path_display(&value)),
-            kind: CodeGraphEdgeKind::parse(&kind_raw),
-            line: usize::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
-        });
-    }
-    Ok((out, truncated))
-}
-
-fn query_files(
-    conn: &Connection,
-    like_pattern: &str,
-    filter: &QueryFilter<'_>,
-    limit: usize,
-) -> Result<(Vec<CodeGraphFile>, bool), CodeGraphError> {
-    let sql_limit = if filter.has_post_filter() {
-        -1_i64
-    } else {
-        checked_i64_from_usize(limit.saturating_add(1), "query.files.limit")?
-    };
-    let mut stmt = conn.prepare(
-        "SELECT id, path, content_hash, size_bytes, mtime_secs, language, indexed_at,
-                run_id, oversized, symbols_truncated, edges_truncated
-         FROM files
-         WHERE (?1 = '%%'
-                OR lower(path) LIKE ?1 ESCAPE '\\'
-                OR lower(language) LIKE ?1 ESCAPE '\\')
-           AND (?2 IS NULL OR path = ?2 OR path LIKE ?3 ESCAPE '\\')
-           AND (?4 IS NULL OR lower(language) = lower(?4))
-         ORDER BY path ASC
-         LIMIT ?5",
-    )?;
-    let mut rows = stmt.query(params![
-        like_pattern,
-        filter.path_prefix,
-        filter.prefix_like,
-        filter.language_filter,
-        sql_limit,
-    ])?;
-    let mut out = Vec::with_capacity(limit.min(64));
-    let mut truncated = false;
-    while let Some(row) = rows.next()? {
-        let raw_path: String = row.get(1)?;
-        let lang: String = row.get(5)?;
-        if !matches_filters(&raw_path, &lang, filter) {
-            continue;
-        }
-        if out.len() >= limit {
-            truncated = true;
-            break;
-        }
-        out.push(map_file_row(row)?);
-    }
-    Ok((out, truncated))
-}
-
-fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeGraphFile> {
+pub(super) fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeGraphFile> {
     let raw_path: String = row.get(1)?;
     let hash: Option<String> = row.get(2)?;
     let lang: String = row.get(5)?;
@@ -636,48 +563,18 @@ fn query_meta_raw(conn: &Connection, key: &str) -> Result<Option<String>, CodeGr
     Ok(value)
 }
 
-fn matches_filters(raw_path: &str, lang: &str, filter: &QueryFilter<'_>) -> bool {
-    if !path_within_filter(
-        raw_path,
-        filter.path_prefix,
-        filter.allow_subdirectories,
-        filter.allowed_extensions,
-    ) {
-        return false;
-    }
-    if let Some(required_lang) = filter.language_filter {
-        if !lang.eq_ignore_ascii_case(required_lang) {
-            return false;
-        }
-    }
-    true
-}
-
-fn path_within_filter(
-    raw_path: &str,
-    path_prefix: Option<&str>,
-    allow_subdirectories: bool,
-    allowed_extensions: &[String],
-) -> bool {
-    let rel_below = match path_prefix {
-        None => raw_path,
-        Some(prefix) => {
-            if raw_path == prefix {
-                ""
-            } else if let Some(rest) = raw_path
-                .strip_prefix(prefix)
-                .and_then(|tail| tail.strip_prefix('/'))
-            {
-                rest
-            } else {
-                return false;
-            }
-        }
-    };
-    if !allow_subdirectories && rel_below.contains('/') {
-        return false;
-    }
-    path_matches_allowed_extensions(raw_path, allowed_extensions)
+fn normalize_allowed_extensions(allowed_extensions: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = allowed_extensions
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            let stripped = trimmed.strip_prefix('.').unwrap_or(trimmed);
+            (!stripped.is_empty()).then(|| stripped.to_ascii_lowercase())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn normalize_query_path(raw: &str) -> Result<String, CodeGraphError> {
@@ -719,4 +616,11 @@ fn escape_sqlite_like(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn check_cancelled(cancel: &CancelSignal) -> Result<(), CodeGraphError> {
+    if cancel.is_cancelled() {
+        return Err(CodeGraphError::Cancelled);
+    }
+    Ok(())
 }

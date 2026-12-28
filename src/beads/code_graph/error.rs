@@ -56,6 +56,19 @@ pub enum CodeGraphError {
     #[error("code-graph capability denied: {0}")]
     CapabilityDenied(String),
 
+    /// Granted `FsWrite.max_write_bytes` budget was exceeded by actual database/sidecar writes.
+    #[error(
+        "code-graph write budget exceeded ({written_bytes} bytes written > {limit_bytes} byte grant)"
+    )]
+    WriteBudgetExceeded {
+        written_bytes: u64,
+        limit_bytes: u64,
+    },
+
+    /// Cooperative cancellation interrupted an in-flight code-graph index or query operation.
+    #[error("code-graph operation cancelled")]
+    Cancelled,
+
     /// Checked integer arithmetic overflowed.
     #[error("code-graph arithmetic overflow while computing `{0}`")]
     ArithmeticOverflow(&'static str),
@@ -72,6 +85,7 @@ impl From<CodeGraphError> for BeadsError {
             CodeGraphError::Io(inner) => Self::Io(inner),
             CodeGraphError::Json(inner) => Self::Json(inner),
             CodeGraphError::CapabilityDenied(msg) => Self::CapabilityDenied(msg),
+            CodeGraphError::WriteBudgetExceeded { .. } => Self::CapabilityDenied(err.to_string()),
             CodeGraphError::SymlinkRejected(msg) | CodeGraphError::InvalidConfig(msg) => {
                 Self::Config(msg)
             }
@@ -80,6 +94,7 @@ impl From<CodeGraphError> for BeadsError {
             CodeGraphError::RunInProgress { .. }
             | CodeGraphError::RunNotActive { .. }
             | CodeGraphError::WorkspaceNotFound(_)
+            | CodeGraphError::Cancelled
             | CodeGraphError::ArithmeticOverflow(_)
             | CodeGraphError::LockPoisoned => Self::InvalidArgument(err.to_string()),
         }
@@ -90,7 +105,10 @@ impl From<CodeGraphError> for SdkError {
     fn from(err: CodeGraphError) -> Self {
         let message = oms_sdk::sanitize_terminal_text(&err.to_string());
         match err {
-            CodeGraphError::CapabilityDenied(_) => Self::CapabilityDenied(message),
+            CodeGraphError::CapabilityDenied(_) | CodeGraphError::WriteBudgetExceeded { .. } => {
+                Self::CapabilityDenied(message)
+            }
+            CodeGraphError::Cancelled => Self::Cancelled(message),
             CodeGraphError::InvalidConfig(_)
             | CodeGraphError::InvalidPath(_)
             | CodeGraphError::SymlinkRejected(_)

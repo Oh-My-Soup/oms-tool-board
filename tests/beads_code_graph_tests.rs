@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    fmt::Write as _,
     fs,
     path::Path,
     sync::{
@@ -26,7 +27,7 @@ use oms_tool_board::{
         BEADS_WORKSPACE_ROOT_HANDLE,
         code_graph::{
             HARD_MAX_EDGES_PER_FILE, HARD_MAX_FILE_BYTES, HARD_MAX_FILES, HARD_MAX_QUERY_RESULTS,
-            HARD_MAX_SYMBOLS_PER_FILE,
+            HARD_MAX_SYMBOLS_PER_FILE, INDEX_BATCH_SIZE, MIN_CODE_GRAPH_WRITE_BUDGET_BYTES,
         },
     },
 };
@@ -1405,4 +1406,1222 @@ fn code_graph_all_query_reports_truncation_when_earlier_section_fills_exact_limi
     assert_eq!(q4.edges.len(), 1);
     assert_eq!(q4.files.len(), 1);
     assert!(!q4.truncated);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_beads_directory_swap_and_concurrent_race_never_redirect_sqlite_outside_workspace() {
+    use std::{
+        os::unix::fs::symlink,
+        sync::atomic::{AtomicBool, AtomicUsize},
+        thread,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let outside = tmp.path().join("outside-target");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    write_workspace_file(&ws, "src/lib.rs", "pub fn confined_fn() {}\n");
+
+    // 1. Open store and complete initial index cleanly.
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default()).unwrap();
+    assert_eq!(indexer.index().unwrap().files_added, 1);
+
+    // 2. Live swap `.beads` -> symlink pointing outside workspace while `store` stays open.
+    let beads_path = ws.join(BEADS_DIR_NAME);
+    let parked_beads = ws.join("beads_parked");
+    fs::rename(&beads_path, &parked_beads).unwrap();
+    symlink(&outside, &beads_path).unwrap();
+
+    assert!(matches!(
+        store.harden_files(),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        store.status(None, &[]),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        store.query(&CodeGraphQuery::default(), 10, &[]),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        indexer.index(),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        BeadsCodeGraphStore::open_readonly(&ws),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "live symlink swap must never create DB, lock, .gitignore, or sidecars outside workspace"
+    );
+
+    // 3. Live swap `.beads` with a different regular directory (non-symlink replacement).
+    fs::remove_file(&beads_path).unwrap();
+    let decoy_beads = ws.join("beads_decoy");
+    fs::create_dir_all(&decoy_beads).unwrap();
+    fs::rename(&decoy_beads, &beads_path).unwrap();
+    assert!(matches!(
+        store.status(None, &[]),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        indexer.index(),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+
+    // Restore original `.beads` and verify workspace-root live swap is also caught.
+    fs::remove_dir_all(&beads_path).unwrap();
+    fs::rename(&parked_beads, &beads_path).unwrap();
+    assert_eq!(store.status(None, &[]).unwrap().total_files, 1);
+
+    let parked_ws = tmp.path().join("workspace_parked");
+    fs::rename(&ws, &parked_ws).unwrap();
+    symlink(&outside, &ws).unwrap();
+    assert!(matches!(
+        store.status(None, &[]),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        indexer.index(),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(fs::read_dir(&outside).unwrap().next().is_none());
+
+    // 4. Concurrent multi-thread adversarial live `.beads` swap race test.
+    fs::remove_file(&ws).unwrap();
+    fs::rename(&parked_ws, &ws).unwrap();
+    let race_outside = tmp.path().join("race-outside");
+    fs::create_dir_all(&race_outside).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let swaps_bg = Arc::clone(&swaps);
+    let ws_bg = ws.clone();
+    let outside_bg = race_outside.clone();
+
+    let attacker = thread::spawn(move || {
+        let live = ws_bg.join(BEADS_DIR_NAME);
+        let backup = ws_bg.join("beads_race_backup");
+        while !stop_bg.load(Ordering::Relaxed) {
+            if fs::rename(&live, &backup).is_ok() {
+                if symlink(&outside_bg, &live).is_ok() {
+                    swaps_bg.fetch_add(1, Ordering::Relaxed);
+                    thread::yield_now();
+                    let _ignored = fs::remove_file(&live);
+                }
+                let _ignored = fs::rename(&backup, &live);
+            }
+            thread::yield_now();
+        }
+    });
+
+    for iteration in 0..40_usize {
+        if let Ok(opened) = BeadsCodeGraphStore::open(&ws) {
+            let _ignored = BeadsCodeGraphIndexer::new(opened.clone(), CodeGraphConfig::default())
+                .and_then(|idx| idx.index());
+            let _ignored = opened.status(None, &[]);
+        }
+        let _ignored = BeadsCodeGraphStore::open_readonly(&ws);
+        if iteration % 5 == 0 {
+            thread::yield_now();
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    attacker.join().unwrap();
+
+    assert!(
+        swaps.load(Ordering::Relaxed) > 0,
+        "adversarial race thread must execute live swaps (non-vacuous)"
+    );
+    assert!(
+        fs::read_dir(&race_outside).unwrap().next().is_none(),
+        "concurrent live `.beads` swap race must NEVER redirect any file outside workspace"
+    );
+}
+
+#[tokio::test]
+async fn beads_index_rejects_one_byte_and_under_budget_write_grants_and_meters_actual_sinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/lib.rs", "pub fn metered_entry() {}\n");
+    write_workspace_file(&ws, "src/util.rs", "pub fn metered_helper() {}\n");
+
+    let tool = BeadsToolExecutor::new(&ws);
+    let root_handle = ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).unwrap();
+
+    let make_write_caps = |max_write_bytes: Option<u64>| {
+        vec![
+            CapabilitySpec::FsRead {
+                root_handle: root_handle.clone(),
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            },
+            CapabilitySpec::FsWrite {
+                root_handle: root_handle.clone(),
+                subpath: Some(RelativeResourcePath::parse(BEADS_DIR_NAME).unwrap()),
+                max_write_bytes,
+            },
+        ]
+    };
+
+    // 1. One-byte and below-threshold write grants fail closed BEFORE creating `.beads`,
+    //    `.gitignore`, SQLite DB, or lockfile.
+    for (idx, tiny_budget) in [
+        1_u64,
+        16,
+        4_096,
+        65_536,
+        MIN_CODE_GRAPH_WRITE_BUDGET_BYTES - 1,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let res = tool
+            .execute(
+                make_invocation(
+                    idx as u64 + 1,
+                    json!({ "op": "index", "mode": "incremental" }),
+                    make_write_caps(Some(tiny_budget)),
+                ),
+                make_ctx(idx as u64 + 1),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(SdkError::CapabilityDenied(_))),
+            "max_write_bytes={tiny_budget} must be denied, got {res:?}"
+        );
+        assert!(
+            !ws.join(BEADS_DIR_NAME).exists(),
+            "denied grant {tiny_budget} must not create `.beads`"
+        );
+    }
+
+    // 2. Minimum defensible grant (`MIN_CODE_GRAPH_WRITE_BUDGET_BYTES`) succeeds on a small
+    //    workspace and persists Generation 1 cleanly.
+    let ok_min = tool
+        .execute(
+            make_invocation(
+                20,
+                json!({ "op": "index", "mode": "incremental" }),
+                make_write_caps(Some(MIN_CODE_GRAPH_WRITE_BUDGET_BYTES)),
+            ),
+            make_ctx(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_min.details_json["report"]["files_added"], json!(2));
+
+    // 3. Runtime exact write-sink metering: grow the workspace so the serialized SQLite DB
+    //    snapshot exceeds `MIN_CODE_GRAPH_WRITE_BUDGET_BYTES` (256 KiB), then attempt to index
+    //    under that tight budget -> MUST fail closed with `CapabilityDenied` and preserve the
+    //    prior 2-file generation intact on disk.
+    for file_idx in 0..220_usize {
+        let mut body = String::new();
+        for sym_idx in 0..12_usize {
+            writeln!(
+                body,
+                "pub fn generated_symbol_{file_idx}_{sym_idx}(input_arg_{sym_idx}: &str) -> usize {{ {sym_idx} }}"
+            )
+            .unwrap();
+        }
+        write_workspace_file(&ws, &format!("gen/mod_{file_idx:03}.rs"), &body);
+    }
+
+    let over_budget = tool
+        .execute(
+            make_invocation(
+                21,
+                json!({ "op": "index", "mode": "incremental" }),
+                make_write_caps(Some(MIN_CODE_GRAPH_WRITE_BUDGET_BYTES)),
+            ),
+            make_ctx(21),
+        )
+        .await;
+    assert!(
+        matches!(over_budget, Err(SdkError::CapabilityDenied(_))),
+        "over-budget SQLite snapshot write must fail closed with CapabilityDenied, got {over_budget:?}"
+    );
+
+    // Live Generation 1 (2 files) remains completely intact after write-budget abort, and a
+    // subsequent index with a sufficient 16 MiB grant succeeds immediately without waiting on
+    // stale-run recovery because abort cleanup stayed within budget.
+    let ro = BeadsCodeGraphStore::open_readonly(&ws).unwrap().unwrap();
+    let status = ro.status(None, &[]).unwrap();
+    assert!(status.indexed);
+    assert_eq!(status.total_files, 2);
+
+    let ok_large = tool
+        .execute(
+            make_invocation(
+                22,
+                json!({ "op": "index", "mode": "incremental" }),
+                make_write_caps(Some(16 * 1024 * 1024)),
+            ),
+            make_ctx(22),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_large.details_json["report"]["files_added"], json!(220));
+}
+
+#[test]
+fn failed_and_cancelled_multi_batch_runs_never_expose_mixed_or_partial_generations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let batch_plus = INDEX_BATCH_SIZE + 35;
+
+    // 1. First-ever run crossing multiple 200-file batches cancels right after batch 1 is staged:
+    //    live tables must stay empty and `open_readonly` must return `None`.
+    for idx in 0..batch_plus {
+        write_workspace_file(
+            &ws,
+            &format!("first/file_{idx:03}.rs"),
+            &format!("pub fn first_gen_fn_{idx}() {{}}\n"),
+        );
+    }
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    let ticks = Arc::new(AtomicU64::new(0));
+    let ticks_ref = Arc::clone(&ticks);
+    let cancel_tx_ref = Arc::new(cancel_tx);
+
+    // Each file in batch 1 increments the clock (heartbeat check + file indexed_at); cancelling
+    // after > 410 ticks fires strictly after batch 1 (200 files) has staged into `staged_files`.
+    let first_indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_cancel_signal(cancel_rx)
+        .with_clock(Arc::new(move || {
+            let count = ticks_ref.fetch_add(1, Ordering::SeqCst);
+            if count >= 415 {
+                let _ignored = cancel_tx_ref.send(true);
+            }
+            1_800_000_000_000_u64.saturating_add(count)
+        }));
+
+    assert!(matches!(
+        first_indexer.index(),
+        Err(CodeGraphError::Cancelled)
+    ));
+    assert!(
+        BeadsCodeGraphStore::open_readonly(&ws).unwrap().is_none(),
+        "failed initial run must not expose an unpromoted generation via open_readonly"
+    );
+    assert_eq!(store.files().unwrap().len(), 0);
+    assert!(!store.status(None, &[]).unwrap().indexed);
+    assert!(
+        !store
+            .query(&CodeGraphQuery::default(), 20, &[])
+            .unwrap()
+            .indexed
+    );
+
+    // Confirm zero staged rows remain in SQLite after abort cleanup.
+    let db_path = ws.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let staged_files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM staged_files", [], |row| row.get(0))
+            .unwrap();
+        let staged_syms: i64 = conn
+            .query_row("SELECT COUNT(*) FROM staged_symbols", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(staged_files, 0);
+        assert_eq!(staged_syms, 0);
+    }
+
+    // 2. Establish a clean Baseline Generation 1 (5 files in a separate workspace). Put baseline
+    //    files under `z_base/` so the 230 new `extra/` files sort first and Batch 1 stages a full
+    //    200 new files before Batch 2 begins.
+    let ws2 = tmp.path().join("workspace_gen2");
+    for idx in 0..5_usize {
+        write_workspace_file(
+            &ws2,
+            &format!("z_base/b_{idx}.rs"),
+            &format!("pub fn baseline_gen1_fn_{idx}() {{}}\n"),
+        );
+    }
+    let store2 = BeadsCodeGraphStore::open(&ws2).unwrap();
+    let gen1_report = BeadsCodeGraphIndexer::new(store2.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+    assert_eq!(gen1_report.files_added, 5);
+
+    // Add 230 Generation-2 files (crossing `INDEX_BATCH_SIZE = 200`), verify that MID-RUN (after
+    // batch 1 has been staged into `staged_files`!) a concurrent read-only store sees ONLY
+    // Generation 1, then cancel Run 2 and verify live tables remain strictly Generation 1.
+    for idx in 0..230_usize {
+        write_workspace_file(
+            &ws2,
+            &format!("extra/e_{idx:03}.rs"),
+            &format!("pub fn staged_gen2_fn_{idx}() {{}}\n"),
+        );
+    }
+
+    let (gen2_sender, gen2_signal) = CancelSignal::channel();
+    let gen2_clock_ticks = Arc::new(AtomicU64::new(0));
+    let gen2_clock_ref = Arc::clone(&gen2_clock_ticks);
+    let gen2_sender_ref = Arc::new(gen2_sender);
+    let ws2_probe = ws2.clone();
+    let observed_staged_mid_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_ref = Arc::clone(&observed_staged_mid_run);
+    let db_path2 = ws2.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE);
+
+    let gen2_indexer = BeadsCodeGraphIndexer::new(store2.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_cancel_signal(gen2_signal)
+        .with_clock(Arc::new(move || {
+            let count = gen2_clock_ref.fetch_add(1, Ordering::SeqCst);
+            // Once batch 1 (200 files) has committed to `staged_files`, inspect mid-run isolation
+            // through `open_readonly` and then cancel Run 2 before promotion.
+            if count >= 400 && !observed_ref.load(Ordering::SeqCst) {
+                let conn = rusqlite::Connection::open(&db_path2).unwrap();
+                let staged_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM staged_files", [], |row| row.get(0))
+                    .unwrap();
+                if staged_count >= 200 {
+                    observed_ref.store(true, Ordering::SeqCst);
+                    let mid_ro = BeadsCodeGraphStore::open_readonly(&ws2_probe)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        mid_ro.files().unwrap().len(),
+                        5,
+                        "concurrent reader mid-run must see only promoted Generation 1"
+                    );
+                    let mid_q = mid_ro
+                        .query(
+                            &CodeGraphQuery {
+                                query: "staged_gen2_fn".to_owned(),
+                                kind: CodeGraphQueryKind::Symbol,
+                                ..Default::default()
+                            },
+                            50,
+                            &[],
+                        )
+                        .unwrap();
+                    assert!(
+                        mid_q.symbols.is_empty(),
+                        "unpromoted staged Generation 2 symbols must never leak mid-run"
+                    );
+                    let _ignored = gen2_sender_ref.send(true);
+                }
+            }
+            1_800_000_010_000_u64.saturating_add(count)
+        }));
+
+    assert!(matches!(
+        gen2_indexer.index(),
+        Err(CodeGraphError::Cancelled)
+    ));
+    assert!(
+        observed_staged_mid_run.load(Ordering::SeqCst),
+        "test must observe >= 200 staged files mid-run before cancelling (non-vacuous)"
+    );
+
+    // Post-abort: live index is strictly Generation 1 (5 files), staged tables are empty.
+    assert_eq!(store2.files().unwrap().len(), 5);
+    let post_q = store2
+        .query(
+            &CodeGraphQuery {
+                query: "baseline_gen1_fn_0".to_owned(),
+                kind: CodeGraphQueryKind::Symbol,
+                ..Default::default()
+            },
+            10,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(post_q.symbols.len(), 1);
+    let leaked_q = store2
+        .query(
+            &CodeGraphQuery {
+                query: "staged_gen2_fn".to_owned(),
+                kind: CodeGraphQueryKind::Symbol,
+                ..Default::default()
+            },
+            10,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(leaked_q.symbols.len(), 0);
+
+    let conn2 = rusqlite::Connection::open(ws2.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE))
+        .unwrap();
+    let leftover_staged: i64 = conn2
+        .query_row("SELECT COUNT(*) FROM staged_files", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(leftover_staged, 0);
+}
+
+#[tokio::test]
+async fn scoped_query_pushes_filters_into_sql_and_bounds_inspected_rows_at_scale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/alpha.rs", "pub fn scoped_target_alpha() {}\n");
+    write_workspace_file(&ws, "src/beta.rs", "pub fn scoped_target_beta() {}\n");
+    write_workspace_file(
+        &ws,
+        "src/deep/nested.rs",
+        "pub fn scoped_target_deep() {}\n",
+    );
+    write_workspace_file(
+        &ws,
+        "src/script.ts",
+        "export function scoped_target_ts() {}\n",
+    );
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+
+    // 1. Scale up the DB with 4,000 out-of-scope `.ts` and nested-subdirectory rows; a scoped
+    //    `limit: 1` query with `allowed_extensions: [".rs"]` and `allow_subdirectories: false`
+    //    uses SQL-pushed `f.parent_dir` & `f.extension` filters and bounded `LIMIT` to return the
+    //    exact 1 authorized row with `truncated: true`.
+    let db_path = ws.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE);
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for idx in 0..2_000_usize {
+            let ts_path = format!("src/aaa_noise_{idx:04}.ts");
+            tx.execute(
+                "INSERT INTO files (
+                    path, parent_dir, extension, content_hash, size_bytes, mtime_secs,
+                    indexed_unix_secs, language, indexed_at, run_id, extraction_fingerprint,
+                    oversized, symbols_truncated, edges_truncated
+                 ) VALUES (?1, 'src', 'ts', 'deadbeef', 10, 1, 1, 'typescript',
+                           '2099-01-01T00:00:00.000Z', 'scale', '', 0, 0, 0)",
+                [&ts_path],
+            )
+            .unwrap();
+            let fid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO symbols (file_id, name, kind, line, visibility, signature)
+                 VALUES (?1, ?2, 'function', 1, 'export', 'export function scoped_target_noise()')",
+                rusqlite::params![fid, format!("scoped_target_aaa_ts_{idx:04}")],
+            )
+            .unwrap();
+
+            let deep_path = format!("src/deep/aaa_deep_{idx:04}.rs");
+            tx.execute(
+                "INSERT INTO files (
+                    path, parent_dir, extension, content_hash, size_bytes, mtime_secs,
+                    indexed_unix_secs, language, indexed_at, run_id, extraction_fingerprint,
+                    oversized, symbols_truncated, edges_truncated
+                 ) VALUES (?1, 'src/deep', 'rs', 'deadbeef', 10, 1, 1, 'rust',
+                           '2099-01-01T00:00:00.000Z', 'scale', '', 0, 0, 0)",
+                [&deep_path],
+            )
+            .unwrap();
+            let deep_fid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO symbols (file_id, name, kind, line, visibility, signature)
+                 VALUES (?1, ?2, 'function', 1, 'pub', 'pub fn scoped_target_deep_noise()')",
+                rusqlite::params![deep_fid, format!("scoped_target_aaa_deep_{idx:04}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let root_handle = ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).unwrap();
+    let narrow_rs_shallow = vec![CapabilitySpec::FsRead {
+        root_handle,
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(1024),
+            allow_list_dir: true,
+            allow_subdirectories: false,
+            allowed_extensions: vec![".rs".to_owned()],
+        },
+    }];
+    let tool = BeadsToolExecutor::new(&ws);
+    let out = tool
+        .execute(
+            make_invocation(
+                1,
+                json!({
+                    "op": "index",
+                    "mode": "query",
+                    "kind": "symbol",
+                    "subpath": "src",
+                    "query": "scoped_target",
+                    "limit": 1
+                }),
+                narrow_rs_shallow.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.details_json["result"]["symbols"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        out.details_json["result"]["symbols"][0]["name"],
+        json!("scoped_target_alpha")
+    );
+    assert_eq!(out.details_json["result"]["truncated"], json!(true));
+
+    // 2. Hostile scale test: inject 9,500 stale/missing in-scope rows (> `MAX_QUERY_INSPECTED_ROWS`)
+    //    sorting lexicographically before `src/zzz_real.rs`; bounded paging MUST halt at the
+    //    inspected-row budget with `truncated: true` rather than scanning unboundedly.
+    write_workspace_file(&ws, "src/zzz_real.rs", "pub fn zzz_late_fn() {}\n");
+    BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for idx in 0..9_500_usize {
+            let ghost = format!("src/000_ghost_{idx:05}.rs");
+            tx.execute(
+                "INSERT INTO files (
+                    path, parent_dir, extension, content_hash, size_bytes, mtime_secs,
+                    indexed_unix_secs, language, indexed_at, run_id, extraction_fingerprint,
+                    oversized, symbols_truncated, edges_truncated
+                 ) VALUES (?1, 'src', 'rs', '0000', 10, 1, 1, 'rust',
+                           '2099-01-01T00:00:00.000Z', 'ghost', '', 0, 0, 0)",
+                [&ghost],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let bounded_out = tool
+        .execute(
+            make_invocation(
+                2,
+                json!({
+                    "op": "index",
+                    "mode": "query",
+                    "kind": "file",
+                    "subpath": "src",
+                    "query": "000_ghost",
+                    "limit": 1
+                }),
+                narrow_rs_shallow,
+            ),
+            make_ctx(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bounded_out.details_json["result"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        bounded_out.details_json["result"]["truncated"],
+        json!(true),
+        "exhausting inspected-row budget on ghost rows must stop cleanly and flag truncated"
+    );
+}
+
+#[tokio::test]
+async fn cooperative_cancellation_aborts_traversal_extraction_batching_and_query_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Cancellation during directory traversal (bounded directory-by-directory DFS).
+    let ws_walk = tmp.path().join("ws_walk");
+    for dir_idx in 0..16_usize {
+        write_workspace_file(
+            &ws_walk,
+            &format!("pkg_{dir_idx:02}/mod.rs"),
+            &format!("pub fn pkg_{dir_idx}_fn() {{}}\n"),
+        );
+    }
+    let store_walk = BeadsCodeGraphStore::open(&ws_walk).unwrap();
+    let (walk_tx, walk_rx) = CancelSignal::channel();
+    let walk_ticks = Arc::new(AtomicU64::new(0));
+    let walk_ticks_ref = Arc::clone(&walk_ticks);
+    let walk_tx_ref = Arc::new(walk_tx);
+
+    let walk_indexer = BeadsCodeGraphIndexer::new(store_walk.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_cancel_signal(walk_rx)
+        .with_clock(Arc::new(move || {
+            let n = walk_ticks_ref.fetch_add(1, Ordering::SeqCst);
+            // Trigger during traversal (after run start + first few directories).
+            if n == 5 {
+                let _ignored = walk_tx_ref.send(true);
+            }
+            1_800_000_000_000_u64.saturating_add(n)
+        }));
+    assert!(matches!(
+        walk_indexer.index(),
+        Err(CodeGraphError::Cancelled)
+    ));
+    assert_eq!(store_walk.files().unwrap().len(), 0);
+    // Run was cleanly aborted so a fresh uncancelled run succeeds immediately.
+    let recovered = BeadsCodeGraphIndexer::new(store_walk.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+    assert_eq!(recovered.files_added, 16);
+
+    // 2. Cancellation inside extraction on a large multi-thousand-line file.
+    let ws_ext = tmp.path().join("ws_ext");
+    let mut big_src = String::new();
+    for line_idx in 0..8_000_usize {
+        writeln!(big_src, "pub fn huge_fn_{line_idx}() {{}}").unwrap();
+    }
+    write_workspace_file(&ws_ext, "src/huge.rs", &big_src);
+    let store_ext = BeadsCodeGraphStore::open(&ws_ext).unwrap();
+    let (ext_tx, ext_rx) = CancelSignal::channel();
+    let ext_tx_ref = Arc::new(ext_tx);
+    let ext_ticks = Arc::new(AtomicU64::new(0));
+    let ext_ticks_ref = Arc::clone(&ext_ticks);
+
+    // Cancel after discovery finishes and right as chunk processing begins on `src/huge.rs`.
+    let ext_indexer = BeadsCodeGraphIndexer::new(store_ext.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_cancel_signal(ext_rx)
+        .with_clock(Arc::new(move || {
+            let n = ext_ticks_ref.fetch_add(1, Ordering::SeqCst);
+            if n == 4 {
+                let _ignored = ext_tx_ref.send(true);
+            }
+            1_800_000_000_000_u64.saturating_add(n)
+        }));
+    assert!(matches!(
+        ext_indexer.index(),
+        Err(CodeGraphError::Cancelled)
+    ));
+    assert_eq!(store_ext.files().unwrap().len(), 0);
+
+    // 3. Cancellation propagated through `tool_call::run_blocking` into `execute_code_graph_op`
+    //    for both `query` and `index`.
+    let ws_query = tmp.path().join("ws_query");
+    for idx in 0..60_usize {
+        write_workspace_file(
+            &ws_query,
+            &format!("src/q_{idx:02}.rs"),
+            &format!("pub fn query_cancel_fn_{idx}() {{}}\n"),
+        );
+    }
+    let tool = BeadsToolExecutor::new(&ws_query);
+    tool.execute(
+        make_invocation(1, json!({ "op": "index" }), full_workspace_caps()),
+        make_ctx(1),
+    )
+    .await
+    .unwrap();
+
+    let (q_tx, q_rx) = CancelSignal::channel();
+    q_tx.send(true).unwrap();
+    let cancelled_ctx = ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
+        progress: ProgressReporter::noop(LogicalCallId::new(2)),
+        cancel: q_rx,
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    };
+    let cancelled_res = tool
+        .execute(
+            make_invocation(
+                2,
+                json!({ "op": "index", "mode": "query", "query": "query_cancel_fn" }),
+                read_only_workspace_caps(),
+            ),
+            cancelled_ctx,
+        )
+        .await;
+    assert!(matches!(cancelled_res, Err(SdkError::Cancelled(_))));
+}
+
+#[tokio::test]
+async fn code_graph_rejects_schema_v1_foreign_forged_moved_edited_and_over_budget_cache_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_a = tmp.path().join("workspace_a");
+    let ws_b = tmp.path().join("workspace_b");
+
+    write_workspace_file(&ws_a, "src/public.rs", "pub fn secret_from_ws_a() {}\n");
+    write_workspace_file(&ws_b, "src/public.rs", "pub fn real_ws_b_api() {}\n");
+    write_workspace_file(&ws_b, "src/movable.rs", "pub fn moved_secret_fn() {}\n");
+    write_workspace_file(&ws_b, "src/editable.rs", "pub fn old_secret_fn() {}\n");
+    write_workspace_file(&ws_b, "src/swappable.rs", "pub fn swap_secret_fn() {}\n");
+    write_workspace_file(
+        &ws_b,
+        "src/large_256.rs",
+        &format!("pub fn big_budget_fn() {{}} // {}\n", "x".repeat(256)),
+    );
+
+    // 1. Forged schema-v1 DB is rejected by `open_readonly` and rebuilt cleanly on RW `open`.
+    let ws_v1 = tmp.path().join("workspace_v1");
+    fs::create_dir_all(ws_v1.join(BEADS_DIR_NAME)).unwrap();
+    write_workspace_file(&ws_v1, "src/public.rs", "pub fn clean_v1() {}\n");
+    {
+        let conn =
+            rusqlite::Connection::open(ws_v1.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE))
+                .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE graph_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files (
+                 id INTEGER PRIMARY KEY, path TEXT UNIQUE, content_hash TEXT,
+                 size_bytes INTEGER, mtime_secs INTEGER, language TEXT, indexed_at TEXT,
+                 run_id TEXT, oversized INTEGER, symbols_truncated INTEGER, edges_truncated INTEGER
+             );
+             CREATE TABLE symbols (
+                 id INTEGER PRIMARY KEY, file_id INTEGER, name TEXT, kind TEXT,
+                 line INTEGER, visibility TEXT, signature TEXT
+             );
+             INSERT INTO files VALUES (1, 'src/public.rs', 'fake', 21, 1, 'rust', '2099-01-01T00:00:00Z', 'v1', 0, 0, 0);
+             INSERT INTO symbols VALUES (1, 1, 'forged_v1_secret', 'function', 1, 'pub', 'pub fn forged_v1_secret()');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    assert!(
+        BeadsCodeGraphStore::open_readonly(&ws_v1)
+            .unwrap()
+            .is_none(),
+        "schema-v1 DB must be rejected by open_readonly"
+    );
+    let tool_v1 = BeadsToolExecutor::new(&ws_v1);
+    let q_v1 = tool_v1
+        .execute(
+            make_invocation(
+                1,
+                json!({ "op": "index", "mode": "query", "query": "forged_v1_secret" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_v1.details_json["result"]["indexed"], json!(false));
+    assert_eq!(q_v1.details_json["result"]["symbols"], json!([]));
+
+    // 2. Valid schema-v2 DB copied from Workspace A into Workspace B is rejected because
+    //    completed generations are bound to workspace identity.
+    let store_a = BeadsCodeGraphStore::open(&ws_a).unwrap();
+    BeadsCodeGraphIndexer::new(store_a, CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+    fs::create_dir_all(ws_b.join(BEADS_DIR_NAME)).unwrap();
+    fs::copy(
+        ws_a.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE),
+        ws_b.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE),
+    )
+    .unwrap();
+    assert!(
+        BeadsCodeGraphStore::open_readonly(&ws_b).unwrap().is_none(),
+        "foreign workspace DB copied from Workspace A must be rejected in Workspace B"
+    );
+
+    // 3. Index Workspace B legitimately, then forge symbols/edges INSIDE Workspace B's own
+    //    schema-v2 DB (matching Workspace B's workspace_identity AND src/public.rs's real hash!).
+    let tool_b = BeadsToolExecutor::new(&ws_b);
+    tool_b
+        .execute(
+            make_invocation(2, json!({ "op": "index" }), full_workspace_caps()),
+            make_ctx(2),
+        )
+        .await
+        .unwrap();
+    {
+        let db_b = ws_b.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE);
+        let conn = rusqlite::Connection::open(&db_b).unwrap();
+        let pub_id: i64 = conn
+            .query_row(
+                "SELECT id FROM files WHERE path = 'src/public.rs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO symbols (file_id, name, kind, line, visibility, signature)
+             VALUES (?1, 'forged_secret_token', 'const', 99, 'pub', 'const FORGED_SECRET = \"leak\"')",
+            [pub_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges (source_file_id, target, resolved_path, kind, line)
+             VALUES (?1, './forged_import', 'src/forged_import', 'import', 99)",
+            [pub_id],
+        )
+        .unwrap();
+    }
+
+    // Scoped provenance revalidation outside the cache MUST reject both forged rows while still
+    // serving the genuine `real_ws_b_api` symbol from `src/public.rs`.
+    let forged_q = tool_b
+        .execute(
+            make_invocation(
+                3,
+                json!({ "op": "index", "mode": "query", "subpath": "src", "query": "forged" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged_q.details_json["result"]["symbols"], json!([]));
+    assert_eq!(forged_q.details_json["result"]["edges"], json!([]));
+
+    let real_q = tool_b
+        .execute(
+            make_invocation(
+                4,
+                json!({ "op": "index", "mode": "query", "subpath": "src", "query": "real_ws_b_api" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        real_q.details_json["result"]["symbols"][0]["name"],
+        json!("real_ws_b_api")
+    );
+
+    // 4. Moved file (`src/movable.rs` -> `secrets/movable.rs`) and edited file (`src/editable.rs`)
+    //    must never leak stale cached symbols on scoped queries.
+    fs::create_dir_all(ws_b.join("secrets")).unwrap();
+    fs::rename(ws_b.join("src/movable.rs"), ws_b.join("secrets/movable.rs")).unwrap();
+    write_workspace_file(&ws_b, "src/editable.rs", "pub fn scrubbed_clean_fn() {}\n");
+
+    let moved_q = tool_b
+        .execute(
+            make_invocation(
+                5,
+                json!({ "op": "index", "mode": "query", "subpath": "src", "query": "moved_secret_fn" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved_q.details_json["result"]["symbols"], json!([]));
+
+    let edited_q = tool_b
+        .execute(
+            make_invocation(
+                6,
+                json!({ "op": "index", "mode": "query", "subpath": "src", "query": "old_secret_fn" }),
+                read_only_workspace_caps(),
+            ),
+            make_ctx(6),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited_q.details_json["result"]["symbols"], json!([]));
+
+    // 5. Swapped symlink on an indexed path fails provenance revalidation cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let ext_file = tmp.path().join("external_swap.rs");
+        fs::write(&ext_file, "pub fn swap_secret_fn() {}\n").unwrap();
+        fs::remove_file(ws_b.join("src/swappable.rs")).unwrap();
+        symlink(&ext_file, ws_b.join("src/swappable.rs")).unwrap();
+
+        let sym_q = tool_b
+            .execute(
+                make_invocation(
+                    7,
+                    json!({ "op": "index", "mode": "query", "subpath": "src", "query": "swap_secret_fn" }),
+                    read_only_workspace_caps(),
+                ),
+                make_ctx(7),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sym_q.details_json["result"]["symbols"], json!([]));
+    }
+
+    // 6. Narrow `max_read_bytes: Some(64)` query cannot read cached symbols from 256+ byte file.
+    let root_handle = ResourceHandleId::new(BEADS_WORKSPACE_ROOT_HANDLE).unwrap();
+    let tiny_read_caps = vec![CapabilitySpec::FsRead {
+        root_handle,
+        subpath: Some(RelativeResourcePath::parse("src").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(64),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }];
+    let capped_q = tool_b
+        .execute(
+            make_invocation(
+                8,
+                json!({ "op": "index", "mode": "query", "subpath": "src", "query": "big_budget_fn" }),
+                tiny_read_caps,
+            ),
+            make_ctx(8),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped_q.details_json["result"]["symbols"], json!([]));
+}
+
+#[test]
+fn long_single_chunk_refreshes_heartbeat_before_stale_timeout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    for idx in 0..6_usize {
+        write_workspace_file(
+            &ws,
+            &format!("src/chunk_{idx}.rs"),
+            &format!("pub fn chunk_item_{idx}() {{}}\n"),
+        );
+    }
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let now_ms = Arc::new(AtomicU64::new(1_900_000_000_000));
+    let now_ref = Arc::clone(&now_ms);
+    let ticks = Arc::new(AtomicU64::new(0));
+    let ticks_ref = Arc::clone(&ticks);
+    let checked_mid_chunk = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked_ref = Arc::clone(&checked_mid_chunk);
+    let store_probe = store.clone();
+
+    // Advance by +12s per clock read so a single 6-file chunk spans > 45s (> 30s stale timeout).
+    // At tick 5 (+48s after start), a competing indexer MUST see `RunInProgress` because the live
+    // chunk refreshed `heartbeat_at` before the 30s stale threshold elapsed.
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_clock(Arc::new(move || {
+            let step = ticks_ref.fetch_add(1, Ordering::SeqCst);
+            let current = if step == 0 {
+                now_ref.load(Ordering::SeqCst)
+            } else {
+                now_ref.fetch_add(12_000, Ordering::SeqCst).saturating_add(12_000)
+            };
+            if step == 5 && !checked_ref.swap(true, Ordering::SeqCst) {
+                let competing = BeadsCodeGraphIndexer::new(
+                    store_probe.clone(),
+                    CodeGraphConfig::default(),
+                )
+                .unwrap()
+                .with_clock(Arc::new(move || current));
+                let res = competing.index();
+                assert!(
+                    matches!(res, Err(CodeGraphError::RunInProgress { .. })),
+                    "active long single chunk must refresh heartbeat and block competing runs, got {res:?}"
+                );
+            }
+            current
+        }));
+
+    let report = indexer.index().unwrap();
+    assert_eq!(report.files_added, 6);
+    assert!(
+        checked_mid_chunk.load(Ordering::SeqCst),
+        "competing run probe must have executed mid-chunk (non-vacuous)"
+    );
+    let run = store.run(&report.run_id).unwrap().unwrap();
+    assert!(!run.aborted);
+    assert_ne!(
+        run.started_at, run.heartbeat_at,
+        "heartbeat_at must advance beyond started_at during a long single chunk"
+    );
+}
+
+#[test]
+fn extraction_and_config_fingerprints_invalidate_incremental_skips_automatically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(
+        &ws,
+        "src/multi.rs",
+        "use dep_a::one;\nuse dep_b::two;\nuse dep_c::three;\npub fn fn_one() {}\npub fn fn_two() {}\npub fn fn_three() {}\n",
+    );
+
+    let now_ms = Arc::new(AtomicU64::new(4_102_444_800_000)); // year 2100 UTC (racy-clean mtimes)
+    let make_clock = |clock_ref: &Arc<AtomicU64>| {
+        let cloned = Arc::clone(clock_ref);
+        Arc::new(move || cloned.load(Ordering::SeqCst))
+    };
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+
+    // 1. Index with tight per-file symbol/edge cap (2).
+    let tight_cfg = CodeGraphConfig::default()
+        .with_max_symbols_per_file(2)
+        .with_max_edges_per_file(2);
+    let run1 = BeadsCodeGraphIndexer::new(store.clone(), tight_cfg.clone())
+        .unwrap()
+        .with_clock(make_clock(&now_ms))
+        .index()
+        .unwrap();
+    assert_eq!(run1.files_added, 1);
+    assert_eq!(store.symbols_for_file("src/multi.rs").unwrap().len(), 2);
+    assert_eq!(store.edges_for_file("src/multi.rs").unwrap().len(), 2);
+
+    // 2. Identical extraction config skips cleanly via mtime fast path.
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+    let run2 = BeadsCodeGraphIndexer::new(store.clone(), tight_cfg)
+        .unwrap()
+        .with_clock(make_clock(&now_ms))
+        .index()
+        .unwrap();
+    assert_eq!(run2.files_skipped_mtime, 1);
+    assert_eq!(run2.files_changed, 0);
+
+    // 3. Raising `max_symbols_per_file` & `max_edges_per_file` WITHOUT `force_full` changes the
+    //    extraction fingerprint, invalidating both mtime and hash skips and re-extracting all 3!
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+    let wide_cfg = CodeGraphConfig::default()
+        .with_max_symbols_per_file(16)
+        .with_max_edges_per_file(16);
+    let run3 = BeadsCodeGraphIndexer::new(store.clone(), wide_cfg.clone())
+        .unwrap()
+        .with_clock(make_clock(&now_ms))
+        .index()
+        .unwrap();
+    assert_eq!(run3.files_skipped_mtime, 0);
+    assert_eq!(run3.files_skipped_hash, 0);
+    assert_eq!(run3.files_changed, 1);
+    assert_eq!(store.symbols_for_file("src/multi.rs").unwrap().len(), 3);
+    assert_eq!(store.edges_for_file("src/multi.rs").unwrap().len(), 3);
+
+    // 4. Lowering `max_symbols_per_file` back to 1 WITHOUT `force_full` also invalidates skips.
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+    let narrow_cfg = CodeGraphConfig::default().with_max_symbols_per_file(1);
+    let run4 = BeadsCodeGraphIndexer::new(store.clone(), narrow_cfg)
+        .unwrap()
+        .with_clock(make_clock(&now_ms))
+        .index()
+        .unwrap();
+    assert_eq!(run4.files_skipped_mtime, 0);
+    assert_eq!(run4.files_changed, 1);
+    assert_eq!(store.symbols_for_file("src/multi.rs").unwrap().len(), 1);
+
+    // 5. Simulating an extractor version upgrade (different stored `extraction_fingerprint`) forces
+    //    re-extraction even when mtime, size, and SHA-256 content are unchanged.
+    {
+        let conn =
+            rusqlite::Connection::open(ws.join(BEADS_DIR_NAME).join(CODE_GRAPH_DATABASE_FILE))
+                .unwrap();
+        conn.execute(
+            "UPDATE files SET extraction_fingerprint = 'legacy-extractor-v1'",
+            [],
+        )
+        .unwrap();
+    }
+    now_ms.fetch_add(5_000, Ordering::SeqCst);
+    let run5 = BeadsCodeGraphIndexer::new(store.clone(), wide_cfg)
+        .unwrap()
+        .with_clock(make_clock(&now_ms))
+        .index()
+        .unwrap();
+    assert_eq!(run5.files_skipped_mtime, 0);
+    assert_eq!(run5.files_skipped_hash, 0);
+    assert_eq!(run5.files_changed, 1);
+    assert_eq!(store.symbols_for_file("src/multi.rs").unwrap().len(), 3);
+}
+
+#[test]
+fn non_root_subpath_runs_never_mark_global_index_complete_and_preserve_untouched_racy_cutoffs() {
+    use std::time::UNIX_EPOCH;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/keep.rs", "pub fn src_keep() {}\n");
+    write_workspace_file(&ws, "src/drop_me.rs", "pub fn src_drop() {}\n");
+    write_workspace_file(&ws, "web/app.ts", "export function alpha_web() {}\n");
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+
+    // 1. Initial non-root run (`subpath = "src"`) MUST report `partial_coverage = true` on both
+    //    the run report and global status (never globally complete!).
+    let sub_run1 = BeadsCodeGraphIndexer::new(
+        store.clone(),
+        CodeGraphConfig::default().with_subpath("src"),
+    )
+    .unwrap()
+    .index()
+    .unwrap();
+    assert_eq!(sub_run1.files_scanned, 2);
+    assert!(
+        sub_run1.partial_coverage,
+        "non-root subpath run must report partial_coverage = true"
+    );
+    assert!(
+        store.status(None, &[]).unwrap().partial_coverage,
+        "global status after non-root run must remain partial_coverage = true"
+    );
+    let ro1 = BeadsCodeGraphStore::open_readonly(&ws).unwrap().unwrap();
+    assert!(ro1.status(None, &[]).unwrap().partial_coverage);
+
+    // 2. Full root run establishes complete global coverage (`partial_coverage = false`).
+    let web_mtime_secs = fs::metadata(ws.join("web/app.ts"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let root_run = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_clock(Arc::new(move || web_mtime_secs.saturating_mul(1_000)))
+        .index()
+        .unwrap();
+    assert!(!root_run.partial_coverage);
+    assert!(!store.status(None, &[]).unwrap().partial_coverage);
+    assert_eq!(store.files().unwrap().len(), 3);
+
+    // 3. Delete `src/drop_me.rs` and apply a same-second, same-size edit to `web/app.ts`; run a
+    //    non-root `subpath = "src"` index at +10s:
+    //    - prunes `src/drop_me.rs` strictly inside `src/`,
+    //    - preserves `web/app.ts`,
+    //    - marks global status partial (`partial_coverage = true`), and
+    //    - does NOT advance `web/app.ts`'s racy-clean mtime cutoff!
+    fs::remove_file(ws.join("src/drop_me.rs")).unwrap();
+    write_workspace_file(&ws, "web/app.ts", "export function betaa_web() {}\n");
+
+    let later_ms = web_mtime_secs.saturating_add(10).saturating_mul(1_000);
+    let sub_run2 = BeadsCodeGraphIndexer::new(
+        store.clone(),
+        CodeGraphConfig::default().with_subpath("src"),
+    )
+    .unwrap()
+    .with_clock(Arc::new(move || later_ms))
+    .index()
+    .unwrap();
+    assert_eq!(sub_run2.files_removed, 1);
+    assert!(sub_run2.partial_coverage);
+    assert!(store.file("src/drop_me.rs").unwrap().is_none());
+    assert!(store.file("web/app.ts").unwrap().is_some());
+    assert!(store.status(None, &[]).unwrap().partial_coverage);
+
+    // 4. Subsequent root run detects the same-second edit in `web/app.ts` and restores global
+    //    complete coverage (`partial_coverage = false`).
+    let root_run2 = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .with_clock(Arc::new(move || later_ms.saturating_add(5_000)))
+        .index()
+        .unwrap();
+    assert!(!root_run2.partial_coverage);
+    assert!(!store.status(None, &[]).unwrap().partial_coverage);
+    let web_syms = store.symbols_for_file("web/app.ts").unwrap();
+    assert_eq!(web_syms.len(), 1);
+    assert_eq!(web_syms[0].name, "betaa_web");
 }

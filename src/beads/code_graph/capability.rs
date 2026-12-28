@@ -6,12 +6,15 @@ use oms_contracts::{CapabilitySpec, FsConstraints, RelativeResourcePath, Resourc
 use oms_sdk::SdkError;
 
 use crate::beads::{
-    code_graph::{CodeGraphMode, DEFAULT_MAX_FILE_BYTES, HARD_MAX_FILE_BYTES},
+    code_graph::{
+        CodeGraphMode, DEFAULT_MAX_FILE_BYTES, HARD_MAX_FILE_BYTES,
+        MIN_CODE_GRAPH_WRITE_BUDGET_BYTES,
+    },
     repository::BEADS_DIR_NAME,
     tool::BEADS_WORKSPACE_ROOT_HANDLE,
 };
 
-/// Effective filesystem read bounds authorized by the caller's granted capabilities.
+/// Effective filesystem read and write bounds authorized by the caller's granted capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthorizedIndexCapabilities {
     /// Maximum bytes allowed to be read from any single source file.
@@ -20,6 +23,8 @@ pub(crate) struct AuthorizedIndexCapabilities {
     pub(crate) allowed_extensions: Vec<String>,
     /// Whether subdirectories beneath the requested subpath are readable.
     pub(crate) allow_subdirectories: bool,
+    /// Maximum total write bytes authorized for `.beads` sinks (`None` = unbounded grant).
+    pub(crate) effective_max_write_bytes: Option<u64>,
 }
 
 /// Validate `granted_capabilities` fail-closed (`R13`) for `beads` `op: "index"`.
@@ -30,8 +35,10 @@ pub(crate) struct AuthorizedIndexCapabilities {
 ///   `subpath` covers the requested scope and whose `FsConstraints` permit the requested read
 ///   budget and traversal depth.
 /// - Mutating sub-modes (`incremental`, `full`) additionally require a matching
-///   [`CapabilitySpec::FsWrite`] on `workspace-root` covering `.beads` with non-zero write
-///   budget. Read-only sub-modes (`status`, `query`) require only `FsRead`.
+///   [`CapabilitySpec::FsWrite`] on `workspace-root` covering `.beads` whose `max_write_bytes`
+///   is either unbounded (`None`) or at least [`MIN_CODE_GRAPH_WRITE_BUDGET_BYTES`] (`256 KiB`),
+///   and actual SQLite/WAL/SHM/`.gitignore` write sinks are metered against that budget at runtime.
+///   Read-only sub-modes (`status`, `query`) require only `FsRead`.
 pub(crate) fn authorize_index_capabilities(
     granted: &[CapabilitySpec],
     mode: CodeGraphMode,
@@ -48,7 +55,7 @@ pub(crate) fn authorize_index_capabilities(
     let req_read_path = requested_subpath
         .cloned()
         .unwrap_or_else(RelativeResourcePath::root);
-    let read_grant = select_matching_fs_read(
+    let mut read_grant = select_matching_fs_read(
         granted,
         mode,
         &req_read_path,
@@ -56,11 +63,8 @@ pub(crate) fn authorize_index_capabilities(
         requested_max_depth,
     )?;
 
-    if mode.requires_write() && !has_matching_beads_fs_write(granted) {
-        return Err(SdkError::CapabilityDenied(
-            "beads `index` updates require granted `FsWrite` capability on `workspace-root` covering `.beads`"
-                .into(),
-        ));
+    if mode.requires_write() {
+        read_grant.effective_max_write_bytes = select_matching_beads_fs_write(granted)?;
     }
 
     Ok(read_grant)
@@ -227,26 +231,68 @@ fn select_matching_fs_read(
         effective_max_file_bytes,
         allowed_extensions,
         allow_subdirectories,
+        effective_max_write_bytes: None,
     })
 }
 
-fn has_matching_beads_fs_write(granted: &[CapabilitySpec]) -> bool {
-    let Ok(beads_path) = RelativeResourcePath::parse(BEADS_DIR_NAME) else {
-        return false;
-    };
-    granted.iter().any(|capability| {
+fn select_matching_beads_fs_write(granted: &[CapabilitySpec]) -> Result<Option<u64>, SdkError> {
+    let beads_path = RelativeResourcePath::parse(BEADS_DIR_NAME).map_err(|err| {
+        SdkError::Internal(format!("invalid static beads directory subpath: {err}"))
+    })?;
+
+    let mut found_covering_grant = false;
+    let mut best_limit: Option<u64> = Some(0);
+    let mut best_is_unbounded = false;
+
+    for capability in granted {
         let CapabilitySpec::FsWrite {
             root_handle,
             subpath,
             max_write_bytes,
         } = capability
         else {
-            return false;
+            continue;
         };
-        root_handle.as_str() == BEADS_WORKSPACE_ROOT_HANDLE
-            && subpath_covers(subpath.as_ref(), &beads_path)
-            && *max_write_bytes != Some(0)
-    })
+        if root_handle.as_str() != BEADS_WORKSPACE_ROOT_HANDLE
+            || !subpath_covers(subpath.as_ref(), &beads_path)
+        {
+            continue;
+        }
+        found_covering_grant = true;
+        match max_write_bytes {
+            None => {
+                best_is_unbounded = true;
+                best_limit = None;
+            }
+            Some(limit) if !best_is_unbounded => {
+                let current = best_limit.unwrap_or(0);
+                if *limit > current {
+                    best_limit = Some(*limit);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    if !found_covering_grant {
+        return Err(SdkError::CapabilityDenied(
+            "beads `index` updates require granted `FsWrite` capability on `workspace-root` covering `.beads`"
+                .into(),
+        ));
+    }
+
+    if best_is_unbounded {
+        return Ok(None);
+    }
+
+    let limit = best_limit.unwrap_or(0);
+    if limit < MIN_CODE_GRAPH_WRITE_BUDGET_BYTES {
+        return Err(SdkError::CapabilityDenied(format!(
+            "beads `index` updates require `FsWrite.max_write_bytes` >= {MIN_CODE_GRAPH_WRITE_BUDGET_BYTES} bytes for SQLite snapshot writes, lockfile, and `.gitignore` (granted {limit} bytes)"
+        )));
+    }
+
+    Ok(Some(limit))
 }
 
 fn subpath_covers(

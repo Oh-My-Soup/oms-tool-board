@@ -1,18 +1,24 @@
 //! Incremental, confined workspace code-graph SQLite index for native Beads.
 //!
-//! Traverses workspace source trees strictly through [`oms_platform_fs_safe::ConfinedRoot`] and
-//! [`oms_platform_fs_safe::walk_confined`] without ever following symlinks, extracts file hashes,
-//! language tags, symbols, and import/module edges under hard pre-allocation caps (`CS-37`), and
-//! persists them into a hardened SQLite WAL database (`.beads/oms-graph.sqlite`) opened with
-//! `SQLITE_OPEN_NOFOLLOW` and verified parent-directory canonicalization.
+//! Traverses workspace source trees strictly through [`oms_platform_fs_safe::ConfinedRoot`]
+//! without ever following symlinks, extracts file hashes, language tags, symbols, and
+//! import/module edges under hard pre-allocation caps (`CS-37`), stages runs into isolated
+//! generation tables, and persists `.beads/oms-graph.sqlite` strictly through handle-confined
+//! atomic writes (`Connection::open_in_memory()` + `rusqlite::serialize` + `ConfinedRoot`) with
+//! zero ambient SQLite/WAL/SHM pathname opens and exact `FsWrite` byte-budget metering.
 
 mod capability;
 mod error;
 mod extract;
 mod indexer;
+mod provenance;
 mod query;
+mod query_exec;
+mod schema;
+mod staging;
 mod store;
 mod tool_op;
+mod walk;
 
 use std::collections::BTreeMap;
 
@@ -34,7 +40,11 @@ pub use self::{
 pub const CODE_GRAPH_DATABASE_FILE: &str = "oms-graph.sqlite";
 
 /// Current SQLite schema `PRAGMA user_version` for [`BeadsCodeGraphStore`].
-pub const CODE_GRAPH_SCHEMA_VERSION: i64 = 1;
+pub const CODE_GRAPH_SCHEMA_VERSION: i64 = 2;
+
+/// Minimum defensible `FsWrite.max_write_bytes` grant required before initializing or mutating
+/// the SQLite WAL code-graph database, WAL/SHM sidecars, and `.beads/.gitignore` (`256 KiB`).
+pub const MIN_CODE_GRAPH_WRITE_BUDGET_BYTES: u64 = 256 * 1024;
 
 /// Default maximum workspace files indexed in a single run.
 pub const DEFAULT_MAX_FILES: usize = 20_000;

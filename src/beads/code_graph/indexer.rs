@@ -1,41 +1,51 @@
-//! Confined incremental workspace indexer for [`BeadsCodeGraphStore`].
+//! Confined, cancellable, incrementally fingerprinted workspace indexer for
+//! [`BeadsCodeGraphStore`].
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use oms_platform_fs_safe::{
-    ConfinedRoot, EntryKind, FsSafeError, WalkConfig, WalkEntry, WalkProblemReason, glob_match,
-    walk_confined_from,
-};
-use oms_sdk::sanitize_terminal_text;
+use oms_platform_fs_safe::FsSafeError;
+use oms_sdk::{CancelSignal, sanitize_terminal_text};
 use sha2::{Digest, Sha256};
 
-use crate::beads::{
-    code_graph::{
-        BeadsCodeGraphStore, CodeGraphChangeKind, CodeGraphConfig, CodeGraphError,
-        CodeGraphIndexReport, CodeGraphMode, HARD_MAX_FILES, INDEX_BATCH_SIZE, MAX_REPORT_WARNINGS,
-        capability::path_matches_allowed_extensions,
-        extract::{extract_symbols_and_edges, language_for_path, sanitize_path_display},
-        store::{
-            FileRefreshRecord, FileWriteRecord, IndexBatchUpdate, RunCompletion, checked_add_usize,
+use crate::{
+    beads::{
+        code_graph::{
+            BeadsCodeGraphStore, CodeGraphChangeKind, CodeGraphConfig, CodeGraphError,
+            CodeGraphIndexReport, CodeGraphMode, INDEX_BATCH_SIZE, MAX_REPORT_WARNINGS,
+            extract::{
+                extract_symbols_and_edges_cancellable, language_for_path, sanitize_path_display,
+            },
+            schema::{
+                META_LAST_INDEXED_UNIX_SECS, compute_config_fingerprint,
+                compute_extraction_fingerprint,
+            },
+            store::{
+                FileRefreshRecord, FileWriteRecord, IndexBatchUpdate, RunBeginMeta, RunCompletion,
+                RunPromotionMeta, checked_add_usize,
+            },
+            walk::discover_files_cancellable,
         },
+        timestamp::{format_unix_ms_iso, now_unix_ms},
     },
-    repository::BEADS_DIR_NAME,
-    timestamp::{format_unix_ms_iso, now_unix_ms},
+    database::WriteBudgetMeter,
 };
 
 /// Injectable UTC millisecond clock for deterministic incremental indexing tests.
 pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Maximum entries requested from `walk_confined_from` to bound memory on directory-heavy trees.
-const MAX_WALK_ENTRY_CEILING: usize = 100_000;
+/// Refresh active run heartbeats every `10s` (well below the `30s` stale-run expiry) so long
+/// discovery passes and large 200-file extraction chunks never falsely expire.
+const HEARTBEAT_REFRESH_INTERVAL_MS: u64 = 10_000;
 
-/// Incremental workspace code-graph indexer backed by [`ConfinedRoot`] + [`walk_confined_from`]
-/// and [`BeadsCodeGraphStore`].
+/// Incremental workspace code-graph indexer backed by a held [`oms_platform_fs_safe::ConfinedRoot`]
+/// handle and [`BeadsCodeGraphStore`].
 #[derive(Clone)]
 pub struct BeadsCodeGraphIndexer {
     store: BeadsCodeGraphStore,
     config: CodeGraphConfig,
     allowed_extensions: Vec<String>,
+    max_write_bytes: Option<u64>,
+    cancel: CancelSignal,
     clock: ClockFn,
 }
 
@@ -60,6 +70,8 @@ impl BeadsCodeGraphIndexer {
             store,
             config,
             allowed_extensions: Vec::new(),
+            max_write_bytes: None,
+            cancel: CancelSignal::never(),
             clock: Arc::new(now_unix_ms),
         })
     }
@@ -76,6 +88,19 @@ impl BeadsCodeGraphIndexer {
         self
     }
 
+    /// Attach a cooperative [`CancelSignal`] polled during traversal, extraction, batching, and
+    /// atomic promotion.
+    pub fn with_cancel_signal(mut self, cancel: CancelSignal) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Enforce an optional total write-byte budget across SQLite pages, WAL, SHM, and `.gitignore`.
+    pub const fn with_max_write_bytes(mut self, max_write_bytes: Option<u64>) -> Self {
+        self.max_write_bytes = max_write_bytes;
+        self
+    }
+
     /// Access the underlying [`BeadsCodeGraphStore`].
     pub const fn store(&self) -> &BeadsCodeGraphStore {
         &self.store
@@ -87,30 +112,63 @@ impl BeadsCodeGraphIndexer {
     }
 
     /// Run a confined incremental (or forced full) code-graph indexing pass over the workspace.
+    ///
+    /// All mutations are written into run-specific staging tables and promoted into live tables
+    /// in a single atomic transaction only upon full completion; failures or cancellation abort
+    /// cleanly and discard all staged rows without exposing mixed generations.
     pub fn index(&self) -> Result<CodeGraphIndexReport, CodeGraphError> {
+        self.check_cancelled()?;
         self.config.validate()?;
         let subpath = self.config.normalized_subpath()?;
+        let subpath_str = subpath
+            .as_ref()
+            .map(oms_contracts::RelativeResourcePath::as_str);
+        let extraction_fingerprint = compute_extraction_fingerprint(&self.config);
+        let config_fingerprint = compute_config_fingerprint(&self.config, &self.allowed_extensions);
+
         let run_id = generate_run_id()?;
         let started_ms = (self.clock)();
         let started_unix_secs = started_ms / 1_000;
         let started_at = format_unix_ms_iso(started_ms);
-        let prev_indexed_unix_secs = self
+        let global_last_indexed_unix_secs = self
             .store
-            .meta("last_indexed_unix_secs")?
+            .meta(META_LAST_INDEXED_UNIX_SECS)?
             .and_then(|raw| raw.parse::<u64>().ok())
             .unwrap_or(0);
 
-        let _abandoned = self.store.begin_run(&run_id, &started_at)?;
+        let mut budget = self.store.new_write_budget_meter(self.max_write_bytes);
+        let _abandoned = self.store.begin_run(
+            &RunBeginMeta {
+                run_id: &run_id,
+                started_at: &started_at,
+                scope_subpath: subpath_str,
+                extraction_fingerprint: &extraction_fingerprint,
+                config_fingerprint: &config_fingerprint,
+            },
+            &self.cancel,
+            &mut budget,
+        )?;
 
-        let mut counters = IndexCounters::default();
+        let mut counters = IndexCounters {
+            // Non-root runs never cover the entire workspace and must never be reported globally
+            // complete.
+            partial_coverage: subpath_str.is_some(),
+            ..IndexCounters::default()
+        };
+        let mut heartbeat = HeartbeatTracker::new(started_ms);
+
         let outcome = self.execute_index_body(
-            &run_id,
-            subpath
-                .as_ref()
-                .map(oms_contracts::RelativeResourcePath::as_str),
-            prev_indexed_unix_secs,
-            started_unix_secs,
+            &RunExecContext {
+                run_id: &run_id,
+                subpath: subpath_str,
+                extraction_fingerprint: &extraction_fingerprint,
+                config_fingerprint: &config_fingerprint,
+                global_last_indexed_unix_secs,
+                started_unix_secs,
+            },
             &mut counters,
+            &mut heartbeat,
+            &mut budget,
         );
 
         match outcome {
@@ -151,7 +209,15 @@ impl BeadsCodeGraphIndexer {
                     files_skipped_hash: counters.files_skipped_hash,
                     partial_coverage: counters.partial_coverage,
                 };
-                if let Err(abort_err) = self.store.abort_run(&abort_info) {
+                if let Err(abort_err) = self.store.abort_run(&abort_info, &mut budget) {
+                    if matches!(
+                        error,
+                        CodeGraphError::Cancelled
+                            | CodeGraphError::SymlinkRejected(_)
+                            | CodeGraphError::WriteBudgetExceeded { .. }
+                    ) {
+                        return Err(error);
+                    }
                     return Err(CodeGraphError::InvalidConfig(format!(
                         "{error}; additionally failed to abort run: {abort_err}"
                     )));
@@ -163,45 +229,89 @@ impl BeadsCodeGraphIndexer {
 
     fn execute_index_body(
         &self,
-        run_id: &str,
-        subpath: Option<&str>,
-        prev_indexed_unix_secs: u64,
-        started_unix_secs: u64,
+        ctx: &RunExecContext<'_>,
         counters: &mut IndexCounters,
+        heartbeat: &mut HeartbeatTracker,
+        budget: &mut WriteBudgetMeter,
     ) -> Result<String, CodeGraphError> {
-        let confined =
-            ConfinedRoot::open(self.store.canonical_root()).map_err(|err| match err {
-                FsSafeError::NotFound { .. } => {
-                    CodeGraphError::WorkspaceNotFound(self.store.root().to_path_buf())
-                }
-                FsSafeError::SymlinkBlocked { path } => CodeGraphError::SymlinkRejected(format!(
-                    "refusing symlinked path `{path}` during confined indexing"
-                )),
-                other => CodeGraphError::FsSafe(other),
-            })?;
+        self.check_cancelled()?;
+        self.store.verify_confinement()?;
+        // Reuse the store's pinned `ConfinedRoot` directory handle instead of re-opening by
+        // ambient pathname.
+        let confined = self.store.confined_root();
 
-        let discovery = self.discover_files(&confined, subpath, counters)?;
+        let discovery = {
+            let store_ref = &self.store;
+            let clock_ref = &self.clock;
+            let cancel_ref = &self.cancel;
+            let run_id = ctx.run_id;
+            let mut beat =
+                || heartbeat.maybe_refresh(store_ref, run_id, clock_ref, cancel_ref, budget);
+            discover_files_cancellable(
+                confined,
+                &self.config,
+                &self.allowed_extensions,
+                ctx.subpath,
+                &self.cancel,
+                &mut beat,
+            )?
+        };
+
+        let scope_complete = discovery.scope_complete;
+        if !scope_complete {
+            counters.partial_coverage = true;
+        }
+        counters.symlinks_skipped = checked_add_usize(
+            counters.symlinks_skipped,
+            discovery.symlinks_skipped,
+            "symlinks_skipped",
+        )?;
+        for warning in discovery.warnings {
+            counters.push_warning(&warning);
+        }
+
         let existing_files = self.store.load_existing_file_index()?;
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let max_file_bytes_u64 = u64::try_from(self.config.max_file_bytes)
             .map_err(|_| CodeGraphError::ArithmeticOverflow("max_file_bytes"))?;
 
         for chunk in discovery.files.chunks(INDEX_BATCH_SIZE) {
+            self.check_cancelled()?;
             let mut writes: Vec<FileWriteRecord> = Vec::new();
             let mut refreshes: Vec<FileRefreshRecord> = Vec::new();
 
             for entry in chunk {
+                self.check_cancelled()?;
+                heartbeat.maybe_refresh(
+                    &self.store,
+                    ctx.run_id,
+                    &self.clock,
+                    &self.cancel,
+                    budget,
+                )?;
+
                 counters.files_scanned =
                     checked_add_usize(counters.files_scanned, 1, "files_scanned")?;
                 let existing = existing_files.get(&entry.rel_path);
                 let mtime_secs = entry.modified_unix_secs.unwrap_or(0);
                 let is_known_oversized = entry.byte_len > max_file_bytes_u64;
+                let fingerprint_matches = existing
+                    .is_some_and(|prev| prev.extraction_fingerprint == ctx.extraction_fingerprint);
 
-                // Fast path: racy-clean mtime + size match skips reading & hashing completely.
-                if !self.config.force_full {
+                // Fast path: racy-clean mtime + size + extraction fingerprint match skips reading
+                // & hashing completely. Per-file `indexed_unix_secs` combined with the global
+                // cutoff prevents non-root runs from masking same-second edits in untouched trees.
+                if !self.config.force_full && fingerprint_matches {
                     if let Some(prev) = existing {
-                        let mtime_racy_clean =
-                            mtime_secs > 0 && mtime_secs < prev_indexed_unix_secs;
+                        let effective_cutoff = if ctx.global_last_indexed_unix_secs == 0 {
+                            0
+                        } else if prev.indexed_unix_secs == 0 {
+                            ctx.global_last_indexed_unix_secs
+                        } else {
+                            prev.indexed_unix_secs
+                                .min(ctx.global_last_indexed_unix_secs)
+                        };
+                        let mtime_racy_clean = mtime_secs > 0 && mtime_secs < effective_cutoff;
                         if mtime_racy_clean
                             && prev.mtime_secs == mtime_secs
                             && prev.size_bytes == entry.byte_len
@@ -227,6 +337,7 @@ impl BeadsCodeGraphIndexer {
                         "files_skipped_oversized",
                     )?;
                     let needs_record = self.config.force_full
+                        || !fingerprint_matches
                         || existing.is_none_or(|prev| {
                             !prev.oversized
                                 || prev.content_hash.is_some()
@@ -249,8 +360,10 @@ impl BeadsCodeGraphIndexer {
                             content_hash: None,
                             size_bytes: entry.byte_len,
                             mtime_secs,
+                            indexed_unix_secs: ctx.started_unix_secs,
                             language,
                             indexed_at: format_unix_ms_iso((self.clock)()),
+                            extraction_fingerprint: ctx.extraction_fingerprint.to_owned(),
                             oversized: true,
                             symbols: Vec::new(),
                             edges: Vec::new(),
@@ -274,10 +387,7 @@ impl BeadsCodeGraphIndexer {
                         ));
                         continue;
                     }
-                    Err(FsSafeError::NotFound { .. }) => {
-                        // Disappeared concurrently; omit from `seen` so pruning cleans it up.
-                        continue;
-                    }
+                    Err(FsSafeError::NotFound { .. }) => continue,
                     Err(
                         FsSafeError::PermissionDenied { .. }
                         | FsSafeError::NotARegularFile { .. }
@@ -317,8 +427,10 @@ impl BeadsCodeGraphIndexer {
                         content_hash: None,
                         size_bytes: bounded.total_size_bytes,
                         mtime_secs,
+                        indexed_unix_secs: ctx.started_unix_secs,
                         language,
                         indexed_at: format_unix_ms_iso((self.clock)()),
+                        extraction_fingerprint: ctx.extraction_fingerprint.to_owned(),
                         oversized: true,
                         symbols: Vec::new(),
                         edges: Vec::new(),
@@ -333,8 +445,9 @@ impl BeadsCodeGraphIndexer {
                 let actual_size = u64::try_from(bounded.bytes.len())
                     .map_err(|_| CodeGraphError::ArithmeticOverflow("bounded.bytes.len"))?;
 
-                // Content-hash skip: mtime changed or racy, but content SHA-256 is identical.
-                if !self.config.force_full {
+                // Content-hash skip: mtime changed or racy, but content SHA-256 and extraction
+                // fingerprint are identical.
+                if !self.config.force_full && fingerprint_matches {
                     if let Some(prev) = existing {
                         if !prev.oversized
                             && prev.content_hash.as_deref() == Some(digest_hex.as_str())
@@ -344,11 +457,15 @@ impl BeadsCodeGraphIndexer {
                                 1,
                                 "files_skipped_hash",
                             )?;
-                            if prev.mtime_secs != mtime_secs || prev.size_bytes != actual_size {
+                            if prev.mtime_secs != mtime_secs
+                                || prev.size_bytes != actual_size
+                                || prev.indexed_unix_secs != ctx.started_unix_secs
+                            {
                                 refreshes.push(FileRefreshRecord {
                                     raw_path: entry.rel_path.clone(),
                                     size_bytes: actual_size,
                                     mtime_secs,
+                                    indexed_unix_secs: ctx.started_unix_secs,
                                 });
                             }
                             continue;
@@ -356,13 +473,14 @@ impl BeadsCodeGraphIndexer {
                     }
                 }
 
-                let extracted = extract_symbols_and_edges(
+                let extracted = extract_symbols_and_edges_cancellable(
                     &entry.rel_path,
                     &language,
                     &bounded.bytes,
                     self.config.max_symbols_per_file,
                     self.config.max_edges_per_file,
-                );
+                    &self.cancel,
+                )?;
                 counters.symbols_indexed = checked_add_usize(
                     counters.symbols_indexed,
                     extracted.symbols.len(),
@@ -389,8 +507,10 @@ impl BeadsCodeGraphIndexer {
                     content_hash: Some(digest_hex),
                     size_bytes: actual_size,
                     mtime_secs,
+                    indexed_unix_secs: ctx.started_unix_secs,
                     language,
                     indexed_at: format_unix_ms_iso((self.clock)()),
+                    extraction_fingerprint: ctx.extraction_fingerprint.to_owned(),
                     oversized: false,
                     symbols: extracted.symbols,
                     edges: extracted.edges,
@@ -399,60 +519,86 @@ impl BeadsCodeGraphIndexer {
                 });
             }
 
-            let heartbeat = format_unix_ms_iso((self.clock)());
-            let changed_total = checked_add_usize(
-                counters.files_added,
-                counters.files_changed,
-                "changed_total",
-            )?;
-            self.store.record_batch(&IndexBatchUpdate {
-                run_id,
-                heartbeat_at: &heartbeat,
-                files_scanned: counters.files_scanned,
-                files_changed: changed_total,
-                files_removed: counters.files_removed,
-                files_skipped_mtime: counters.files_skipped_mtime,
-                files_skipped_hash: counters.files_skipped_hash,
-                partial_coverage: counters.partial_coverage,
-                writes: &writes,
-                refreshes: &refreshes,
-                removed_paths: &[],
-            })?;
-        }
-
-        // Prune deleted files strictly within the walked scope when coverage is complete.
-        if !counters.partial_coverage {
-            let removed_paths: Vec<String> = existing_files
-                .keys()
-                .filter(|path| path_in_scope(path, subpath) && !seen.contains(*path))
-                .cloned()
-                .collect();
-
-            for chunk in removed_paths.chunks(INDEX_BATCH_SIZE) {
-                counters.files_removed =
-                    checked_add_usize(counters.files_removed, chunk.len(), "files_removed")?;
-                let heartbeat = format_unix_ms_iso((self.clock)());
+            if !writes.is_empty() || !refreshes.is_empty() {
+                let now_ms = (self.clock)();
+                let heartbeat_iso = format_unix_ms_iso(now_ms);
                 let changed_total = checked_add_usize(
                     counters.files_added,
                     counters.files_changed,
                     "changed_total",
                 )?;
-                self.store.record_batch(&IndexBatchUpdate {
-                    run_id,
-                    heartbeat_at: &heartbeat,
-                    files_scanned: counters.files_scanned,
-                    files_changed: changed_total,
-                    files_removed: counters.files_removed,
-                    files_skipped_mtime: counters.files_skipped_mtime,
-                    files_skipped_hash: counters.files_skipped_hash,
-                    partial_coverage: counters.partial_coverage,
-                    writes: &[],
-                    refreshes: &[],
-                    removed_paths: chunk,
-                })?;
+                self.store.stage_batch(
+                    &IndexBatchUpdate {
+                        run_id: ctx.run_id,
+                        heartbeat_at: &heartbeat_iso,
+                        files_scanned: counters.files_scanned,
+                        files_changed: changed_total,
+                        files_removed: counters.files_removed,
+                        files_skipped_mtime: counters.files_skipped_mtime,
+                        files_skipped_hash: counters.files_skipped_hash,
+                        partial_coverage: counters.partial_coverage,
+                        writes: &writes,
+                        refreshes: &refreshes,
+                        removed_paths: &[],
+                    },
+                    &self.cancel,
+                    budget,
+                )?;
+                heartbeat.mark_refreshed(now_ms);
+            } else {
+                heartbeat.maybe_refresh(
+                    &self.store,
+                    ctx.run_id,
+                    &self.clock,
+                    &self.cancel,
+                    budget,
+                )?;
             }
         }
 
+        // Prune deleted files strictly within the walked scope whenever that scope itself was
+        // completely covered (even on a non-root run, pruning never touches files outside
+        // `ctx.subpath`).
+        if scope_complete {
+            let removed_paths: Vec<String> = existing_files
+                .keys()
+                .filter(|path| path_in_scope(path, ctx.subpath) && !seen.contains(*path))
+                .cloned()
+                .collect();
+
+            for chunk in removed_paths.chunks(INDEX_BATCH_SIZE) {
+                self.check_cancelled()?;
+                counters.files_removed =
+                    checked_add_usize(counters.files_removed, chunk.len(), "files_removed")?;
+                let now_ms = (self.clock)();
+                let heartbeat_iso = format_unix_ms_iso(now_ms);
+                let changed_total = checked_add_usize(
+                    counters.files_added,
+                    counters.files_changed,
+                    "changed_total",
+                )?;
+                self.store.stage_batch(
+                    &IndexBatchUpdate {
+                        run_id: ctx.run_id,
+                        heartbeat_at: &heartbeat_iso,
+                        files_scanned: counters.files_scanned,
+                        files_changed: changed_total,
+                        files_removed: counters.files_removed,
+                        files_skipped_mtime: counters.files_skipped_mtime,
+                        files_skipped_hash: counters.files_skipped_hash,
+                        partial_coverage: counters.partial_coverage,
+                        writes: &[],
+                        refreshes: &[],
+                        removed_paths: chunk,
+                    },
+                    &self.cancel,
+                    budget,
+                )?;
+                heartbeat.mark_refreshed(now_ms);
+            }
+        }
+
+        self.check_cancelled()?;
         let finished_ms = (self.clock)();
         let finished_at = format_unix_ms_iso(finished_ms);
         let changed_total = checked_add_usize(
@@ -460,9 +606,9 @@ impl BeadsCodeGraphIndexer {
             counters.files_changed,
             "changed_total",
         )?;
-        self.store.finish_run(
+        self.store.promote_and_finish_run(
             &RunCompletion {
-                run_id,
+                run_id: ctx.run_id,
                 finished_at: &finished_at,
                 files_scanned: counters.files_scanned,
                 files_changed: changed_total,
@@ -471,151 +617,67 @@ impl BeadsCodeGraphIndexer {
                 files_skipped_hash: counters.files_skipped_hash,
                 partial_coverage: counters.partial_coverage,
             },
-            started_unix_secs,
+            &RunPromotionMeta {
+                started_unix_secs: ctx.started_unix_secs,
+                scope_subpath: ctx.subpath,
+                extraction_fingerprint: ctx.extraction_fingerprint,
+                config_fingerprint: ctx.config_fingerprint,
+            },
+            &self.cancel,
+            budget,
         )?;
 
         Ok(finished_at)
     }
 
-    fn discover_files(
-        &self,
-        confined: &ConfinedRoot,
-        subpath: Option<&str>,
-        counters: &mut IndexCounters,
-    ) -> Result<DiscoveryResult, CodeGraphError> {
-        let has_caller_filters = self
-            .config
-            .include_patterns
-            .iter()
-            .any(|pattern| !pattern.trim().is_empty())
-            || self
-                .config
-                .exclude_patterns
-                .iter()
-                .any(|pattern| !pattern.trim().is_empty());
-        if has_caller_filters {
-            counters.partial_coverage = true;
+    fn check_cancelled(&self) -> Result<(), CodeGraphError> {
+        if self.cancel.is_cancelled() {
+            return Err(CodeGraphError::Cancelled);
         }
-
-        let mut exclude_patterns: Vec<String> = self
-            .config
-            .exclude_patterns
-            .iter()
-            .map(|pattern| pattern.trim())
-            .filter(|pattern| !pattern.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        for mandatory in [BEADS_DIR_NAME, ".beads/**", ".git", ".git/**"] {
-            if !exclude_patterns
-                .iter()
-                .any(|existing| existing == mandatory)
-            {
-                exclude_patterns.push(mandatory.to_owned());
-            }
-        }
-
-        let walk_entry_budget = self
-            .config
-            .max_files
-            .checked_mul(4)
-            .and_then(|value| value.checked_add(64))
-            .unwrap_or(HARD_MAX_FILES.saturating_mul(2))
-            .clamp(64, MAX_WALK_ENTRY_CEILING);
-
-        let walk_cfg = WalkConfig {
-            max_depth: self.config.max_depth,
-            max_entries: walk_entry_budget,
-            follow_symlinks: false,
-            include_hidden: self.config.include_hidden,
-            exclude_patterns,
-            respect_gitignore_names: self.config.respect_gitignore,
-        };
-
-        let start_rel = subpath.unwrap_or("");
-        let report =
-            walk_confined_from(confined, start_rel, &walk_cfg).map_err(|err| match err {
-                FsSafeError::SymlinkBlocked { path } => CodeGraphError::SymlinkRejected(format!(
-                    "refusing symlinked walk root `{path}`"
-                )),
-                other => CodeGraphError::FsSafe(other),
-            })?;
-
-        if report.truncated {
-            counters.partial_coverage = true;
-        }
-        for problem in &report.problems {
-            match problem.reason {
-                WalkProblemReason::SymlinkBlocked => {
-                    counters.symlinks_skipped =
-                        checked_add_usize(counters.symlinks_skipped, 1, "symlinks_skipped")?;
-                    counters.push_warning(&format!(
-                        "blocked symlink traversal at `{}`",
-                        sanitize_path_display(&problem.rel_path)
-                    ));
-                }
-                WalkProblemReason::PermissionDenied | WalkProblemReason::UnreadableDirectory => {
-                    counters.partial_coverage = true;
-                    counters.push_warning(&format!(
-                        "skipped unreadable directory `{}`",
-                        sanitize_path_display(&problem.rel_path)
-                    ));
-                }
-                WalkProblemReason::GitignoreTruncated
-                | WalkProblemReason::GitignoreInvalidUtf8
-                | WalkProblemReason::GitignoreUnreadable
-                | WalkProblemReason::GitignoreRuleLimitExceeded
-                | WalkProblemReason::GitignoreInvalidRule => {}
-            }
-        }
-        if report.omitted_problems > 0 {
-            counters.partial_coverage = true;
-            counters.push_warning(&format!(
-                "omitted {} additional non-fatal walk problem(s)",
-                report.omitted_problems
-            ));
-        }
-
-        let mut files: Vec<WalkEntry> = Vec::new();
-        for entry in report.entries {
-            if is_beads_internal_path(&entry.rel_path) {
-                continue;
-            }
-            match entry.file_type {
-                EntryKind::Symlink => {
-                    counters.symlinks_skipped =
-                        checked_add_usize(counters.symlinks_skipped, 1, "symlinks_skipped")?;
-                    counters.push_warning(&format!(
-                        "skipped symlink `{}`",
-                        sanitize_path_display(&entry.rel_path)
-                    ));
-                }
-                EntryKind::File => {
-                    if !matches_include_patterns(&entry.rel_path, &self.config.include_patterns) {
-                        counters.partial_coverage = true;
-                        continue;
-                    }
-                    if !path_matches_allowed_extensions(&entry.rel_path, &self.allowed_extensions) {
-                        counters.partial_coverage = true;
-                        continue;
-                    }
-                    files.push(entry);
-                }
-                EntryKind::Directory | EntryKind::Other => {}
-            }
-        }
-
-        files.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
-        if files.len() > self.config.max_files {
-            files.truncate(self.config.max_files);
-            counters.partial_coverage = true;
-        }
-
-        Ok(DiscoveryResult { files })
+        Ok(())
     }
 }
 
-struct DiscoveryResult {
-    files: Vec<WalkEntry>,
+struct RunExecContext<'a> {
+    run_id: &'a str,
+    subpath: Option<&'a str>,
+    extraction_fingerprint: &'a str,
+    config_fingerprint: &'a str,
+    global_last_indexed_unix_secs: u64,
+    started_unix_secs: u64,
+}
+
+struct HeartbeatTracker {
+    last_heartbeat_ms: u64,
+}
+
+impl HeartbeatTracker {
+    const fn new(started_ms: u64) -> Self {
+        Self {
+            last_heartbeat_ms: started_ms,
+        }
+    }
+
+    const fn mark_refreshed(&mut self, now_ms: u64) {
+        self.last_heartbeat_ms = now_ms;
+    }
+
+    fn maybe_refresh(
+        &mut self,
+        store: &BeadsCodeGraphStore,
+        run_id: &str,
+        clock: &ClockFn,
+        cancel: &CancelSignal,
+        budget: &mut WriteBudgetMeter,
+    ) -> Result<(), CodeGraphError> {
+        let now_ms = clock();
+        if now_ms.saturating_sub(self.last_heartbeat_ms) >= HEARTBEAT_REFRESH_INTERVAL_MS {
+            let iso = format_unix_ms_iso(now_ms);
+            store.touch_heartbeat(run_id, &iso, cancel, budget)?;
+            self.last_heartbeat_ms = now_ms;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -650,16 +712,9 @@ fn generate_run_id() -> Result<String, CodeGraphError> {
     Ok(hex::encode(bytes))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(digest)
-}
-
-fn is_beads_internal_path(rel_path: &str) -> bool {
-    rel_path == BEADS_DIR_NAME
-        || rel_path
-            .strip_prefix(BEADS_DIR_NAME)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn path_in_scope(rel_path: &str, subpath: Option<&str>) -> bool {
@@ -672,22 +727,4 @@ fn path_in_scope(rel_path: &str, subpath: Option<&str>) -> bool {
                     .is_some_and(|rest| rest.starts_with('/'))
         }
     }
-}
-
-fn matches_include_patterns(rel_path: &str, include_patterns: &[String]) -> bool {
-    let mut has_active_pattern = false;
-    let basename = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    for raw in include_patterns {
-        let pattern = raw.trim();
-        if pattern.is_empty() {
-            continue;
-        }
-        has_active_pattern = true;
-        if glob_match(pattern, rel_path)
-            || (!pattern.contains('/') && glob_match(pattern, basename))
-        {
-            return true;
-        }
-    }
-    !has_active_pattern
 }

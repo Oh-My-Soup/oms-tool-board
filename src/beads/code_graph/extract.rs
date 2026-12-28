@@ -6,14 +6,19 @@
 
 use std::path::Path;
 
-use oms_sdk::sanitize_terminal_text;
+use oms_sdk::{CancelSignal, sanitize_terminal_text};
 
 use crate::beads::code_graph::{
-    CodeGraphEdgeKind, CodeGraphSymbolKind, MAX_IMPORT_TARGET_BYTES, MAX_SYMBOL_NAME_BYTES,
+    CodeGraphEdgeKind, CodeGraphError, CodeGraphSymbolKind, MAX_IMPORT_TARGET_BYTES,
+    MAX_SYMBOL_NAME_BYTES,
 };
+
+/// Monotonic extractor algorithm version folded into per-file extraction fingerprints.
+pub(crate) const CODE_GRAPH_EXTRACTOR_VERSION: u32 = 2;
 
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 256;
+const EXTRACT_CANCEL_CHECK_STRIDE: usize = 256;
 
 /// Extracted symbol prior to database persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,23 +102,28 @@ pub(crate) fn language_for_path(rel_path: &str) -> String {
     }
 }
 
-/// Extract symbols and import/module edges from a source file within strict per-file caps.
-pub(crate) fn extract_symbols_and_edges(
+/// Extract symbols and import/module edges from a source file within strict per-file caps,
+/// polling `cancel` every [`EXTRACT_CANCEL_CHECK_STRIDE`] lines so large files abort cleanly.
+pub(crate) fn extract_symbols_and_edges_cancellable(
     rel_path: &str,
     language: &str,
     bytes: &[u8],
     max_symbols: usize,
     max_edges: usize,
-) -> ExtractedCodeGraph {
+    cancel: &CancelSignal,
+) -> Result<ExtractedCodeGraph, CodeGraphError> {
+    if cancel.is_cancelled() {
+        return Err(CodeGraphError::Cancelled);
+    }
     let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
     if bytes
         .get(..probe_len)
         .is_some_and(|prefix| prefix.contains(&0))
     {
-        return ExtractedCodeGraph::default();
+        return Ok(ExtractedCodeGraph::default());
     }
     let Ok(source) = std::str::from_utf8(bytes) else {
-        return ExtractedCodeGraph::default();
+        return Ok(ExtractedCodeGraph::default());
     };
 
     let mut out = ExtractedCodeGraph::default();
@@ -125,16 +135,18 @@ pub(crate) fn extract_symbols_and_edges(
     };
 
     match language {
-        "rust" => extract_rust(source, &mut collector),
-        "typescript" | "javascript" => extract_ts_js(source, &mut collector),
-        "python" => extract_python(source, &mut collector),
-        "go" => extract_go(source, &mut collector),
-        "c" | "cpp" => extract_c_cpp(source, &mut collector),
-        "java" | "kotlin" | "csharp" | "swift" => extract_jvm_or_c_family(source, &mut collector),
+        "rust" => extract_rust(source, &mut collector, cancel)?,
+        "typescript" | "javascript" => extract_ts_js(source, &mut collector, cancel)?,
+        "python" => extract_python(source, &mut collector, cancel)?,
+        "go" => extract_go(source, &mut collector, cancel)?,
+        "c" | "cpp" => extract_c_cpp(source, &mut collector, cancel)?,
+        "java" | "kotlin" | "csharp" | "swift" => {
+            extract_jvm_or_c_family(source, &mut collector, cancel)?;
+        }
         _ => {}
     }
 
-    out
+    Ok(out)
 }
 
 struct Collector<'a> {
@@ -200,11 +212,23 @@ impl Collector<'_> {
     }
 }
 
-fn extract_rust(source: &str, collector: &mut Collector<'_>) {
+fn check_extract_cancel(idx: usize, cancel: &CancelSignal) -> Result<(), CodeGraphError> {
+    if idx.is_multiple_of(EXTRACT_CANCEL_CHECK_STRIDE) && cancel.is_cancelled() {
+        return Err(CodeGraphError::Cancelled);
+    }
+    Ok(())
+}
+
+fn extract_rust(
+    source: &str,
+    collector: &mut Collector<'_>,
+    cancel: &CancelSignal,
+) -> Result<(), CodeGraphError> {
     let mut in_block_comment = false;
     let mut pending_use: Option<(usize, String)> = None;
 
     for (idx, raw_line) in source.lines().enumerate() {
+        check_extract_cancel(idx, cancel)?;
         let line_no = idx.saturating_add(1);
         let stripped = strip_c_style_comments(raw_line, &mut in_block_comment);
         let trimmed = stripped.trim();
@@ -300,6 +324,7 @@ fn extract_rust(source: &str, collector: &mut Collector<'_>) {
             }
         }
     }
+    Ok(())
 }
 
 fn emit_rust_use_edges(use_expr: &str, line_no: usize, collector: &mut Collector<'_>) {
@@ -387,10 +412,15 @@ fn resolve_rust_mod_path(rel_path: &str, mod_name: &str) -> Option<String> {
     normalize_confined_posix(&candidate)
 }
 
-fn extract_ts_js(source: &str, collector: &mut Collector<'_>) {
+fn extract_ts_js(
+    source: &str,
+    collector: &mut Collector<'_>,
+    cancel: &CancelSignal,
+) -> Result<(), CodeGraphError> {
     let mut in_block_comment = false;
 
     for (idx, raw_line) in source.lines().enumerate() {
+        check_extract_cancel(idx, cancel)?;
         let line_no = idx.saturating_add(1);
         let stripped = strip_c_style_comments(raw_line, &mut in_block_comment);
         let trimmed = stripped.trim();
@@ -462,10 +492,16 @@ fn extract_ts_js(source: &str, collector: &mut Collector<'_>) {
             }
         }
     }
+    Ok(())
 }
 
-fn extract_python(source: &str, collector: &mut Collector<'_>) {
+fn extract_python(
+    source: &str,
+    collector: &mut Collector<'_>,
+    cancel: &CancelSignal,
+) -> Result<(), CodeGraphError> {
     for (idx, raw_line) in source.lines().enumerate() {
+        check_extract_cancel(idx, cancel)?;
         let line_no = idx.saturating_add(1);
         let code = raw_line
             .split_once('#')
@@ -520,13 +556,19 @@ fn extract_python(source: &str, collector: &mut Collector<'_>) {
             }
         }
     }
+    Ok(())
 }
 
-fn extract_go(source: &str, collector: &mut Collector<'_>) {
+fn extract_go(
+    source: &str,
+    collector: &mut Collector<'_>,
+    cancel: &CancelSignal,
+) -> Result<(), CodeGraphError> {
     let mut in_block_comment = false;
     let mut in_import_block = false;
 
     for (idx, raw_line) in source.lines().enumerate() {
+        check_extract_cancel(idx, cancel)?;
         let line_no = idx.saturating_add(1);
         let stripped = strip_c_style_comments(raw_line, &mut in_block_comment);
         let trimmed = stripped.trim();
@@ -589,6 +631,7 @@ fn extract_go(source: &str, collector: &mut Collector<'_>) {
             }
         }
     }
+    Ok(())
 }
 
 fn go_visibility(name: &str) -> &'static str {
@@ -599,10 +642,15 @@ fn go_visibility(name: &str) -> &'static str {
     }
 }
 
-fn extract_c_cpp(source: &str, collector: &mut Collector<'_>) {
+fn extract_c_cpp(
+    source: &str,
+    collector: &mut Collector<'_>,
+    cancel: &CancelSignal,
+) -> Result<(), CodeGraphError> {
     let mut in_block_comment = false;
 
     for (idx, raw_line) in source.lines().enumerate() {
+        check_extract_cancel(idx, cancel)?;
         let line_no = idx.saturating_add(1);
         let stripped = strip_c_style_comments(raw_line, &mut in_block_comment);
         let trimmed = stripped.trim();
@@ -658,12 +706,18 @@ fn extract_c_cpp(source: &str, collector: &mut Collector<'_>) {
             }
         }
     }
+    Ok(())
 }
 
-fn extract_jvm_or_c_family(source: &str, collector: &mut Collector<'_>) {
+fn extract_jvm_or_c_family(
+    source: &str,
+    collector: &mut Collector<'_>,
+    cancel: &CancelSignal,
+) -> Result<(), CodeGraphError> {
     let mut in_block_comment = false;
 
     for (idx, raw_line) in source.lines().enumerate() {
+        check_extract_cancel(idx, cancel)?;
         let line_no = idx.saturating_add(1);
         let stripped = strip_c_style_comments(raw_line, &mut in_block_comment);
         let trimmed = stripped.trim();
@@ -709,6 +763,7 @@ fn extract_jvm_or_c_family(source: &str, collector: &mut Collector<'_>) {
             }
         }
     }
+    Ok(())
 }
 
 fn strip_c_style_comments(line: &str, in_block_comment: &mut bool) -> String {
@@ -855,4 +910,51 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
         end = next;
     }
     input.get(..end).unwrap_or("").to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fmt::Write, thread};
+
+    use super::*;
+
+    #[test]
+    fn extract_symbols_and_edges_aborts_cleanly_when_cancelled_pre_or_mid_loop() {
+        let (tx, rx) = CancelSignal::channel();
+        assert!(tx.send(true).is_ok());
+        let pre = extract_symbols_and_edges_cancellable(
+            "src/lib.rs",
+            "rust",
+            b"pub fn alpha() {}\n",
+            64,
+            64,
+            &rx,
+        );
+        assert!(matches!(pre, Err(CodeGraphError::Cancelled)));
+
+        // Construct a large source file so extraction spans hundreds of stride checkpoints while a
+        // peer thread flips the `CancelSignal` mid-extraction.
+        let mut huge = String::with_capacity(4 * 1024 * 1024);
+        for line_idx in 0..120_000_usize {
+            assert!(writeln!(huge, "pub fn sym_{line_idx}() {{}}").is_ok());
+        }
+        let (mid_tx, mid_rx) = CancelSignal::channel();
+        let flipper = thread::spawn(move || {
+            thread::yield_now();
+            let _ignored = mid_tx.send(true);
+        });
+        let res = extract_symbols_and_edges_cancellable(
+            "src/huge.rs",
+            "rust",
+            huge.as_bytes(),
+            120_000,
+            64,
+            &mid_rx,
+        );
+        assert!(flipper.join().is_ok());
+        assert!(
+            matches!(res, Err(CodeGraphError::Cancelled)),
+            "in-flight cancellation during large-file extraction must return Cancelled, got {res:?}"
+        );
+    }
 }

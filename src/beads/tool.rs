@@ -10,7 +10,7 @@ use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{CancelSignal, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 
 use crate::{
@@ -199,6 +199,7 @@ impl BeadsToolExecutor {
         op: &str,
         args: BeadsToolArgs,
         invocation: &ToolInvocation,
+        cancel: &CancelSignal,
     ) -> Result<(String, serde_json::Value), SdkError> {
         if op == "index" {
             return execute_code_graph_op(
@@ -219,6 +220,7 @@ impl BeadsToolExecutor {
                     limit: args.limit,
                 },
                 &invocation.granted_capabilities,
+                cancel,
             );
         }
 
@@ -856,8 +858,10 @@ impl Tool for BeadsToolExecutor {
             .await?;
 
         let tool = self.clone();
-        let (text, details_json) =
-            run_blocking(ctx.cancel, move || tool.run(&op, args, &invocation)).await?;
+        let (text, details_json) = run_blocking(ctx.cancel, move |cancel| {
+            tool.run(&op, args, &invocation, &cancel)
+        })
+        .await?;
 
         let bounded_text = truncate_preview(&text, BEADS_TOOL_TEXT_CAP);
         Ok(ToolOutput {

@@ -18,10 +18,11 @@ const STRING_LIMITS: [usize; 3] = [8_000, 1_000, 200];
 /// process, and the connection of the module must go on during that time.
 ///
 /// The work can also wait for a free thread. When the call is cancelled before the work starts, it
-/// does not start.
+/// does not start; the same [`CancelSignal`] is passed into `work` so long-running blocking
+/// operations check and abort cooperatively in bounded units.
 pub(crate) async fn run_blocking<T: Send + 'static>(
     cancel: CancelSignal,
-    work: impl FnOnce() -> Result<T, SdkError> + Send + 'static,
+    work: impl FnOnce(CancelSignal) -> Result<T, SdkError> + Send + 'static,
 ) -> Result<T, SdkError> {
     tokio::task::spawn_blocking(move || {
         if cancel.is_cancelled() {
@@ -29,7 +30,7 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
                 "invocation cancelled before execution".into(),
             ));
         }
-        work()
+        work(cancel)
     })
     .await
     .map_err(|error| SdkError::Internal(format!("tool call failed: {error}")))?

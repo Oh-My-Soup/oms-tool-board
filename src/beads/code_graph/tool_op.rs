@@ -3,14 +3,14 @@
 use std::{collections::BTreeMap, path::Path};
 
 use oms_contracts::{CapabilitySpec, RelativeResourcePath};
-use oms_sdk::{SdkError, sanitize_terminal_text};
+use oms_sdk::{CancelSignal, SdkError, sanitize_terminal_text};
 use serde_json::{Value, json};
 
 use crate::beads::code_graph::{
     BeadsCodeGraphIndexer, BeadsCodeGraphStore, CodeGraphConfig, CodeGraphIndexReport,
     CodeGraphMode, CodeGraphQuery, CodeGraphQueryKind, CodeGraphQueryResult, CodeGraphStatusReport,
     DEFAULT_MAX_QUERY_RESULTS, DEFAULT_MAX_WALK_DEPTH, HARD_MAX_QUERY_RESULTS,
-    capability::authorize_index_capabilities, extract::sanitize_single_line,
+    capability::authorize_index_capabilities, extract::sanitize_single_line, query::QueryScope,
 };
 
 /// Parsed arguments forwarded from `BeadsToolExecutor` into `op: "index"`.
@@ -31,13 +31,20 @@ pub(crate) struct CodeGraphToolArgs {
     pub(crate) limit: Option<usize>,
 }
 
-/// Execute `beads` `op: "index"` with strict `R13` capability enforcement and terminal-safe
-/// (`CS-55`) text/JSON formatting.
+/// Execute `beads` `op: "index"` with strict `R13` capability enforcement, cooperative
+/// cancellation propagation, write-budget metering, and terminal-safe (`CS-55`) text/JSON
+/// formatting.
 pub(crate) fn execute_code_graph_op(
     workspace_dir: &Path,
     args: CodeGraphToolArgs,
     granted_capabilities: &[CapabilitySpec],
+    cancel: &CancelSignal,
 ) -> Result<(String, Value), SdkError> {
+    if cancel.is_cancelled() {
+        return Err(SdkError::Cancelled(
+            "code-graph invocation cancelled before execution".into(),
+        ));
+    }
     let raw_mode = args.mode.as_deref().unwrap_or("incremental");
     let mode = CodeGraphMode::parse(raw_mode)?;
     let requested_subpath = parse_optional_subpath(args.subpath.as_deref())?;
@@ -76,9 +83,15 @@ pub(crate) fn execute_code_graph_op(
             }
             config.validate()?;
 
-            let store = BeadsCodeGraphStore::open(workspace_dir)?;
+            let store = BeadsCodeGraphStore::open_with_write_budget(
+                workspace_dir,
+                authorized.effective_max_write_bytes,
+                cancel,
+            )?;
             let indexer = BeadsCodeGraphIndexer::new(store, config)?
-                .with_allowed_extensions(authorized.allowed_extensions);
+                .with_allowed_extensions(authorized.allowed_extensions)
+                .with_cancel_signal(cancel.clone())
+                .with_max_write_bytes(authorized.effective_max_write_bytes);
             let report = indexer.index()?;
             let text = sanitize_terminal_text(&format_index_report(&report));
             Ok((
@@ -95,10 +108,14 @@ pub(crate) fn execute_code_graph_op(
         CodeGraphMode::Status => {
             let subpath_str = requested_subpath.as_ref().map(RelativeResourcePath::as_str);
             let status = match BeadsCodeGraphStore::open_readonly(workspace_dir)? {
-                Some(store) => store.status_with_scope(
+                Some(store) => store.status_with_scope_and_cancel(
                     subpath_str,
-                    &authorized.allowed_extensions,
-                    authorized.allow_subdirectories,
+                    QueryScope {
+                        allowed_extensions: &authorized.allowed_extensions,
+                        allow_subdirectories: authorized.allow_subdirectories,
+                        max_file_bytes: authorized.effective_max_file_bytes,
+                    },
+                    cancel,
                 )?,
                 None => CodeGraphStatusReport {
                     indexed: false,
@@ -138,11 +155,15 @@ pub(crate) fn execute_code_graph_op(
                 limit: Some(max_results),
             };
             let result = match BeadsCodeGraphStore::open_readonly(workspace_dir)? {
-                Some(store) => store.query_with_scope(
+                Some(store) => store.query_with_scope_and_cancel(
                     &query,
                     max_results,
-                    &authorized.allowed_extensions,
-                    authorized.allow_subdirectories,
+                    QueryScope {
+                        allowed_extensions: &authorized.allowed_extensions,
+                        allow_subdirectories: authorized.allow_subdirectories,
+                        max_file_bytes: authorized.effective_max_file_bytes,
+                    },
+                    cancel,
                 )?,
                 None => CodeGraphQueryResult {
                     indexed: false,

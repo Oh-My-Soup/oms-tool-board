@@ -1,5 +1,8 @@
 //! Opens the SQLite databases of the board and of the issues.
 
+mod confined;
+mod confined_platform;
+
 use std::{
     fs,
     io::ErrorKind,
@@ -9,6 +12,8 @@ use std::{
 };
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+
+pub(crate) use self::confined::{ConfinedSqliteDir, SaveSnapshotError, WriteBudgetMeter};
 
 /// How long to wait for a database that another connection has locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,57 +82,6 @@ pub(crate) fn prepare_sqlite_parent_dirs(
     fs::create_dir_all(parent).map_err(SqlitePathCheckError::Io)
 }
 
-/// Validate existing parent directories of `db_path` for read-only opening without creating any
-/// directory on disk.
-///
-/// Rejects symlinks on any directory component between `workspace_root` and `db_path` while
-/// allowing OS ancestor symlinks above `workspace_root` (such as macOS `/var -> /private/var`)
-/// or a user-symlinked `workspace_root`.
-pub(crate) fn validate_sqlite_parent_dirs_readonly(
-    db_path: &Path,
-    workspace_root: Option<&Path>,
-) -> Result<(), SqlitePathCheckError> {
-    let Some(parent) = db_path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-
-    if let Some(ws_root) = workspace_root {
-        if let Ok(rel_parent) = parent.strip_prefix(ws_root) {
-            check_existing_workspace_root_dir(ws_root)?;
-            let mut current = ws_root.to_path_buf();
-            for comp in rel_parent.components() {
-                match comp {
-                    Component::CurDir => {}
-                    Component::Normal(segment) => {
-                        current.push(segment);
-                        check_existing_non_symlink_dir(&current)?;
-                    }
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                        return Err(SqlitePathCheckError::Rejected(format!(
-                            "`{}` contains disallowed path component beneath workspace root",
-                            db_path.display()
-                        )));
-                    }
-                }
-            }
-            return Ok(());
-        }
-    }
-
-    match fs::metadata(parent) {
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(SqlitePathCheckError::Rejected(format!(
-            "`{}` must be a directory",
-            parent.display()
-        ))),
-        Err(error) if error.kind() == ErrorKind::NotFound => Err(SqlitePathCheckError::NotFound),
-        Err(error) => Err(SqlitePathCheckError::Io(error)),
-    }
-}
-
 /// Reject symlinks and non-regular files at `db_path` and its `-wal`, `-shm`, and `-journal`
 /// sidecars using `fs::symlink_metadata` fail-closed.
 pub(crate) fn validate_sqlite_db_and_sidecars(
@@ -180,7 +134,7 @@ pub(crate) fn validate_sqlite_db_and_sidecars(
     Ok(())
 }
 
-fn ensure_workspace_root_dir(ws_root: &Path) -> Result<(), SqlitePathCheckError> {
+pub(super) fn ensure_workspace_root_dir(ws_root: &Path) -> Result<(), SqlitePathCheckError> {
     match fs::symlink_metadata(ws_root) {
         Ok(meta) if meta.file_type().is_symlink() => {
             let target_meta = fs::metadata(ws_root).map_err(SqlitePathCheckError::Io)?;
@@ -239,7 +193,9 @@ fn ensure_non_symlink_dir(dir: &Path) -> Result<(), SqlitePathCheckError> {
     }
 }
 
-fn check_existing_workspace_root_dir(ws_root: &Path) -> Result<(), SqlitePathCheckError> {
+pub(super) fn check_existing_workspace_root_dir(
+    ws_root: &Path,
+) -> Result<(), SqlitePathCheckError> {
     match fs::symlink_metadata(ws_root) {
         Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(ws_root) {
             Ok(target_meta) if target_meta.is_dir() => Ok(()),
@@ -262,27 +218,81 @@ fn check_existing_workspace_root_dir(ws_root: &Path) -> Result<(), SqlitePathChe
     }
 }
 
-fn check_existing_non_symlink_dir(dir: &Path) -> Result<(), SqlitePathCheckError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(SqlitePathCheckError::Rejected(format!(
-            "`{}` must not be a symlink",
-            dir.display()
-        ))),
-        Ok(meta) if !meta.is_dir() => Err(SqlitePathCheckError::Rejected(format!(
-            "`{}` must be a directory",
-            dir.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Err(SqlitePathCheckError::NotFound),
-        Err(error) => Err(SqlitePathCheckError::Io(error)),
+/// Resolve `db_path` for `SQLITE_OPEN_NOFOLLOW` while binding every descendant component below
+/// `workspace_root` without re-canonicalizing intermediate workspace directories.
+///
+/// When `workspace_root` is `Some(ws_root)` and `db_path` lies under `ws_root`:
+/// - ONLY `ws_root` is canonicalized (tolerating OS ancestor symlinks above the workspace, such as
+///   macOS `/var -> /private/var`, or a user-symlinked workspace root).
+/// - Every directory component between `ws_root` and the database filename is verified non-symlink
+///   and appended verbatim without canonicalizing it, so a live symlink swap at `.beads` or
+///   `.oms/board` is never followed and triggers `SQLITE_OPEN_NOFOLLOW` rejection.
+pub(crate) fn resolve_sqlite_path_bound(
+    db_path: &Path,
+    workspace_root: Option<&Path>,
+) -> rusqlite::Result<PathBuf> {
+    if let Some(ws_root) = workspace_root {
+        if let Ok(rel_db) = db_path.strip_prefix(ws_root) {
+            let canon_root = oms_platform_user::canonicalize(ws_root).map_err(|io_err| {
+                sqlite_cantopen(&format!(
+                    "unable to canonicalize workspace root `{}`: {io_err}",
+                    ws_root.display()
+                ))
+            })?;
+            let mut components = Vec::new();
+            for comp in rel_db.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(segment) => components.push(segment.to_os_string()),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Err(sqlite_cantopen(&format!(
+                            "disallowed path component beneath workspace root in `{}`",
+                            db_path.display()
+                        )));
+                    }
+                }
+            }
+            if components.is_empty() {
+                return Err(sqlite_cantopen(&format!(
+                    "database path `{}` must name a file beneath workspace root",
+                    db_path.display()
+                )));
+            }
+            let dir_count = components.len().saturating_sub(1);
+            let mut target = canon_root;
+            for (idx, segment) in components.into_iter().enumerate() {
+                target.push(segment);
+                if idx < dir_count {
+                    match fs::symlink_metadata(&target) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(sqlite_cantopen_symlink(&format!(
+                                "`{}` must not be a symlink",
+                                target.display()
+                            )));
+                        }
+                        Ok(meta) if !meta.is_dir() => {
+                            return Err(sqlite_cantopen(&format!(
+                                "`{}` must be a directory",
+                                target.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(io_err) => {
+                            return Err(sqlite_cantopen(&format!(
+                                "unable to inspect sqlite parent directory `{}`: {io_err}",
+                                target.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            return Ok(target);
+        }
     }
-}
 
-pub(crate) fn canonicalized_parent_db_path(db_path: &Path) -> rusqlite::Result<PathBuf> {
-    // Canonicalize the already-validated parent directory so OS ancestor symlinks (such as macOS
-    // `/var -> /private/var` or a user's symlinked workspace root) do not trip SQLite's
-    // `SQLITE_OPEN_NOFOLLOW`, while keeping the final database filename uncanonicalized so
-    // `SQLITE_OPEN_NOFOLLOW` atomically rejects symlinked database files.
+    // Outside a workspace (user-chosen path): canonicalize the parent directory so OS ancestor
+    // symlinks (such as macOS `/var -> /private/var`) do not trip `SQLITE_OPEN_NOFOLLOW`, while
+    // keeping the final database filename uncanonicalized so leaf symlinks fail atomically.
     match db_path.file_name() {
         Some(file_name) => {
             let parent = db_path
@@ -290,13 +300,10 @@ pub(crate) fn canonicalized_parent_db_path(db_path: &Path) -> rusqlite::Result<P
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let canon_parent = oms_platform_user::canonicalize(parent).map_err(|io_err| {
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-                    Some(format!(
-                        "unable to canonicalize sqlite parent directory `{}`: {io_err}",
-                        parent.display()
-                    )),
-                )
+                sqlite_cantopen(&format!(
+                    "unable to canonicalize sqlite parent directory `{}`: {io_err}",
+                    parent.display()
+                ))
             })?;
             Ok(canon_parent.join(file_name))
         }
@@ -304,37 +311,63 @@ pub(crate) fn canonicalized_parent_db_path(db_path: &Path) -> rusqlite::Result<P
     }
 }
 
-pub(crate) fn open_sqlite_wal(db_path: &Path) -> rusqlite::Result<Connection> {
-    let target_path = canonicalized_parent_db_path(db_path)?;
+pub(crate) fn open_sqlite_wal_in_workspace(
+    db_path: &Path,
+    workspace_root: Option<&Path>,
+) -> rusqlite::Result<Connection> {
+    let target_path = resolve_sqlite_path_bound(db_path, workspace_root)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(&target_path, flags)?;
     enable_wal(&conn)?;
+    configure_wal_pragmas(&conn)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub(crate) fn open_sqlite_wal(db_path: &Path) -> rusqlite::Result<Connection> {
+    open_sqlite_wal_in_workspace(db_path, None)
+}
+
+/// Open an existing SQLite database strictly read-only with `SQLITE_OPEN_NOFOLLOW` and verified
+/// workspace-bound parent resolution.
+#[cfg(test)]
+pub(crate) fn open_sqlite_readonly_in_workspace(
+    db_path: &Path,
+    workspace_root: Option<&Path>,
+) -> rusqlite::Result<Connection> {
+    let target_path = resolve_sqlite_path_bound(db_path, workspace_root)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(&target_path, flags)?;
+    configure_readonly_pragmas(&conn)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub(crate) fn open_sqlite_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
+    open_sqlite_readonly_in_workspace(db_path, None)
+}
+
+pub(super) fn configure_wal_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;",
-    )?;
-    Ok(conn)
+    )
 }
 
-/// Open an existing SQLite database strictly read-only with `SQLITE_OPEN_NOFOLLOW` and verified
-/// parent-directory canonicalization.
-pub(crate) fn open_sqlite_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
-    let target_path = canonicalized_parent_db_path(db_path)?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&target_path, flags)?;
+#[cfg(test)]
+fn configure_readonly_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;",
-    )?;
-    Ok(conn)
+    )
 }
 
 /// Switch the database to WAL mode and return the mode that it has now.
@@ -351,6 +384,20 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
             switched => return switched,
         }
     }
+}
+
+fn sqlite_cantopen(msg: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+        Some(msg.to_owned()),
+    )
+}
+
+fn sqlite_cantopen_symlink(msg: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK),
+        Some(msg.to_owned()),
+    )
 }
 
 fn is_locked(error: &rusqlite::Error) -> bool {
@@ -408,5 +455,24 @@ mod tests {
         let leaf_link = tmp.path().join("leaf-link.sqlite");
         symlink(&real_db, &leaf_link).unwrap();
         assert!(open_sqlite_readonly(&leaf_link).is_err());
+    }
+
+    #[test]
+    fn open_sqlite_in_workspace_rejects_symlinked_beads_without_following_outside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        symlink(&outside, workspace.join(".beads")).unwrap();
+        let escaped_db = workspace.join(".beads").join("oms-graph.sqlite");
+
+        assert!(open_sqlite_wal_in_workspace(&escaped_db, Some(&workspace)).is_err());
+        assert!(open_sqlite_readonly_in_workspace(&escaped_db, Some(&workspace)).is_err());
+        assert!(
+            !outside.join("oms-graph.sqlite").exists(),
+            "workspace-bound SQLite open must never follow symlinked .beads outside workspace"
+        );
     }
 }
