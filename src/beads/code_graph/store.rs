@@ -162,30 +162,15 @@ impl BeadsCodeGraphStore {
         let beads_dir = root.join(BEADS_DIR_NAME);
         let db_path = beads_dir.join(CODE_GRAPH_DATABASE_FILE);
 
-        let (dir, bootstrap_bytes) = ConfinedSqliteDir::open_or_create(
+        let mut meter = WriteBudgetMeter::new(max_write_bytes, 0);
+        let dir = ConfinedSqliteDir::open_or_create(
             &root,
             BEADS_DIR_NAME,
             CODE_GRAPH_DATABASE_FILE,
             Some((".gitignore", DEFAULT_CODE_GRAPH_GITIGNORE)),
+            Some(&mut meter),
         )
-        .map_err(map_path_check_error)?;
-
-        let mut meter = WriteBudgetMeter::new(max_write_bytes, 0);
-        meter.charge(bootstrap_bytes).map_err(|(written, limit)| {
-            CodeGraphError::WriteBudgetExceeded {
-                written_bytes: written,
-                limit_bytes: limit,
-            }
-        })?;
-
-        let extra_gitignore =
-            ensure_code_graph_gitignore(dir.workspace_handle(), meter.remaining_bytes())?;
-        meter.charge(extra_gitignore).map_err(|(written, limit)| {
-            CodeGraphError::WriteBudgetExceeded {
-                written_bytes: written,
-                limit_bytes: limit,
-            }
-        })?;
+        .map_err(map_save_error)?;
 
         let workspace_identity = compute_workspace_identity(dir.canonical_root());
         dir.with_exclusive_lock(
@@ -197,7 +182,8 @@ impl BeadsCodeGraphStore {
                 limit_bytes: limit,
             },
             map_path_check_error,
-            |budget| {
+            |mut budget| {
+                ensure_code_graph_gitignore(dir.workspace_handle(), budget.as_deref_mut())?;
                 let mut conn = match dir.load_in_memory_connection(false, false) {
                     Ok(Some(existing)) => existing,
                     Ok(None) => {
@@ -444,8 +430,8 @@ impl BeadsCodeGraphStore {
 
 fn ensure_code_graph_gitignore(
     workspace_handle: &ConfinedRoot,
-    remaining_write_budget: Option<u64>,
-) -> Result<u64, CodeGraphError> {
+    mut budget: Option<&mut WriteBudgetMeter>,
+) -> Result<(), CodeGraphError> {
     let gitignore_rel = format!("{BEADS_DIR_NAME}/.gitignore");
     let existing = match workspace_handle.read_file_bounded(&gitignore_rel, MAX_GITIGNORE_BYTES) {
         Ok(bounded) => {
@@ -474,7 +460,7 @@ fn ensure_code_graph_gitignore(
         .filter(|entry| !existing_lines.contains(entry))
         .collect();
     if missing.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let mut updated = existing;
     if !updated.is_empty() && !updated.ends_with('\n') {
@@ -485,13 +471,13 @@ fn ensure_code_graph_gitignore(
         updated.push('\n');
     }
     let bytes_to_write = u64::try_from(updated.len()).unwrap_or(u64::MAX);
-    if let Some(limit) = remaining_write_budget {
-        if bytes_to_write > limit {
-            return Err(CodeGraphError::WriteBudgetExceeded {
-                written_bytes: bytes_to_write,
+    if let Some(meter) = budget.as_deref_mut() {
+        meter
+            .check_additional(bytes_to_write)
+            .map_err(|(written, limit)| CodeGraphError::WriteBudgetExceeded {
+                written_bytes: written,
                 limit_bytes: limit,
-            });
-        }
+            })?;
     }
     workspace_handle
         .write_file_atomic(&gitignore_rel, updated.as_bytes(), false, true)
@@ -501,7 +487,15 @@ fn ensure_code_graph_gitignore(
             )),
             other => CodeGraphError::FsSafe(other),
         })?;
-    Ok(bytes_to_write)
+    if let Some(meter) = budget {
+        meter.charge(bytes_to_write).map_err(|(written, limit)| {
+            CodeGraphError::WriteBudgetExceeded {
+                written_bytes: written,
+                limit_bytes: limit,
+            }
+        })?;
+    }
+    Ok(())
 }
 
 fn map_save_error(err: SaveSnapshotError) -> CodeGraphError {
@@ -545,4 +539,26 @@ pub(super) fn checked_i64_from_usize(
 
 pub(super) fn checked_i64_from_u64(value: u64, label: &'static str) -> Result<i64, CodeGraphError> {
     i64::try_from(value).map_err(|_| CodeGraphError::ArithmeticOverflow(label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_with_write_budget_rejects_under_budget_bootstrap_before_creating_beads_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let res = BeadsCodeGraphStore::open_with_write_budget(&ws, Some(8), &CancelSignal::never());
+        assert!(matches!(
+            res,
+            Err(CodeGraphError::WriteBudgetExceeded { .. })
+        ));
+        assert!(
+            !ws.join(BEADS_DIR_NAME).exists(),
+            "under-budget store open must fail BEFORE creating `.beads` or `.beads/.gitignore`"
+        );
+    }
 }

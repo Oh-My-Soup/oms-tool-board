@@ -139,7 +139,10 @@ impl<'a> ProvenanceVerifier<'a> {
             return Err(CodeGraphError::Cancelled);
         }
         if file.oversized {
-            if file.content_hash.is_some() {
+            if file.content_hash.is_some()
+                || is_internal_or_unsafe_path(file.raw_path)
+                || !language_for_path(file.raw_path).eq_ignore_ascii_case(file.language)
+            {
                 return Ok(false);
             }
             if !self.cache.contains_key(file.raw_path) {

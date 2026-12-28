@@ -14,6 +14,7 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 pub(crate) use self::confined::{ConfinedSqliteDir, SaveSnapshotError, WriteBudgetMeter};
+use self::confined_platform::is_symlink_or_reparse_point;
 
 /// How long to wait for a database that another connection has locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,7 +91,7 @@ pub(crate) fn validate_sqlite_db_and_sidecars(
 ) -> Result<(), SqlitePathCheckError> {
     match fs::symlink_metadata(db_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(SqlitePathCheckError::Rejected(format!(
                     "`{}` must not be a symlink",
                     db_path.display()
@@ -114,7 +115,7 @@ pub(crate) fn validate_sqlite_db_and_sidecars(
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let sidecar = sqlite_sidecar_path(db_path, suffix);
         match fs::symlink_metadata(&sidecar) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if is_symlink_or_reparse_point(&meta) => {
                 return Err(SqlitePathCheckError::Rejected(format!(
                     "`{}` must not be a symlink",
                     sidecar.display()
@@ -136,7 +137,7 @@ pub(crate) fn validate_sqlite_db_and_sidecars(
 
 pub(super) fn ensure_workspace_root_dir(ws_root: &Path) -> Result<(), SqlitePathCheckError> {
     match fs::symlink_metadata(ws_root) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => {
             let target_meta = fs::metadata(ws_root).map_err(SqlitePathCheckError::Io)?;
             if !target_meta.is_dir() {
                 return Err(SqlitePathCheckError::Rejected(format!(
@@ -160,10 +161,9 @@ pub(super) fn ensure_workspace_root_dir(ws_root: &Path) -> Result<(), SqlitePath
 
 fn ensure_non_symlink_dir(dir: &Path) -> Result<(), SqlitePathCheckError> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(SqlitePathCheckError::Rejected(format!(
-            "`{}` must not be a symlink",
-            dir.display()
-        ))),
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => Err(SqlitePathCheckError::Rejected(
+            format!("`{}` must not be a symlink", dir.display()),
+        )),
         Ok(meta) if !meta.is_dir() => Err(SqlitePathCheckError::Rejected(format!(
             "`{}` must be a directory",
             dir.display()
@@ -173,7 +173,7 @@ fn ensure_non_symlink_dir(dir: &Path) -> Result<(), SqlitePathCheckError> {
             Ok(()) => Ok(()),
             Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
                 let meta = fs::symlink_metadata(dir).map_err(SqlitePathCheckError::Io)?;
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse_point(&meta) {
                     return Err(SqlitePathCheckError::Rejected(format!(
                         "`{}` must not be a symlink",
                         dir.display()
@@ -197,7 +197,7 @@ pub(super) fn check_existing_workspace_root_dir(
     ws_root: &Path,
 ) -> Result<(), SqlitePathCheckError> {
     match fs::symlink_metadata(ws_root) {
-        Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(ws_root) {
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => match fs::metadata(ws_root) {
             Ok(target_meta) if target_meta.is_dir() => Ok(()),
             Ok(_) => Err(SqlitePathCheckError::Rejected(format!(
                 "`{}` must be a directory",
@@ -264,7 +264,7 @@ pub(crate) fn resolve_sqlite_path_bound(
                 target.push(segment);
                 if idx < dir_count {
                     match fs::symlink_metadata(&target) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
+                        Ok(meta) if is_symlink_or_reparse_point(&meta) => {
                             return Err(sqlite_cantopen_symlink(&format!(
                                 "`{}` must not be a symlink",
                                 target.display()
@@ -326,14 +326,14 @@ pub(crate) fn open_sqlite_wal_in_workspace(
     Ok(conn)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn open_sqlite_wal(db_path: &Path) -> rusqlite::Result<Connection> {
     open_sqlite_wal_in_workspace(db_path, None)
 }
 
 /// Open an existing SQLite database strictly read-only with `SQLITE_OPEN_NOFOLLOW` and verified
 /// workspace-bound parent resolution.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn open_sqlite_readonly_in_workspace(
     db_path: &Path,
     workspace_root: Option<&Path>,
@@ -347,7 +347,7 @@ pub(crate) fn open_sqlite_readonly_in_workspace(
     Ok(conn)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn open_sqlite_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
     open_sqlite_readonly_in_workspace(db_path, None)
 }
@@ -361,7 +361,7 @@ pub(super) fn configure_wal_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn configure_readonly_pragmas(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;

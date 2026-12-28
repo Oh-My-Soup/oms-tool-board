@@ -458,7 +458,7 @@ impl BeadsCodeGraphStore {
                 )?;
             }
 
-            prune_old_runs_in_tx(tx)?;
+            prune_old_runs_in_tx(tx, done.run_id)?;
             check_cancelled(cancel)?;
             Ok(())
         })
@@ -579,16 +579,18 @@ fn abandon_stale_runs_in_tx(tx: &Transaction<'_>, now_iso: &str) -> Result<usize
     Ok(updated)
 }
 
-fn prune_old_runs_in_tx(tx: &Transaction<'_>) -> Result<(), CodeGraphError> {
+fn prune_old_runs_in_tx(tx: &Transaction<'_>, active_run_id: &str) -> Result<(), CodeGraphError> {
     let retain = checked_i64_from_usize(MAX_RETAINED_RUNS, "MAX_RETAINED_RUNS")?;
     let mut stmt = tx.prepare(
         "SELECT id FROM index_runs
-         WHERE finished_at IS NOT NULL
+         WHERE finished_at IS NOT NULL AND id != ?2
          ORDER BY started_at DESC, id DESC
          LIMIT 1000 OFFSET ?1",
     )?;
     let stale_ids = stmt
-        .query_map(params![retain], |row| row.get::<_, String>(0))?
+        .query_map(params![retain, active_run_id], |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 

@@ -2625,3 +2625,199 @@ fn non_root_subpath_runs_never_mark_global_index_complete_and_preserve_untouched
     assert_eq!(web_syms.len(), 1);
     assert_eq!(web_syms[0].name, "betaa_web");
 }
+
+#[tokio::test]
+async fn read_only_code_graph_modes_never_mutate_disk_on_zero_byte_or_v1_database() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Pre-existing 0-byte `.beads/oms-graph.sqlite` with NO `.gitignore` or `.lock`.
+    let ws_empty = tmp.path().join("ws_zero_byte");
+    write_workspace_file(&ws_empty, "src/lib.rs", "pub fn ro_zero() {}\n");
+    let beads_empty = ws_empty.join(BEADS_DIR_NAME);
+    fs::create_dir_all(&beads_empty).unwrap();
+    let db_empty = beads_empty.join(CODE_GRAPH_DATABASE_FILE);
+    fs::write(&db_empty, b"").unwrap();
+
+    let tool_empty = BeadsToolExecutor::new(&ws_empty);
+    for (idx, mode) in ["status", "query", "symbols", "imports", "files"]
+        .iter()
+        .enumerate()
+    {
+        let out = tool_empty
+            .execute(
+                make_invocation(
+                    idx as u64 + 1,
+                    json!({ "op": "index", "mode": mode, "query": "ro_zero" }),
+                    read_only_workspace_caps(),
+                ),
+                make_ctx(idx as u64 + 1),
+            )
+            .await
+            .unwrap();
+        let indexed_flag = if *mode == "status" {
+            &out.details_json["status"]["indexed"]
+        } else {
+            &out.details_json["result"]["indexed"]
+        };
+        assert_eq!(indexed_flag, &json!(false));
+    }
+    assert_eq!(fs::metadata(&db_empty).unwrap().len(), 0);
+    let mut empty_entries: Vec<String> = fs::read_dir(&beads_empty)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    empty_entries.sort();
+    assert_eq!(empty_entries, vec![CODE_GRAPH_DATABASE_FILE.to_owned()]);
+
+    // 2. Pre-existing schema-v1 `.beads/oms-graph.sqlite` with NO `.gitignore` or `.lock`.
+    let ws_v1 = tmp.path().join("ws_legacy_v1");
+    write_workspace_file(&ws_v1, "src/lib.rs", "pub fn ro_legacy() {}\n");
+    let beads_v1 = ws_v1.join(BEADS_DIR_NAME);
+    fs::create_dir_all(&beads_v1).unwrap();
+    let db_v1 = beads_v1.join(CODE_GRAPH_DATABASE_FILE);
+    {
+        let conn = rusqlite::Connection::open(&db_v1).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE graph_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let original_v1_bytes = fs::read(&db_v1).unwrap();
+    assert!(original_v1_bytes.len() >= 100);
+
+    let tool_v1 = BeadsToolExecutor::new(&ws_v1);
+    for (idx, mode) in ["status", "query", "symbols", "imports", "files"]
+        .iter()
+        .enumerate()
+    {
+        let out = tool_v1
+            .execute(
+                make_invocation(
+                    idx as u64 + 20,
+                    json!({ "op": "index", "mode": mode, "query": "ro_legacy" }),
+                    read_only_workspace_caps(),
+                ),
+                make_ctx(idx as u64 + 20),
+            )
+            .await
+            .unwrap();
+        let indexed_flag = if *mode == "status" {
+            &out.details_json["status"]["indexed"]
+        } else {
+            &out.details_json["result"]["indexed"]
+        };
+        assert_eq!(indexed_flag, &json!(false));
+    }
+    assert_eq!(fs::read(&db_v1).unwrap(), original_v1_bytes);
+    let mut legacy_entries: Vec<String> = fs::read_dir(&beads_v1)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    legacy_entries.sort();
+    assert_eq!(legacy_entries, vec![CODE_GRAPH_DATABASE_FILE.to_owned()]);
+}
+
+#[test]
+fn concurrent_readers_and_multi_commit_writers_succeed_without_spurious_confinement_errors() {
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize},
+        thread,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/stable.rs", "pub fn stable_anchor_fn() {}\n");
+    for idx in 0..10_usize {
+        write_workspace_file(
+            &ws,
+            &format!("src/mod_{idx:02}.rs"),
+            &format!("pub fn initial_mod_{idx}() {{}}\n"),
+        );
+    }
+
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let initial = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+        .unwrap()
+        .index()
+        .unwrap();
+    assert_eq!(initial.files_added, 11);
+
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let total_reader_ops = Arc::new(AtomicUsize::new(0));
+    let mut reader_threads = Vec::new();
+
+    for _worker in 0..2_usize {
+        let reader_store = store.clone();
+        let reader_ws = ws.clone();
+        let done_clone = Arc::clone(&done_flag);
+        let ops_clone = Arc::clone(&total_reader_ops);
+        reader_threads.push(thread::spawn(move || {
+            let query_req = CodeGraphQuery {
+                query: "stable_anchor_fn".to_owned(),
+                kind: CodeGraphQueryKind::Symbol,
+                ..Default::default()
+            };
+            while !done_clone.load(Ordering::Relaxed) {
+                let status = reader_store
+                    .status(None, &[])
+                    .expect("concurrent status must never fail spuriously");
+                assert!(status.indexed);
+                // 10 files stay unchanged while `src/mod_00.rs` is actively edited and re-indexed,
+                // so live provenance verification counts either 10 (mid-edit) or 11 (post-promote).
+                assert!(
+                    (10..=11).contains(&status.total_files),
+                    "expected 10..=11 live-verified files, got {}",
+                    status.total_files
+                );
+
+                let queried = reader_store
+                    .query(&query_req, 10, &[])
+                    .expect("concurrent query must never fail spuriously");
+                assert_eq!(queried.symbols.len(), 1);
+                assert_eq!(queried.symbols[0].name, "stable_anchor_fn");
+
+                let ro_opened = BeadsCodeGraphStore::open_readonly(&reader_ws)
+                    .expect("concurrent open_readonly must never fail spuriously")
+                    .expect("indexed workspace must remain visible to open_readonly");
+                let ro_status = ro_opened
+                    .status(None, &[])
+                    .expect("concurrent read-only status must never fail spuriously");
+                assert!(ro_status.indexed);
+                assert!((10..=11).contains(&ro_status.total_files));
+
+                ops_clone.fetch_add(3, Ordering::Relaxed);
+                thread::yield_now();
+            }
+        }));
+    }
+
+    // Perform 14 multi-commit index passes replacing `oms-graph.sqlite` and creating/unlinking
+    // `.lock` dozens of times while readers continuously inspect the store.
+    let mut writer_commits = 0_usize;
+    for rev in 1..=14_usize {
+        write_workspace_file(
+            &ws,
+            "src/mod_00.rs",
+            &format!("pub fn updated_rev_{rev}() {{}}\n"),
+        );
+        let report = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default())
+            .unwrap()
+            .index()
+            .expect("writer index commit must succeed under concurrent readers");
+        assert!(report.files_scanned >= 11);
+        writer_commits += 1;
+        thread::yield_now();
+    }
+
+    done_flag.store(true, Ordering::Relaxed);
+    for handle in reader_threads {
+        handle.join().unwrap();
+    }
+
+    assert_eq!(writer_commits, 14);
+    assert!(
+        total_reader_ops.load(Ordering::Relaxed) >= 30,
+        "concurrent readers must execute sustained operations alongside writers (non-vacuous)"
+    );
+}
