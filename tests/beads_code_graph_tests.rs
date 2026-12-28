@@ -3111,7 +3111,7 @@ fn windows_confined_hardening_rejects_leaf_swaps_and_enforces_owner_only_acl() {
         let _ignored = store.harden_files();
         let _ignored = indexer.index();
         iteration = iteration.saturating_add(1);
-        if iteration % 4 == 0 {
+        if iteration.is_multiple_of(4) {
             thread::yield_now();
         }
     }
