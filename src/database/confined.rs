@@ -3,14 +3,15 @@
 //! SQLite runs strictly in memory (`Connection::open_in_memory()` + `rusqlite::serialize` /
 //! `deserialize_read_exact`) so bundled `sqlite3` NEVER opens any ambient disk pathname or creates
 //! `-wal`/`-shm`/`-journal` sidecars. Every disk read, atomic write, lockfile acquisition,
-//! sidecar check, and Unix `fchmod(0o600)` permission hardening executes strictly relative to a
-//! held [`ConfinedRoot`] directory handle pinned to the canonical workspace root and subdirectory.
+//! sidecar check, and private permission/ACL hardening (`fchmod(0o600)` on the open confined fd on
+//! Unix; handle-confined atomic replacement with `OwnerOnlyDescriptor` on Windows) executes
+//! strictly relative to a held [`ConfinedRoot`] directory handle pinned to the canonical workspace
+//! root and subdirectory.
 
 use std::{
-    collections::BTreeMap,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +22,7 @@ use rusqlite::{Connection, MAIN_DB};
 
 use super::{
     SQLITE_SIDECAR_SUFFIXES, SqlitePathCheckError, check_existing_workspace_root_dir,
+    confined_lock::{InProcessLockError, acquire_in_process_lock, get_in_process_lock},
     confined_platform as platform, ensure_workspace_root_dir, sqlite_sidecar_path,
 };
 
@@ -42,8 +44,6 @@ const READONLY_BIND_VERIFY_ATTEMPTS: usize = 3;
 
 /// Standard 16-byte SQLite header magic checked before deserializing untrusted snapshot bytes.
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-static IN_PROCESS_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
 /// Exact byte-for-byte physical write-sink meter enforcing `FsWrite.max_write_bytes` BEFORE
 /// writing a single byte to disk.
@@ -375,24 +375,38 @@ impl ConfinedSqliteDir {
         }
         self.verify_confinement(false).map_err(&on_path_err)?;
 
-        let mutex_arc = get_in_process_lock(&self.canonical_root);
-        let _in_process_guard = mutex_arc.lock().map_err(|_| {
-            on_path_err(SqlitePathCheckError::Rejected(
-                "workspace lock mutex poisoned".into(),
-            ))
-        })?;
+        let start = Instant::now();
+        let workspace_lock = get_in_process_lock(&self.canonical_root);
+        let _in_process_guard =
+            match acquire_in_process_lock(&workspace_lock, cancel, start, LOCK_BUSY_TIMEOUT) {
+                Ok(guard) => guard,
+                Err(InProcessLockError::Cancelled) => return Err(on_cancelled()),
+                Err(InProcessLockError::TimedOut) => {
+                    return Err(on_path_err(SqlitePathCheckError::Io(io::Error::new(
+                        ErrorKind::WouldBlock,
+                        "timed out waiting for confined SQLite workspace lock",
+                    ))));
+                }
+                Err(InProcessLockError::Poisoned) => {
+                    return Err(on_path_err(SqlitePathCheckError::Rejected(
+                        "workspace lock mutex poisoned".into(),
+                    )));
+                }
+            };
 
+        if cancel.is_cancelled() {
+            return Err(on_cancelled());
+        }
         let now_ms = unix_now_ms();
         let lock_payload = format!("{now_ms}\n");
         let lock_bytes = u64::try_from(lock_payload.len()).unwrap_or(u64::MAX);
-        if let Some(meter) = budget.as_deref_mut() {
-            if let Err((written, limit)) = meter.charge(lock_bytes) {
+        if let Some(meter) = budget.as_deref() {
+            if let Err((written, limit)) = meter.check_additional(lock_bytes) {
                 return Err(on_budget(written, limit));
             }
         }
 
         let lock_abs = sqlite_sidecar_path(&self.db_path, ".lock");
-        let start = Instant::now();
         loop {
             if cancel.is_cancelled() {
                 return Err(on_cancelled());
@@ -410,13 +424,19 @@ impl ConfinedSqliteDir {
                         let _ignored = self.workspace_handle().remove_file(&self.lock_rel_path);
                         continue;
                     }
-                    if start.elapsed() >= LOCK_BUSY_TIMEOUT {
+                    let Some(remaining) = LOCK_BUSY_TIMEOUT.checked_sub(start.elapsed()) else {
+                        return Err(on_path_err(SqlitePathCheckError::Io(io::Error::new(
+                            ErrorKind::WouldBlock,
+                            "timed out waiting for confined SQLite workspace lock",
+                        ))));
+                    };
+                    if remaining.is_zero() {
                         return Err(on_path_err(SqlitePathCheckError::Io(io::Error::new(
                             ErrorKind::WouldBlock,
                             "timed out waiting for confined SQLite workspace lock",
                         ))));
                     }
-                    thread::sleep(LOCK_BUSY_PAUSE);
+                    thread::sleep(remaining.min(LOCK_BUSY_PAUSE));
                 }
                 Err(err) => {
                     return Err(on_path_err(map_fs_safe_error(err, &lock_abs)));
@@ -428,6 +448,12 @@ impl ConfinedSqliteDir {
             workspace_handle: Arc::clone(self.workspace_handle()),
             lock_rel_path: self.lock_rel_path.clone(),
         };
+
+        if let Some(meter) = budget.as_deref_mut() {
+            if let Err((written, limit)) = meter.charge(lock_bytes) {
+                return Err(on_budget(written, limit));
+            }
+        }
 
         // While holding the exclusive lockfile, prove that `root_pin` and `dir_pin` resolve the
         // exact same lockfile inode (eliminating any disconnected-handle race at open time).
@@ -512,8 +538,8 @@ impl ConfinedSqliteDir {
     }
 
     /// Serialize `conn` in memory, enforce `budget` BEFORE writing a single byte, ensure private
-    /// permissions (`0o600` on Unix via `fchmod` on the confined fd, owner-only ACL on Windows),
-    /// and atomically publish the snapshot via `ConfinedRoot::write_file_atomic`.
+    /// permissions (`0o600` on Unix via `fchmod` on the confined fd; protected owner-only DACL on
+    /// Windows via handle-confined atomic replacement), and atomically publish the snapshot.
     pub(crate) fn save_in_memory_connection(
         &self,
         conn: &mut Connection,
@@ -536,17 +562,27 @@ impl ConfinedSqliteDir {
             }
         }
 
-        // On Unix, seed an empty 0o600 file before writing any DB bytes so `write_file_atomic`
-        // preserves `0o600` on the sibling temporary file from byte 0.
         #[cfg(unix)]
-        self.ensure_private_seed_before_write()
-            .map_err(SaveSnapshotError::Path)?;
+        {
+            // On Unix, seed an empty 0o600 file before writing any DB bytes so `write_file_atomic`
+            // preserves `0o600` on the sibling temporary file from byte 0.
+            self.ensure_private_seed_before_write()
+                .map_err(SaveSnapshotError::Path)?;
 
-        self.workspace_handle()
-            .write_file_atomic(&self.db_rel_path, bytes, false, true)
-            .map_err(|err| SaveSnapshotError::Path(map_fs_safe_error(err, &self.db_path)))?;
+            self.workspace_handle()
+                .write_file_atomic(&self.db_rel_path, bytes, false, true)
+                .map_err(|err| SaveSnapshotError::Path(map_fs_safe_error(err, &self.db_path)))?;
 
-        self.harden_sqlite_file().map_err(SaveSnapshotError::Path)?;
+            self.harden_sqlite_file().map_err(SaveSnapshotError::Path)?;
+        }
+
+        #[cfg(windows)]
+        {
+            // On Windows, create a fresh sibling file carrying a protected owner-only DACL from
+            // byte 0 and atomically rename it strictly through our held `ConfinedRoot` handle.
+            platform::write_private_confined_file(&self.private_write_target(), bytes)
+                .map_err(SaveSnapshotError::Path)?;
+        }
 
         if let Some(meter) = budget {
             if let Err((written, limit)) = meter.charge(byte_len) {
@@ -560,11 +596,125 @@ impl ConfinedSqliteDir {
         Ok(byte_len)
     }
 
+    /// Re-verify confinement and enforce owner-only permissions while the caller ALREADY holds
+    /// [`Self::with_exclusive_lock`].
+    ///
+    /// On Unix this applies `fchmod(0o600)` on the open confined descriptor (0 disk bytes written).
+    #[cfg(unix)]
+    pub(crate) fn harden_sqlite_file_locked(
+        &self,
+        _budget: Option<&mut WriteBudgetMeter>,
+    ) -> Result<(), SaveSnapshotError> {
+        self.verify_confinement(true)
+            .map_err(SaveSnapshotError::Path)?;
+        platform::harden_confined_file(self.workspace_handle(), &self.db_rel_path, &self.db_path)
+            .map_err(SaveSnapshotError::Path)
+    }
+
+    /// Re-verify confinement and enforce owner-only permissions while the caller ALREADY holds
+    /// [`Self::with_exclusive_lock`].
+    ///
+    /// On Windows this reads the confined snapshot handle-relatively and atomically replaces it
+    /// with a fresh file carrying a protected owner-only DACL (charging `budget` before writing).
+    #[cfg(windows)]
+    pub(crate) fn harden_sqlite_file_locked(
+        &self,
+        budget: Option<&mut WriteBudgetMeter>,
+    ) -> Result<(), SaveSnapshotError> {
+        self.verify_confinement(true)
+            .map_err(SaveSnapshotError::Path)?;
+        platform::verify_same_confined_file(
+            self.workspace_handle(),
+            &self.db_rel_path,
+            self.dir_handle(),
+            &self.db_filename,
+            &self.db_path,
+        )
+        .map_err(SaveSnapshotError::Path)?;
+        let bounded = self
+            .workspace_handle()
+            .read_file_bounded(&self.db_rel_path, MAX_CONFINED_SQLITE_BYTES)
+            .map_err(|err| SaveSnapshotError::Path(map_fs_safe_error(err, &self.db_path)))?;
+        if bounded.truncated {
+            return Err(SaveSnapshotError::Path(SqlitePathCheckError::Rejected(
+                format!(
+                    "`{}` exceeds maximum confined SQLite snapshot size ({MAX_CONFINED_SQLITE_BYTES} bytes)",
+                    self.db_path.display()
+                ),
+            )));
+        }
+        let byte_len = u64::try_from(bounded.bytes.len()).unwrap_or(u64::MAX);
+        if let Some(meter) = budget.as_deref() {
+            if let Err((written, limit)) = meter.check_additional(byte_len) {
+                return Err(SaveSnapshotError::BudgetExceeded {
+                    written_bytes: written,
+                    limit_bytes: limit,
+                });
+            }
+        }
+        platform::write_private_confined_file(&self.private_write_target(), &bounded.bytes)
+            .map_err(SaveSnapshotError::Path)?;
+        if let Some(meter) = budget {
+            if let Err((written, limit)) = meter.charge(byte_len) {
+                return Err(SaveSnapshotError::BudgetExceeded {
+                    written_bytes: written,
+                    limit_bytes: limit,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Re-verify confinement and apply owner-only permissions (`0o600` on Unix via `fchmod` on the
-    /// open handle-confined fd; protected owner-only DACL on Windows).
+    /// open handle-confined fd; handle-confined atomic private replacement under exclusive lock on
+    /// Windows).
     pub(crate) fn harden_sqlite_file(&self) -> Result<(), SqlitePathCheckError> {
         self.verify_confinement(true)?;
-        platform::harden_confined_file(self.workspace_handle(), &self.db_rel_path, &self.db_path)
+
+        #[cfg(unix)]
+        {
+            platform::harden_confined_file(
+                self.workspace_handle(),
+                &self.db_rel_path,
+                &self.db_path,
+            )
+        }
+
+        #[cfg(windows)]
+        {
+            self.with_exclusive_lock(
+                &CancelSignal::never(),
+                None,
+                || SqlitePathCheckError::Io(io::Error::new(ErrorKind::Interrupted, "cancelled")),
+                |_written, _limit| {
+                    SqlitePathCheckError::Rejected("unexpected write budget failure".into())
+                },
+                std::convert::identity,
+                |_budget| {
+                    self.harden_sqlite_file_locked(None)
+                        .map_err(|err| match err {
+                            SaveSnapshotError::Path(path_err) => path_err,
+                            SaveSnapshotError::BudgetExceeded { .. } => {
+                                SqlitePathCheckError::Rejected(
+                                    "unexpected write budget failure".into(),
+                                )
+                            }
+                        })
+                },
+            )
+        }
+    }
+
+    #[cfg(windows)]
+    fn private_write_target(&self) -> platform::PrivateWriteTarget<'_> {
+        platform::PrivateWriteTarget {
+            canonical_dir: &self.canonical_dir,
+            workspace_handle: self.workspace_handle(),
+            dir_handle: self.dir_handle(),
+            rel_dir: &self.rel_dir,
+            ws_rel_path: &self.db_rel_path,
+            abs_path: &self.db_path,
+        }
     }
 
     #[cfg(unix)]
@@ -651,20 +801,6 @@ fn configure_in_memory_pragmas(
     Ok(())
 }
 
-fn get_in_process_lock(canonical_root: &Path) -> Arc<Mutex<()>> {
-    let map_mutex = IN_PROCESS_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut map = map_mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(existing) = map.get(canonical_root).and_then(Weak::upgrade) {
-        return existing;
-    }
-    let created = Arc::new(Mutex::new(()));
-    map.insert(canonical_root.to_path_buf(), Arc::downgrade(&created));
-    created
-}
-
 fn is_stale_lock(workspace_handle: &ConfinedRoot, lock_rel_path: &str, now_ms: u64) -> bool {
     let Ok(bounded) = workspace_handle.read_file_bounded(lock_rel_path, 128) else {
         return false;
@@ -725,7 +861,7 @@ fn create_rel_dir_confined(
         }
     }
 
-    let marker = format!("{rel_dir}/.oms-dir-init");
+    let marker = format!("{rel_dir}/.dir-init");
     match workspace_handle.write_file_atomic(&marker, b"", true, false) {
         Ok(()) => {
             if let Err(err) = workspace_handle.remove_file(&marker) {

@@ -173,7 +173,7 @@ impl BeadsCodeGraphIndexer {
 
         match outcome {
             Ok(indexed_at) => {
-                self.store.harden_files()?;
+                self.store.verify_confinement()?;
                 Ok(CodeGraphIndexReport {
                     run_id,
                     mode: if self.config.force_full {

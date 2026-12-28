@@ -1,6 +1,7 @@
 //! Opens the SQLite databases of the board and of the issues.
 
 mod confined;
+mod confined_lock;
 mod confined_platform;
 
 use std::{

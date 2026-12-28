@@ -2821,3 +2821,315 @@ fn concurrent_readers_and_multi_commit_writers_succeed_without_spurious_confinem
         "concurrent readers must execute sustained operations alongside writers (non-vacuous)"
     );
 }
+
+#[tokio::test]
+async fn code_graph_index_cancels_promptly_under_active_lock_contention() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    write_workspace_file(&ws, "src/lib.rs", "pub fn contended_lock_fn() {}\n");
+
+    let beads_dir = ws.join(BEADS_DIR_NAME);
+    fs::create_dir_all(&beads_dir).unwrap();
+    let lock_path = beads_dir.join(format!("{CODE_GRAPH_DATABASE_FILE}.lock"));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let peer_lock_payload = format!("{now_ms}\n");
+    fs::write(&lock_path, &peer_lock_payload).unwrap();
+
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let tool = BeadsToolExecutor::new(&ws);
+    let cancel_ctx = ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused")),
+        progress: ProgressReporter::noop(LogicalCallId::new(1)),
+        cancel: cancel_signal,
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    };
+
+    let trigger_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel_tx.send(true).unwrap();
+    });
+
+    let started = Instant::now();
+    let outcome = tool
+        .execute(
+            make_invocation(1, json!({ "op": "index" }), full_workspace_caps()),
+            cancel_ctx,
+        )
+        .await;
+    let elapsed = started.elapsed();
+    trigger_task.await.unwrap();
+
+    assert!(
+        matches!(outcome, Err(SdkError::Cancelled(_))),
+        "index contending on active workspace lock must cancel cleanly, got {outcome:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "lock-contention cancellation exceeded 1s (took {elapsed:?})"
+    );
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        peer_lock_payload,
+        "cancelled index must not break live peer lockfile"
+    );
+
+    // Once the peer lock is released, a fresh index succeeds cleanly.
+    fs::remove_file(&lock_path).unwrap();
+    let indexed = tool
+        .execute(
+            make_invocation(2, json!({ "op": "index" }), full_workspace_caps()),
+            make_ctx(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(indexed.details_json["report"]["files_added"], json!(1));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_confined_hardening_rejects_leaf_swaps_and_enforces_owner_only_acl() {
+    use std::{
+        io::ErrorKind,
+        os::windows::fs::symlink_file,
+        process::Command,
+        sync::atomic::{AtomicBool, AtomicUsize},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use oms_platform_user::private::check_private;
+
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    // Wine translates Windows DACLs to POSIX modes and does not support NTFS reparse points.
+    if Path::new(r"C:\windows\system32\winecfg.exe").exists() {
+        return;
+    }
+
+    let grant_everyone_read = |target: &Path, is_dir: bool| {
+        let grant_arg = if is_dir {
+            "*S-1-1-0:(OI)(CI)(R)"
+        } else {
+            "*S-1-1-0:(R)"
+        };
+        let output = Command::new("icacls")
+            .arg(target)
+            .args(["/grant", grant_arg])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "icacls /grant failed for {}: {output:?}",
+            target.display()
+        );
+    };
+
+    let make_junction = |link: &Path, target: &Path| {
+        let output = Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /j failed for {} -> {}: {output:?}",
+            link.display(),
+            target.display()
+        );
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let beads_dir = ws.join(BEADS_DIR_NAME);
+    fs::create_dir_all(&beads_dir).unwrap();
+    write_workspace_file(&ws, "src/lib.rs", "pub fn windows_confined_fn() {}\n");
+
+    // 1. Even inside a world-readable `.beads` directory, confined snapshot creation publishes
+    //    `oms-graph.sqlite` with a protected owner-only DACL from byte 0.
+    grant_everyone_read(&beads_dir, true);
+    let store = BeadsCodeGraphStore::open(&ws).unwrap();
+    let indexer = BeadsCodeGraphIndexer::new(store.clone(), CodeGraphConfig::default()).unwrap();
+    assert_eq!(indexer.index().unwrap().files_added, 1);
+
+    let db_path = beads_dir.join(CODE_GRAPH_DATABASE_FILE);
+    check_private(&db_path).expect("newly indexed Windows DB must have owner-only DACL");
+
+    // 2. Weakening `oms-graph.sqlite`'s ACL explicitly is repaired handle-relatively by
+    //    `store.harden_files()` without ambient `restrict_existing`.
+    grant_everyone_read(&db_path, false);
+    assert_eq!(
+        check_private(&db_path).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    store.harden_files().unwrap();
+    check_private(&db_path).expect("harden_files must restore protected owner-only DACL");
+
+    // 3. Leaf-swap `.beads\oms-graph.sqlite` -> NTFS directory junction pointing outside workspace
+    //    must fail closed without touching the external target directory's contents or ACL.
+    let outside_junction_target = tmp.path().join("outside-junction-target");
+    fs::create_dir_all(&outside_junction_target).unwrap();
+    grant_everyone_read(&outside_junction_target, true);
+    assert_eq!(
+        check_private(&outside_junction_target).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+
+    let parked_db = tmp.path().join("parked-oms-graph.sqlite");
+    fs::rename(&db_path, &parked_db).unwrap();
+    make_junction(&db_path, &outside_junction_target);
+
+    assert!(matches!(
+        store.harden_files(),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        store.status(None, &[]),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        indexer.index(),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(matches!(
+        BeadsCodeGraphStore::open_readonly(&ws),
+        Err(CodeGraphError::SymlinkRejected(_))
+    ));
+    assert!(
+        fs::read_dir(&outside_junction_target)
+            .unwrap()
+            .next()
+            .is_none(),
+        "junction leaf-swap must never create files inside external target"
+    );
+    assert_eq!(
+        check_private(&outside_junction_target).unwrap_err().kind(),
+        ErrorKind::PermissionDenied,
+        "junction leaf-swap must never alter external target directory ACL"
+    );
+    fs::remove_dir(&db_path).unwrap();
+    fs::rename(&parked_db, &db_path).unwrap();
+
+    // 4. Hard-link leaf-swap pointing to an external wide-ACL file must break the hard link
+    //    atomically onto a fresh owner-only inode without mutating the external victim's ACL.
+    let outside_hardlink_victim = tmp.path().join("outside-hardlink-victim.sqlite");
+    fs::copy(&db_path, &outside_hardlink_victim).unwrap();
+    grant_everyone_read(&outside_hardlink_victim, false);
+    assert_eq!(
+        check_private(&outside_hardlink_victim).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    fs::remove_file(&db_path).unwrap();
+    fs::hard_link(&outside_hardlink_victim, &db_path).unwrap();
+
+    store.harden_files().unwrap();
+    check_private(&db_path).expect("hard-linked DB leaf must be replaced by owner-only inode");
+    assert_eq!(
+        check_private(&outside_hardlink_victim).unwrap_err().kind(),
+        ErrorKind::PermissionDenied,
+        "handle-relative private replacement must never mutate hard-linked external victim ACL"
+    );
+
+    // 5. File-symlink leaf-swap (when Windows symlink privilege is held) fails closed without
+    //    touching the external symlink target's content or ACL.
+    let outside_symlink_victim = tmp.path().join("outside-symlink-victim.sqlite");
+    fs::write(&outside_symlink_victim, b"preserve-symlink-victim").unwrap();
+    grant_everyone_read(&outside_symlink_victim, false);
+    fs::rename(&db_path, &parked_db).unwrap();
+    match symlink_file(&outside_symlink_victim, &db_path) {
+        Ok(()) => {
+            assert!(matches!(
+                store.harden_files(),
+                Err(CodeGraphError::SymlinkRejected(_))
+            ));
+            assert_eq!(
+                fs::read(&outside_symlink_victim).unwrap(),
+                b"preserve-symlink-victim"
+            );
+            assert_eq!(
+                check_private(&outside_symlink_victim).unwrap_err().kind(),
+                ErrorKind::PermissionDenied,
+                "file-symlink leaf-swap must never mutate external victim ACL"
+            );
+            fs::remove_file(&db_path).unwrap();
+        }
+        Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {}
+        Err(err) => panic!("unexpected symlink_file error: {err}"),
+    }
+    fs::rename(&parked_db, &db_path).unwrap();
+
+    // 6. Concurrent multi-threaded Windows leaf-swap race: attacker repeatedly swaps
+    //    `.beads\oms-graph.sqlite` with an NTFS junction to `race_outside` while the store
+    //    hardens and re-indexes. External target contents and wide ACL must remain untouched.
+    let race_outside = tmp.path().join("race-outside-junction");
+    fs::create_dir_all(&race_outside).unwrap();
+    grant_everyone_read(&race_outside, true);
+    assert_eq!(
+        check_private(&race_outside).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+
+    let stop_race = Arc::new(AtomicBool::new(false));
+    let swap_count = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop_race);
+    let swap_bg = Arc::clone(&swap_count);
+    let live_db = db_path.clone();
+    let backup_db = tmp.path().join("race-backup.sqlite");
+    let race_target_bg = race_outside.clone();
+
+    let attacker = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            if fs::rename(&live_db, &backup_db).is_ok() {
+                let created = Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/j"])
+                    .args([&live_db, &race_target_bg])
+                    .output()
+                    .is_ok_and(|output| output.status.success());
+                if created {
+                    swap_bg.fetch_add(1, Ordering::Relaxed);
+                    thread::yield_now();
+                    let _ignored = fs::remove_dir(&live_db);
+                }
+                let _ignored = fs::rename(&backup_db, &live_db);
+            }
+            thread::yield_now();
+        }
+        if !live_db.exists() && backup_db.exists() {
+            let _ignored = fs::rename(&backup_db, &live_db);
+        }
+    });
+
+    let race_deadline = Instant::now() + Duration::from_secs(10);
+    let mut iteration = 0_usize;
+    while (iteration < 20 || swap_count.load(Ordering::Relaxed) < 3)
+        && Instant::now() < race_deadline
+    {
+        let _ignored = store.harden_files();
+        let _ignored = indexer.index();
+        iteration = iteration.saturating_add(1);
+        if iteration % 4 == 0 {
+            thread::yield_now();
+        }
+    }
+
+    stop_race.store(true, Ordering::Relaxed);
+    attacker.join().unwrap();
+
+    assert!(
+        swap_count.load(Ordering::Relaxed) > 0,
+        "Windows adversarial leaf-swap thread must execute swaps (non-vacuous)"
+    );
+    assert!(
+        fs::read_dir(&race_outside).unwrap().next().is_none(),
+        "concurrent Windows leaf-swap race must never write inside external target"
+    );
+    assert_eq!(
+        check_private(&race_outside).unwrap_err().kind(),
+        ErrorKind::PermissionDenied,
+        "concurrent Windows leaf-swap race must never mutate external target ACL"
+    );
+}

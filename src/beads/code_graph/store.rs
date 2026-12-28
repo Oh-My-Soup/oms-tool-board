@@ -201,7 +201,8 @@ impl BeadsCodeGraphStore {
                     dir.save_in_memory_connection(&mut conn, budget)
                         .map_err(map_save_error)?;
                 } else {
-                    dir.harden_sqlite_file().map_err(map_path_check_error)?;
+                    dir.harden_sqlite_file_locked(budget)
+                        .map_err(map_save_error)?;
                 }
                 Ok(())
             },
